@@ -19,17 +19,37 @@ impl PostgresBackend {
         &self,
         input: &StatsHourlyAggregationInput,
     ) -> Result<Option<StatsHourlyAggregationSummary>, DataLayerError> {
-        let Some(hour_utc) = next_stats_hourly_bucket(self.pool(), input.target_hour_utc)
+        if let Some(hour_utc) = next_stats_hourly_bucket(self.pool(), input.target_hour_utc)
             .await
             .map_err(postgres_error)?
+        {
+            return perform_stats_hourly_aggregation_for_hour(
+                self.pool(),
+                hour_utc,
+                input.aggregated_at,
+            )
+            .await
+            .map(Some)
+            .map_err(postgres_error);
+        }
+
+        let Some(backfill_hour_utc) = next_stats_hourly_dashboard_breakdown_backfill_bucket(
+            self.pool(),
+            input.target_hour_utc,
+        )
+        .await
+        .map_err(postgres_error)?
         else {
             return Ok(None);
         };
 
-        perform_stats_hourly_aggregation_for_hour(self.pool(), hour_utc, input.aggregated_at)
-            .await
-            .map(Some)
-            .map_err(postgres_error)
+        backfill_stats_hourly_dashboard_breakdown_for_hour(
+            self.pool(),
+            backfill_hour_utc,
+            input.aggregated_at,
+        )
+        .await
+        .map_err(postgres_error)
     }
 }
 
@@ -60,6 +80,48 @@ async fn next_stats_hourly_bucket(
     Ok(next_bucket.filter(|value| *value <= target_hour_utc))
 }
 
+async fn next_stats_hourly_dashboard_breakdown_backfill_bucket(
+    pool: &crate::driver::postgres::PostgresPool,
+    target_hour_utc: DateTime<Utc>,
+) -> Result<Option<DateTime<Utc>>, sqlx::Error> {
+    let row = sqlx::query(SELECT_NEXT_STATS_HOURLY_DASHBOARD_BREAKDOWN_BACKFILL_BUCKET_SQL)
+        .bind(target_hour_utc)
+        .fetch_one(pool)
+        .await?;
+    row.try_get::<Option<DateTime<Utc>>, _>("next_bucket")
+}
+
+async fn backfill_stats_hourly_dashboard_breakdown_for_hour(
+    pool: &crate::driver::postgres::PostgresPool,
+    hour_utc: DateTime<Utc>,
+    aggregated_at: DateTime<Utc>,
+) -> Result<Option<StatsHourlyAggregationSummary>, sqlx::Error> {
+    let hour_end = hour_utc + chrono::Duration::hours(1);
+    let mut tx = pool
+        .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+        .await?;
+
+    let (model_provider_rows, user_model_provider_rows) =
+        upsert_stats_hourly_dashboard_breakdown_rows(&mut tx, hour_utc, hour_end, aggregated_at)
+            .await?;
+    let Some(total_requests) =
+        mark_stats_hourly_dashboard_breakdown_aggregated(&mut tx, hour_utc, aggregated_at).await?
+    else {
+        tx.rollback().await?;
+        return Ok(None);
+    };
+    tx.commit().await?;
+
+    Ok(Some(StatsHourlyAggregationSummary {
+        hour_utc,
+        total_requests,
+        user_rows: 0,
+        user_model_rows: user_model_provider_rows,
+        model_rows: model_provider_rows,
+        provider_rows: 0,
+    }))
+}
+
 async fn perform_stats_hourly_aggregation_for_hour(
     pool: &crate::driver::postgres::PostgresPool,
     hour_utc: DateTime<Utc>,
@@ -85,6 +147,8 @@ async fn perform_stats_hourly_aggregation_for_hour(
         upsert_stats_hourly_model_rows(&mut tx, hour_utc, hour_end, aggregated_at).await?;
     let provider_rows =
         upsert_stats_hourly_provider_rows(&mut tx, hour_utc, hour_end, aggregated_at).await?;
+    upsert_stats_hourly_dashboard_breakdown_rows(&mut tx, hour_utc, hour_end, aggregated_at)
+        .await?;
 
     sqlx::query(UPSERT_STATS_HOURLY_SQL)
         .bind(Uuid::new_v4().to_string())
@@ -140,6 +204,7 @@ async fn perform_stats_hourly_aggregation_for_hour(
             .execute(&mut *tx)
             .await?;
     }
+    mark_stats_hourly_dashboard_breakdown_aggregated(&mut tx, hour_utc, aggregated_at).await?;
     tx.commit().await?;
 
     Ok(StatsHourlyAggregationSummary {
@@ -218,4 +283,47 @@ async fn upsert_stats_hourly_provider_rows(
         .rows_affected();
 
     Ok(usize::try_from(rows_affected).unwrap_or(usize::MAX))
+}
+
+async fn upsert_stats_hourly_dashboard_breakdown_rows(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    hour_utc: DateTime<Utc>,
+    hour_end: DateTime<Utc>,
+    now_utc: DateTime<Utc>,
+) -> Result<(usize, usize), sqlx::Error> {
+    sqlx::query(DELETE_STATS_HOURLY_MODEL_PROVIDER_FOR_HOUR_SQL)
+        .bind(hour_utc)
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query(DELETE_STATS_HOURLY_USER_MODEL_PROVIDER_FOR_HOUR_SQL)
+        .bind(hour_utc)
+        .execute(&mut **tx)
+        .await?;
+    let row = sqlx::query(UPSERT_STATS_HOURLY_DASHBOARD_BREAKDOWN_SQL)
+        .bind(hour_utc)
+        .bind(hour_end)
+        .bind(now_utc)
+        .fetch_one(&mut **tx)
+        .await?;
+
+    let model_provider_rows =
+        usize::try_from(row.try_get::<i64, _>("model_provider_rows")?.max(0)).unwrap_or(usize::MAX);
+    let user_model_provider_rows =
+        usize::try_from(row.try_get::<i64, _>("user_model_provider_rows")?.max(0))
+            .unwrap_or(usize::MAX);
+    Ok((model_provider_rows, user_model_provider_rows))
+}
+
+async fn mark_stats_hourly_dashboard_breakdown_aggregated(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    hour_utc: DateTime<Utc>,
+    aggregated_at: DateTime<Utc>,
+) -> Result<Option<i64>, sqlx::Error> {
+    let row = sqlx::query(MARK_STATS_HOURLY_DASHBOARD_BREAKDOWN_AGGREGATED_SQL)
+        .bind(hour_utc)
+        .bind(aggregated_at)
+        .fetch_optional(&mut **tx)
+        .await?;
+    row.map(|value| value.try_get::<i64, _>("total_requests"))
+        .transpose()
 }

@@ -213,6 +213,60 @@ fn split_dashboard_hourly_aggregate_range(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct StatsHourlyDashboardBreakdownCoverage {
+    hourly_cutoff_utc: Option<DateTime<Utc>>,
+    latest_missing_hour_in_range: Option<DateTime<Utc>>,
+    has_any_breakdown_hour: bool,
+}
+
+fn split_dashboard_hourly_breakdown_range(
+    start_utc: DateTime<Utc>,
+    end_utc: DateTime<Utc>,
+    coverage: StatsHourlyDashboardBreakdownCoverage,
+) -> AggregateRangeSplit {
+    if start_utc >= end_utc {
+        return AggregateRangeSplit::default();
+    }
+    let Some(cutoff_utc) = coverage.hourly_cutoff_utc else {
+        return AggregateRangeSplit {
+            raw_leading: dashboard_non_empty_utc_range(start_utc, end_utc),
+            aggregate: None,
+            raw_trailing: None,
+        };
+    };
+    if !coverage.has_any_breakdown_hour {
+        return AggregateRangeSplit {
+            raw_leading: dashboard_non_empty_utc_range(start_utc, end_utc),
+            aggregate: None,
+            raw_trailing: None,
+        };
+    }
+
+    let hourly_start = dashboard_next_utc_hour(start_utc);
+    let aggregate_start = coverage
+        .latest_missing_hour_in_range
+        .map(|hour| hour + chrono::Duration::hours(1))
+        .unwrap_or(hourly_start)
+        .max(hourly_start);
+    let aggregate_end = dashboard_utc_hour(end_utc).min(cutoff_utc);
+
+    if aggregate_start < aggregate_end {
+        let leading_end = aggregate_start.min(end_utc);
+        AggregateRangeSplit {
+            raw_leading: dashboard_non_empty_utc_range(start_utc, leading_end),
+            aggregate: dashboard_non_empty_utc_range(aggregate_start, aggregate_end),
+            raw_trailing: dashboard_non_empty_utc_range(aggregate_end, end_utc),
+        }
+    } else {
+        AggregateRangeSplit {
+            raw_leading: dashboard_non_empty_utc_range(start_utc, end_utc),
+            aggregate: None,
+            raw_trailing: None,
+        }
+    }
+}
+
 fn dashboard_aggregate_schema_mismatch_message(message: &str) -> bool {
     let message = message.to_ascii_lowercase();
     let references_dashboard_aggregate = [
@@ -221,6 +275,10 @@ fn dashboard_aggregate_schema_mismatch_message(message: &str) -> bool {
         "stats_user_daily",
         "stats_daily_model_provider",
         "stats_user_daily_model_provider",
+        "stats_hourly",
+        "stats_hourly_model_provider",
+        "stats_hourly_user_model_provider",
+        "dashboard_breakdown_aggregated_at",
         "cutoff_date",
         "effective_input_tokens",
         "total_input_context",
@@ -376,8 +434,36 @@ fn decode_dashboard_summary_row(
 }
 
 fn finalize_dashboard_daily_breakdown_rows(
-    mut items: Vec<StoredUsageDashboardDailyBreakdownRow>,
+    items: Vec<StoredUsageDashboardDailyBreakdownRow>,
 ) -> Vec<StoredUsageDashboardDailyBreakdownRow> {
+    let mut merged =
+        BTreeMap::<(String, String, String), StoredUsageDashboardDailyBreakdownRow>::new();
+    for row in items {
+        let key = (row.date.clone(), row.model.clone(), row.provider.clone());
+        let entry = merged
+            .entry(key)
+            .or_insert_with(|| StoredUsageDashboardDailyBreakdownRow {
+                date: row.date,
+                model: row.model,
+                provider: row.provider,
+                requests: 0,
+                total_tokens: 0,
+                total_cost_usd: 0.0,
+                actual_total_cost_usd: 0.0,
+                response_time_sum_ms: 0.0,
+                response_time_samples: 0,
+            });
+        entry.requests = entry.requests.saturating_add(row.requests);
+        entry.total_tokens = entry.total_tokens.saturating_add(row.total_tokens);
+        entry.total_cost_usd += row.total_cost_usd;
+        entry.actual_total_cost_usd += row.actual_total_cost_usd;
+        entry.response_time_sum_ms += row.response_time_sum_ms;
+        entry.response_time_samples = entry
+            .response_time_samples
+            .saturating_add(row.response_time_samples);
+    }
+
+    let mut items = merged.into_values().collect::<Vec<_>>();
     items.sort_by(|left, right| {
         left.date
             .cmp(&right.date)
@@ -5040,6 +5126,199 @@ ORDER BY date ASC, total_cost_usd DESC, model ASC, provider_name ASC
         Ok(items)
     }
 
+    async fn read_stats_hourly_dashboard_breakdown_coverage(
+        &self,
+        hourly_start: DateTime<Utc>,
+        hourly_end: DateTime<Utc>,
+    ) -> Result<StatsHourlyDashboardBreakdownCoverage, DataLayerError> {
+        let row = sqlx::query(
+            r#"
+SELECT
+  MAX(hour_utc) AS latest_complete_hour,
+  MAX(hour_utc) FILTER (
+    WHERE dashboard_breakdown_aggregated_at IS NULL
+      AND hour_utc >= $1
+      AND hour_utc < $2
+  ) AS latest_missing_hour_in_range,
+  COALESCE(BOOL_OR(dashboard_breakdown_aggregated_at IS NOT NULL), FALSE)
+    AS has_any_breakdown_hour
+FROM stats_hourly
+WHERE is_complete IS TRUE
+"#,
+        )
+        .bind(hourly_start)
+        .bind(hourly_end)
+        .fetch_one(&self.pool)
+        .await
+        .map_postgres_err()?;
+
+        let latest_complete_hour = row
+            .try_get::<Option<DateTime<Utc>>, _>("latest_complete_hour")
+            .map_postgres_err()?;
+        let latest_missing_hour_in_range = row
+            .try_get::<Option<DateTime<Utc>>, _>("latest_missing_hour_in_range")
+            .map_postgres_err()?;
+        let has_any_breakdown_hour = row
+            .try_get::<bool, _>("has_any_breakdown_hour")
+            .map_postgres_err()?;
+
+        Ok(StatsHourlyDashboardBreakdownCoverage {
+            hourly_cutoff_utc: latest_complete_hour.map(|value| value + chrono::Duration::hours(1)),
+            latest_missing_hour_in_range,
+            has_any_breakdown_hour,
+        })
+    }
+
+    async fn list_dashboard_daily_breakdown_from_hourly_aggregates(
+        &self,
+        start_hour_utc: DateTime<Utc>,
+        end_hour_utc: DateTime<Utc>,
+        tz_offset_minutes: i32,
+        user_id: Option<&str>,
+    ) -> Result<Vec<StoredUsageDashboardDailyBreakdownRow>, DataLayerError> {
+        if start_hour_utc >= end_hour_utc {
+            return Ok(Vec::new());
+        }
+
+        let sql = if user_id.is_some() {
+            r#"
+SELECT
+  TO_CHAR(
+    date_trunc('day', (hour_utc AT TIME ZONE 'UTC') + ($1::integer * INTERVAL '1 minute')),
+    'YYYY-MM-DD'
+  ) AS date,
+  model,
+  provider_name AS provider,
+  COALESCE(SUM(total_requests), 0)::BIGINT AS requests,
+  COALESCE(SUM(total_tokens), 0)::BIGINT AS total_tokens,
+  COALESCE(SUM(total_cost), 0)::DOUBLE PRECISION AS total_cost_usd,
+  COALESCE(SUM(actual_total_cost), 0)::DOUBLE PRECISION AS actual_total_cost_usd,
+  COALESCE(SUM(response_time_sum_ms), 0) AS response_time_sum_ms,
+  COALESCE(SUM(response_time_samples), 0)::BIGINT AS response_time_samples
+FROM stats_hourly_user_model_provider
+WHERE user_id = $2
+  AND hour_utc >= $3
+  AND hour_utc < $4
+GROUP BY date, model, provider_name
+ORDER BY date ASC, total_cost_usd DESC, model ASC, provider_name ASC
+"#
+        } else {
+            r#"
+SELECT
+  TO_CHAR(
+    date_trunc('day', (hour_utc AT TIME ZONE 'UTC') + ($1::integer * INTERVAL '1 minute')),
+    'YYYY-MM-DD'
+  ) AS date,
+  model,
+  provider_name AS provider,
+  COALESCE(SUM(total_requests), 0)::BIGINT AS requests,
+  COALESCE(SUM(total_tokens), 0)::BIGINT AS total_tokens,
+  COALESCE(SUM(total_cost), 0)::DOUBLE PRECISION AS total_cost_usd,
+  COALESCE(SUM(actual_total_cost), 0)::DOUBLE PRECISION AS actual_total_cost_usd,
+  COALESCE(SUM(response_time_sum_ms), 0) AS response_time_sum_ms,
+  COALESCE(SUM(response_time_samples), 0)::BIGINT AS response_time_samples
+FROM stats_hourly_model_provider
+WHERE hour_utc >= $2
+  AND hour_utc < $3
+GROUP BY date, model, provider_name
+ORDER BY date ASC, total_cost_usd DESC, model ASC, provider_name ASC
+"#
+        };
+
+        let mut rows = if let Some(user_id) = user_id {
+            sqlx::query(sql)
+                .bind(tz_offset_minutes)
+                .bind(user_id)
+                .bind(start_hour_utc)
+                .bind(end_hour_utc)
+                .fetch(&self.pool)
+        } else {
+            sqlx::query(sql)
+                .bind(tz_offset_minutes)
+                .bind(start_hour_utc)
+                .bind(end_hour_utc)
+                .fetch(&self.pool)
+        };
+
+        let mut items = Vec::new();
+        while let Some(row) = rows.try_next().await.map_postgres_err()? {
+            items.push(decode_dashboard_daily_breakdown_row(&row)?);
+        }
+        Ok(items)
+    }
+
+    async fn list_dashboard_daily_breakdown_via_hourly_aggregates(
+        &self,
+        query: &UsageDashboardDailyBreakdownQuery,
+    ) -> Result<Vec<StoredUsageDashboardDailyBreakdownRow>, DataLayerError> {
+        let start_utc = dashboard_unix_secs_to_utc(query.created_from_unix_secs);
+        let end_utc = dashboard_unix_secs_to_utc(query.created_until_unix_secs);
+        if start_utc >= end_utc {
+            return Ok(Vec::new());
+        }
+
+        let hourly_start = dashboard_next_utc_hour(start_utc);
+        let hourly_end = dashboard_utc_hour(end_utc);
+        if hourly_start >= hourly_end {
+            return self.list_dashboard_daily_breakdown_raw(query).await;
+        }
+
+        let coverage = match self
+            .read_stats_hourly_dashboard_breakdown_coverage(hourly_start, hourly_end)
+            .await
+        {
+            Ok(value) => value,
+            Err(err) if dashboard_should_fallback_to_raw_on_aggregate_error(&err) => {
+                return self.list_dashboard_daily_breakdown_raw(query).await;
+            }
+            Err(err) => return Err(err),
+        };
+        let split = split_dashboard_hourly_breakdown_range(start_utc, end_utc, coverage);
+        let Some((aggregate_start, aggregate_end)) = split.aggregate else {
+            return self.list_dashboard_daily_breakdown_raw(query).await;
+        };
+
+        let mut items = match self
+            .list_dashboard_daily_breakdown_from_hourly_aggregates(
+                aggregate_start,
+                aggregate_end,
+                query.tz_offset_minutes,
+                query.user_id.as_deref(),
+            )
+            .await
+        {
+            Ok(value) => value,
+            Err(err) if dashboard_should_fallback_to_raw_on_aggregate_error(&err) => {
+                return self.list_dashboard_daily_breakdown_raw(query).await;
+            }
+            Err(err) => return Err(err),
+        };
+        if let Some((raw_start, raw_end)) = split.raw_leading {
+            items.extend(
+                self.list_dashboard_daily_breakdown_raw(&UsageDashboardDailyBreakdownQuery {
+                    created_from_unix_secs: dashboard_utc_to_unix_secs(raw_start),
+                    created_until_unix_secs: dashboard_utc_to_unix_secs(raw_end),
+                    tz_offset_minutes: query.tz_offset_minutes,
+                    user_id: query.user_id.clone(),
+                })
+                .await?,
+            );
+        }
+        if let Some((raw_start, raw_end)) = split.raw_trailing {
+            items.extend(
+                self.list_dashboard_daily_breakdown_raw(&UsageDashboardDailyBreakdownQuery {
+                    created_from_unix_secs: dashboard_utc_to_unix_secs(raw_start),
+                    created_until_unix_secs: dashboard_utc_to_unix_secs(raw_end),
+                    tz_offset_minutes: query.tz_offset_minutes,
+                    user_id: query.user_id.clone(),
+                })
+                .await?,
+            );
+        }
+
+        Ok(finalize_dashboard_daily_breakdown_rows(items))
+    }
+
     async fn list_dashboard_daily_breakdown_raw(
         &self,
         query: &UsageDashboardDailyBreakdownQuery,
@@ -5124,7 +5403,12 @@ ORDER BY date ASC, total_cost_usd DESC, "usage".model ASC, "usage".provider_name
         query: &UsageDashboardDailyBreakdownQuery,
     ) -> Result<Vec<StoredUsageDashboardDailyBreakdownRow>, DataLayerError> {
         if query.tz_offset_minutes != 0 {
-            return self.list_dashboard_daily_breakdown_raw(query).await;
+            if query.tz_offset_minutes % 60 != 0 {
+                return self.list_dashboard_daily_breakdown_raw(query).await;
+            }
+            return self
+                .list_dashboard_daily_breakdown_via_hourly_aggregates(query)
+                .await;
         }
 
         let cutoff_utc = match self.read_stats_daily_cutoff_date().await {

@@ -3083,10 +3083,156 @@ fn dashboard_aggregate_schema_mismatch_detector_matches_legacy_schema_failures()
         "postgres error: db error: ERROR: relation \"stats_daily_model_provider\" does not exist"
     ));
     assert!(super::dashboard_aggregate_schema_mismatch_message(
+        "postgres error: db error: ERROR: relation \"stats_hourly_model_provider\" does not exist"
+    ));
+    assert!(super::dashboard_aggregate_schema_mismatch_message(
+        "postgres error: db error: ERROR: relation \"stats_hourly_user_model_provider\" does not exist"
+    ));
+    assert!(super::dashboard_aggregate_schema_mismatch_message(
+        "postgres error: db error: ERROR: column \"dashboard_breakdown_aggregated_at\" does not exist"
+    ));
+    assert!(super::dashboard_aggregate_schema_mismatch_message(
         "postgres error: db error: ERROR: column \"effective_input_tokens\" does not exist"
     ));
     assert!(!super::dashboard_aggregate_schema_mismatch_message(
         "postgres error: db error: ERROR: permission denied for relation stats_daily"
+    ));
+}
+
+#[test]
+fn split_dashboard_hourly_breakdown_range_handles_full_partial_and_unbackfilled_coverage() {
+    let ts = |day, hour, min| Utc.with_ymd_and_hms(2026, 12, day, hour, min, 0).unwrap();
+
+    // Full coverage for completed hours + trailing current in-progress hour.
+    let full = super::split_dashboard_hourly_breakdown_range(
+        ts(1, 16, 0),
+        ts(3, 16, 0),
+        super::StatsHourlyDashboardBreakdownCoverage {
+            hourly_cutoff_utc: Some(ts(3, 5, 0)),
+            latest_missing_hour_in_range: None,
+            has_any_breakdown_hour: true,
+        },
+    );
+    assert_eq!(full.raw_leading, None);
+    assert_eq!(full.aggregate, Some((ts(1, 16, 0), ts(3, 5, 0))));
+    assert_eq!(full.raw_trailing, Some((ts(3, 5, 0), ts(3, 16, 0))));
+
+    // Partial newest-first backfill: hours up to Dec 2 19:00 are missing, Dec 2 20:00..Dec 3 05:00 are ready.
+    let partial = super::split_dashboard_hourly_breakdown_range(
+        ts(1, 16, 0),
+        ts(3, 16, 0),
+        super::StatsHourlyDashboardBreakdownCoverage {
+            hourly_cutoff_utc: Some(ts(3, 5, 0)),
+            latest_missing_hour_in_range: Some(ts(2, 19, 0)),
+            has_any_breakdown_hour: true,
+        },
+    );
+    assert_eq!(partial.raw_leading, Some((ts(1, 16, 0), ts(2, 20, 0))));
+    assert_eq!(partial.aggregate, Some((ts(2, 20, 0), ts(3, 5, 0))));
+    assert_eq!(partial.raw_trailing, Some((ts(3, 5, 0), ts(3, 16, 0))));
+
+    // No completed breakdown hours yet -> fall back to a single raw range.
+    let unbackfilled = super::split_dashboard_hourly_breakdown_range(
+        ts(1, 16, 0),
+        ts(3, 16, 0),
+        super::StatsHourlyDashboardBreakdownCoverage {
+            hourly_cutoff_utc: Some(ts(3, 5, 0)),
+            latest_missing_hour_in_range: Some(ts(3, 4, 0)),
+            has_any_breakdown_hour: false,
+        },
+    );
+    assert_eq!(unbackfilled.raw_leading, Some((ts(1, 16, 0), ts(3, 16, 0))));
+    assert_eq!(unbackfilled.aggregate, None);
+    assert_eq!(unbackfilled.raw_trailing, None);
+
+    // Non-hour-aligned start/end splits cleanly without gaps or overlap.
+    let unaligned = super::split_dashboard_hourly_breakdown_range(
+        ts(1, 16, 30),
+        ts(2, 18, 15),
+        super::StatsHourlyDashboardBreakdownCoverage {
+            hourly_cutoff_utc: Some(ts(3, 5, 0)),
+            latest_missing_hour_in_range: None,
+            has_any_breakdown_hour: true,
+        },
+    );
+    assert_eq!(unaligned.raw_leading, Some((ts(1, 16, 30), ts(1, 17, 0))));
+    assert_eq!(unaligned.aggregate, Some((ts(1, 17, 0), ts(2, 18, 0))));
+    assert_eq!(unaligned.raw_trailing, Some((ts(2, 18, 0), ts(2, 18, 15))));
+
+    // Empty range produces no sub-ranges.
+    let empty = super::split_dashboard_hourly_breakdown_range(
+        ts(2, 0, 0),
+        ts(2, 0, 0),
+        super::StatsHourlyDashboardBreakdownCoverage {
+            hourly_cutoff_utc: Some(ts(3, 5, 0)),
+            latest_missing_hour_in_range: None,
+            has_any_breakdown_hour: true,
+        },
+    );
+    assert_eq!(empty, super::AggregateRangeSplit::default());
+}
+
+#[test]
+fn finalize_dashboard_daily_breakdown_rows_merges_split_day_rows_and_sorts() {
+    let rows = super::finalize_dashboard_daily_breakdown_rows(vec![
+        super::StoredUsageDashboardDailyBreakdownRow {
+            date: "2026-12-03".to_string(),
+            model: "claude-sonnet-4-6".to_string(),
+            provider: "anthropic".to_string(),
+            requests: 100,
+            total_tokens: 50_000,
+            total_cost_usd: 1.5,
+            actual_total_cost_usd: 1.2,
+            response_time_sum_ms: 12_000.0,
+            response_time_samples: 95,
+        },
+        super::StoredUsageDashboardDailyBreakdownRow {
+            date: "2026-12-03".to_string(),
+            model: "gpt-5.4".to_string(),
+            provider: "openai".to_string(),
+            requests: 10,
+            total_tokens: 8_000,
+            total_cost_usd: 2.0,
+            actual_total_cost_usd: 1.8,
+            response_time_sum_ms: 4_000.0,
+            response_time_samples: 10,
+        },
+        super::StoredUsageDashboardDailyBreakdownRow {
+            date: "2026-12-03".to_string(),
+            model: "claude-sonnet-4-6".to_string(),
+            provider: "anthropic".to_string(),
+            requests: 25,
+            total_tokens: 15_000,
+            total_cost_usd: 1.0,
+            actual_total_cost_usd: 0.8,
+            response_time_sum_ms: 3_000.0,
+            response_time_samples: 25,
+        },
+    ]);
+
+    assert_eq!(rows.len(), 2);
+    // After merging, claude-sonnet-4-6 has total_cost_usd = 2.5 > gpt-5.4's 2.0, so it sorts first.
+    assert_eq!(rows[0].model, "claude-sonnet-4-6");
+    assert_eq!(rows[0].requests, 125);
+    assert_eq!(rows[0].total_tokens, 65_000);
+    assert!((rows[0].total_cost_usd - 2.5).abs() < 1e-9);
+    assert!((rows[0].actual_total_cost_usd - 2.0).abs() < 1e-9);
+    assert!((rows[0].response_time_sum_ms - 15_000.0).abs() < 1e-9);
+    assert_eq!(rows[0].response_time_samples, 120);
+    assert_eq!(rows[1].model, "gpt-5.4");
+}
+
+#[test]
+fn usage_sql_dashboard_daily_breakdown_uses_hourly_aggregates_for_whole_hour_non_utc_offsets() {
+    let source = include_str!("mod.rs");
+    assert!(source.contains("query.tz_offset_minutes % 60 != 0"));
+    assert!(source.contains("list_dashboard_daily_breakdown_via_hourly_aggregates"));
+    assert!(source.contains("list_dashboard_daily_breakdown_from_hourly_aggregates"));
+    assert!(source.contains("FROM stats_hourly_model_provider"));
+    assert!(source.contains("FROM stats_hourly_user_model_provider"));
+    assert!(source.contains("dashboard_breakdown_aggregated_at"));
+    assert!(source.contains(
+        "date_trunc('day', (hour_utc AT TIME ZONE 'UTC') + ($1::integer * INTERVAL '1 minute'))"
     ));
 }
 

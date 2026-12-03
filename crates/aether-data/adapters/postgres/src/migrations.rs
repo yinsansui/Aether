@@ -20,6 +20,7 @@ const USAGE_STALE_PENDING_CLEANUP_INDEX_MIGRATION_VERSION: i64 = 20260720000000;
 const WALLET_DAILY_USAGE_SNAPSHOT_TIME_INDEX_MIGRATION_VERSION: i64 = 20261124000000;
 const WALLET_DAILY_USAGE_LEGACY_TIME_INDEX_MIGRATION_VERSION: i64 = 20261124000100;
 const HOURLY_USER_TOTALS_MIGRATION_VERSION: i64 = 20261125000000;
+const HOURLY_DASHBOARD_BREAKDOWN_MIGRATION_VERSION: i64 = 20261203000000;
 const INVALID_CONCURRENT_INDEX_EXISTS_SQL: &str = r#"
 SELECT EXISTS (
     SELECT 1
@@ -211,8 +212,11 @@ async fn apply_migration(
         let result = conn.apply(migration).await;
         let lock_unavailable = matches!(
             &result,
-            Err(MigrateError::ExecuteMigration(sqlx::Error::Database(error), HOURLY_USER_TOTALS_MIGRATION_VERSION))
-                if error.code().as_deref() == Some("55P03")
+            Err(MigrateError::ExecuteMigration(
+                sqlx::Error::Database(error),
+                HOURLY_USER_TOTALS_MIGRATION_VERSION
+                    | HOURLY_DASHBOARD_BREAKDOWN_MIGRATION_VERSION
+            )) if error.code().as_deref() == Some("55P03")
         );
         if !lock_unavailable || lock_retries == 0 {
             return result;

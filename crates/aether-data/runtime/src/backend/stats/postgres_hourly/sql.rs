@@ -11,6 +11,21 @@ WHERE created_at >= $1
   AND status NOT IN ('pending', 'streaming')
   AND provider_name NOT IN ('unknown', 'pending')
 "#;
+pub(super) const SELECT_NEXT_STATS_HOURLY_DASHBOARD_BREAKDOWN_BACKFILL_BUCKET_SQL: &str = r#"
+SELECT MAX(hour_utc) AS next_bucket
+FROM stats_hourly
+WHERE is_complete IS TRUE
+  AND dashboard_breakdown_aggregated_at IS NULL
+  AND hour_utc <= $1
+"#;
+pub(super) const MARK_STATS_HOURLY_DASHBOARD_BREAKDOWN_AGGREGATED_SQL: &str = r#"
+UPDATE stats_hourly
+SET dashboard_breakdown_aggregated_at = $2,
+    updated_at = GREATEST(updated_at, $2)
+WHERE hour_utc = $1
+  AND is_complete IS TRUE
+RETURNING total_requests
+"#;
 pub(super) const SELECT_STATS_HOURLY_AGGREGATE_SQL: &str = r#"
 SELECT
     CAST(COUNT(usage.id) AS BIGINT) AS cache_hit_total_requests,
@@ -745,10 +760,247 @@ DO UPDATE SET
     total_cost = EXCLUDED.total_cost,
     updated_at = EXCLUDED.updated_at
 "#;
+pub(super) const DELETE_STATS_HOURLY_MODEL_PROVIDER_FOR_HOUR_SQL: &str = r#"
+DELETE FROM stats_hourly_model_provider
+WHERE hour_utc = $1
+"#;
+pub(super) const DELETE_STATS_HOURLY_USER_MODEL_PROVIDER_FOR_HOUR_SQL: &str = r#"
+DELETE FROM stats_hourly_user_model_provider
+WHERE hour_utc = $1
+"#;
+pub(super) const UPSERT_STATS_HOURLY_DASHBOARD_BREAKDOWN_SQL: &str = r#"
+WITH bucket_facts AS (
+    SELECT
+        user_id,
+        model,
+        provider_name,
+        total_tokens,
+        total_cost_usd,
+        actual_total_cost_usd,
+        response_time_ms
+    FROM usage_billing_facts
+    WHERE created_at >= $1
+      AND created_at < $2
+      AND model IS NOT NULL
+      AND model <> ''
+      AND provider_name IS NOT NULL
+      AND provider_name <> ''
+      AND status NOT IN ('pending', 'streaming')
+      AND provider_name NOT IN ('unknown', 'pending')
+),
+model_provider_agg AS (
+    SELECT
+        model,
+        provider_name,
+        CAST(COUNT(*) AS BIGINT) AS total_requests,
+        CAST(COALESCE(SUM(total_tokens), 0) AS BIGINT) AS total_tokens,
+        CAST(COALESCE(SUM(total_cost_usd), 0) AS DOUBLE PRECISION) AS total_cost,
+        CAST(COALESCE(SUM(actual_total_cost_usd), 0) AS DOUBLE PRECISION) AS actual_total_cost,
+        COALESCE(
+            SUM(
+                CASE
+                    WHEN response_time_ms IS NOT NULL
+                    THEN GREATEST(COALESCE(response_time_ms, 0), 0)::DOUBLE PRECISION
+                    ELSE 0
+                END
+            ),
+            0
+        ) AS response_time_sum_ms,
+        CAST(
+            COALESCE(
+                SUM(
+                    CASE
+                        WHEN response_time_ms IS NOT NULL THEN 1
+                        ELSE 0
+                    END
+                ),
+                0
+            ) AS BIGINT
+        ) AS response_time_samples
+    FROM bucket_facts
+    GROUP BY model, provider_name
+),
+user_model_provider_agg AS (
+    SELECT
+        user_id,
+        model,
+        provider_name,
+        CAST(COUNT(*) AS BIGINT) AS total_requests,
+        CAST(COALESCE(SUM(total_tokens), 0) AS BIGINT) AS total_tokens,
+        CAST(COALESCE(SUM(total_cost_usd), 0) AS DOUBLE PRECISION) AS total_cost,
+        CAST(COALESCE(SUM(actual_total_cost_usd), 0) AS DOUBLE PRECISION) AS actual_total_cost,
+        COALESCE(
+            SUM(
+                CASE
+                    WHEN response_time_ms IS NOT NULL
+                    THEN GREATEST(COALESCE(response_time_ms, 0), 0)::DOUBLE PRECISION
+                    ELSE 0
+                END
+            ),
+            0
+        ) AS response_time_sum_ms,
+        CAST(
+            COALESCE(
+                SUM(
+                    CASE
+                        WHEN response_time_ms IS NOT NULL THEN 1
+                        ELSE 0
+                    END
+                ),
+                0
+            ) AS BIGINT
+        ) AS response_time_samples
+    FROM bucket_facts
+    WHERE user_id IS NOT NULL
+    GROUP BY user_id, model, provider_name
+),
+inserted_model_provider AS (
+    INSERT INTO stats_hourly_model_provider (
+        id,
+        hour_utc,
+        model,
+        provider_name,
+        total_requests,
+        total_tokens,
+        total_cost,
+        actual_total_cost,
+        response_time_sum_ms,
+        response_time_samples,
+        created_at,
+        updated_at
+    )
+    SELECT
+        md5(
+            jsonb_build_array(
+                'stats-hourly-model-provider',
+                CAST(EXTRACT(EPOCH FROM $1) AS BIGINT),
+                aggregated.model,
+                aggregated.provider_name
+            )::text
+        ),
+        $1,
+        aggregated.model,
+        aggregated.provider_name,
+        aggregated.total_requests,
+        aggregated.total_tokens,
+        aggregated.total_cost,
+        aggregated.actual_total_cost,
+        aggregated.response_time_sum_ms,
+        aggregated.response_time_samples,
+        $3,
+        $3
+    FROM model_provider_agg AS aggregated
+    ON CONFLICT (hour_utc, model, provider_name)
+    DO UPDATE SET
+        total_requests = EXCLUDED.total_requests,
+        total_tokens = EXCLUDED.total_tokens,
+        total_cost = EXCLUDED.total_cost,
+        actual_total_cost = EXCLUDED.actual_total_cost,
+        response_time_sum_ms = EXCLUDED.response_time_sum_ms,
+        response_time_samples = EXCLUDED.response_time_samples,
+        updated_at = EXCLUDED.updated_at
+    RETURNING 1
+),
+inserted_user_model_provider AS (
+    INSERT INTO stats_hourly_user_model_provider (
+        id,
+        hour_utc,
+        user_id,
+        model,
+        provider_name,
+        total_requests,
+        total_tokens,
+        total_cost,
+        actual_total_cost,
+        response_time_sum_ms,
+        response_time_samples,
+        created_at,
+        updated_at
+    )
+    SELECT
+        md5(
+            jsonb_build_array(
+                'stats-hourly-user-model-provider',
+                CAST(EXTRACT(EPOCH FROM $1) AS BIGINT),
+                aggregated.user_id,
+                aggregated.model,
+                aggregated.provider_name
+            )::text
+        ),
+        $1,
+        aggregated.user_id,
+        aggregated.model,
+        aggregated.provider_name,
+        aggregated.total_requests,
+        aggregated.total_tokens,
+        aggregated.total_cost,
+        aggregated.actual_total_cost,
+        aggregated.response_time_sum_ms,
+        aggregated.response_time_samples,
+        $3,
+        $3
+    FROM user_model_provider_agg AS aggregated
+    ON CONFLICT (hour_utc, user_id, model, provider_name)
+    DO UPDATE SET
+        total_requests = EXCLUDED.total_requests,
+        total_tokens = EXCLUDED.total_tokens,
+        total_cost = EXCLUDED.total_cost,
+        actual_total_cost = EXCLUDED.actual_total_cost,
+        response_time_sum_ms = EXCLUDED.response_time_sum_ms,
+        response_time_samples = EXCLUDED.response_time_samples,
+        updated_at = EXCLUDED.updated_at
+    RETURNING 1
+)
+SELECT
+    (SELECT COUNT(*) FROM inserted_model_provider)::BIGINT AS model_provider_rows,
+    (SELECT COUNT(*) FROM inserted_user_model_provider)::BIGINT AS user_model_provider_rows
+"#;
 
 #[cfg(test)]
 mod tests {
-    use super::{SELECT_STATS_HOURLY_AGGREGATE_SQL, UPSERT_STATS_HOURLY_USER_SQL};
+    use super::{
+        MARK_STATS_HOURLY_DASHBOARD_BREAKDOWN_AGGREGATED_SQL,
+        SELECT_NEXT_STATS_HOURLY_DASHBOARD_BREAKDOWN_BACKFILL_BUCKET_SQL,
+        SELECT_STATS_HOURLY_AGGREGATE_SQL, UPSERT_STATS_HOURLY_DASHBOARD_BREAKDOWN_SQL,
+        UPSERT_STATS_HOURLY_USER_SQL,
+    };
+
+    #[test]
+    fn hourly_dashboard_breakdown_upserts_match_daily_model_provider_contract() {
+        assert!(
+            SELECT_NEXT_STATS_HOURLY_DASHBOARD_BREAKDOWN_BACKFILL_BUCKET_SQL
+                .contains("SELECT MAX(hour_utc) AS next_bucket")
+        );
+        assert!(
+            SELECT_NEXT_STATS_HOURLY_DASHBOARD_BREAKDOWN_BACKFILL_BUCKET_SQL
+                .contains("AND dashboard_breakdown_aggregated_at IS NULL")
+        );
+        assert!(MARK_STATS_HOURLY_DASHBOARD_BREAKDOWN_AGGREGATED_SQL
+            .contains("SET dashboard_breakdown_aggregated_at = $2"));
+        assert!(MARK_STATS_HOURLY_DASHBOARD_BREAKDOWN_AGGREGATED_SQL
+            .contains("AND is_complete IS TRUE"));
+
+        let sql = UPSERT_STATS_HOURLY_DASHBOARD_BREAKDOWN_SQL;
+        assert_eq!(sql.matches("FROM usage_billing_facts").count(), 1);
+        assert!(sql.contains("INSERT INTO stats_hourly_model_provider"));
+        assert!(sql.contains("ON CONFLICT (hour_utc, model, provider_name)"));
+        assert!(sql.contains("INSERT INTO stats_hourly_user_model_provider"));
+        assert!(sql.contains("ON CONFLICT (hour_utc, user_id, model, provider_name)"));
+        assert_eq!(sql.matches("jsonb_build_array(").count(), 2);
+        assert_eq!(
+            sql.matches("CAST(EXTRACT(EPOCH FROM $1) AS BIGINT)")
+                .count(),
+            2
+        );
+        assert!(!sql.contains("CAST($1 AS TEXT)"));
+        assert!(sql.contains("CAST(COALESCE(SUM(total_tokens), 0) AS BIGINT) AS total_tokens"));
+        assert!(sql.contains(
+            "CAST(COALESCE(SUM(actual_total_cost_usd), 0) AS DOUBLE PRECISION) AS actual_total_cost"
+        ));
+        assert!(sql.contains("AND status NOT IN ('pending', 'streaming')"));
+        assert!(sql.contains("AND provider_name NOT IN ('unknown', 'pending')"));
+        assert!(sql.contains("WHERE user_id IS NOT NULL"));
+    }
 
     #[test]
     fn hourly_aggregate_uses_one_time_bounded_base_table_scan() {

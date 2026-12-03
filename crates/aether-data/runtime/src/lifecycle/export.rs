@@ -262,6 +262,14 @@ const AUXILIARY_TABLES: &[AuxiliaryTable] = &[
         primary_key: &["id"],
     },
     AuxiliaryTable {
+        name: "stats_hourly_model_provider",
+        primary_key: &["id"],
+    },
+    AuxiliaryTable {
+        name: "stats_hourly_user_model_provider",
+        primary_key: &["id"],
+    },
+    AuxiliaryTable {
         name: "stats_daily",
         primary_key: &["id"],
     },

@@ -5,11 +5,16 @@ use chrono::{TimeZone, Utc};
 use serde_json::Value;
 use sqlx::{postgres::PgPoolOptions, Connection, PgConnection};
 
-use super::{perform_stats_hourly_aggregation_for_hour, TRY_LOCK_STATS_HOURLY_USER_TOTALS_SQL};
+use super::{
+    backfill_stats_hourly_dashboard_breakdown_for_hour,
+    next_stats_hourly_dashboard_breakdown_backfill_bucket,
+    perform_stats_hourly_aggregation_for_hour, TRY_LOCK_STATS_HOURLY_USER_TOTALS_SQL,
+};
 use crate::lifecycle::export::{
     decode_jsonl, encode_jsonl, export_postgres_jsonl, import_postgres_jsonl, DataExportManifest,
     DataExportRecord, ExportDomain,
 };
+use crate::repository::usage::UsageDashboardDailyBreakdownQuery;
 use crate::DatabaseDriver;
 
 #[tokio::test]
@@ -305,4 +310,109 @@ async fn assert_hourly_import_uses_destination_facts(
             .unwrap();
         assert_eq!(totals, expected);
     }
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable migrated PostgreSQL database in AETHER_TEST_POSTGRES_URL"]
+async fn live_hourly_dashboard_breakdown_matches_raw_for_non_utc_timezone() {
+    let database_url = std::env::var("AETHER_TEST_POSTGRES_URL").unwrap();
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&database_url)
+        .await
+        .unwrap();
+    let repository = SqlxUsageReadRepository::new(pool.clone());
+    let hour = |day, h| Utc.with_ymd_and_hms(2026, 12, day, h, 0, 0).unwrap();
+
+    sqlx::raw_sql(
+        r#"
+INSERT INTO users (id, username, email, email_verified, password_hash, role, is_active, created_at, updated_at)
+VALUES ('hb-user-1', 'hb-user-1', 'hb1@example.invalid', TRUE, 'x', 'user', TRUE, now(), now()),
+       ('hb-user-2', 'hb-user-2', 'hb2@example.invalid', TRUE, 'x', 'user', TRUE, now(), now())
+ON CONFLICT (id) DO NOTHING;
+
+INSERT INTO usage (id, request_id, user_id, provider_name, model, api_format, status, created_at,
+                   input_tokens, output_tokens, total_tokens, total_cost_usd, actual_total_cost_usd, response_time_ms)
+VALUES
+    ('hb-r1', 'hb-r1', 'hb-user-1', 'anthropic', 'claude-sonnet-4-6', 'anthropic:messages', 'completed', '2026-12-01 16:30+00', 100, 50, 150, 1.0, 0.8, 200),
+    ('hb-r2', 'hb-r2', 'hb-user-2', 'anthropic', 'claude-sonnet-4-6', 'anthropic:messages', 'completed', '2026-12-02 15:30+00', 200, 100, 300, 2.0, 1.6, 400),
+    ('hb-r3', 'hb-r3', 'hb-user-1', 'anthropic', 'claude-sonnet-4-6', 'anthropic:messages', 'completed', '2026-12-02 16:30+00', 300, 150, 450, 3.0, 2.4, 300),
+    ('hb-r4', 'hb-r4', 'hb-user-1', 'anthropic', 'claude-sonnet-4-6', 'anthropic:messages', 'completed', '2026-12-02 17:15+00', 400, 200, 600, 4.0, 3.2, 500)
+ON CONFLICT (id) DO NOTHING;
+"#,
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Aggregate the first three hours, leaving 17:00 UTC as trailing raw in the same UTC+8 day (2026-12-03).
+    for bucket in [hour(1, 16), hour(2, 15), hour(2, 16)] {
+        perform_stats_hourly_aggregation_for_hour(&pool, bucket, hour(2, 18))
+            .await
+            .unwrap();
+    }
+
+    // Clear the newest hour's marker to verify newest-first backfill order.
+    sqlx::query(
+        "UPDATE stats_hourly SET dashboard_breakdown_aggregated_at = NULL WHERE hour_utc IN ($1, $2)",
+    )
+    .bind(hour(1, 16))
+    .bind(hour(2, 16))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let next_backfill = next_stats_hourly_dashboard_breakdown_backfill_bucket(&pool, hour(2, 16))
+        .await
+        .unwrap();
+    assert_eq!(next_backfill, Some(hour(2, 16)));
+
+    assert!(
+        backfill_stats_hourly_dashboard_breakdown_for_hour(&pool, hour(2, 16), hour(2, 18))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        backfill_stats_hourly_dashboard_breakdown_for_hour(&pool, hour(1, 16), hour(2, 18))
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    let admin_rows = repository
+        .list_dashboard_daily_breakdown(&UsageDashboardDailyBreakdownQuery {
+            created_from_unix_secs: hour(1, 16).timestamp() as u64,
+            created_until_unix_secs: hour(3, 16).timestamp() as u64,
+            tz_offset_minutes: 480,
+            user_id: None,
+        })
+        .await
+        .unwrap();
+    // 2026-12-02 in UTC+8 = [2026-12-01 16:00Z, 2026-12-02 16:00Z) -> hb-r1 + hb-r2 (2 requests, 450 tokens)
+    // 2026-12-03 in UTC+8 = [2026-12-02 16:00Z, 2026-12-03 16:00Z) -> hb-r3 (hourly) + hb-r4 (raw trailing) merged (2 requests, 1050 tokens)
+    assert_eq!(admin_rows.len(), 2);
+    assert_eq!(admin_rows[0].date, "2026-12-02");
+    assert_eq!(admin_rows[0].requests, 2);
+    assert_eq!(admin_rows[0].total_tokens, 450);
+    assert_eq!(admin_rows[1].date, "2026-12-03");
+    assert_eq!(admin_rows[1].requests, 2);
+    assert_eq!(admin_rows[1].total_tokens, 1050);
+
+    let user_rows = repository
+        .list_dashboard_daily_breakdown(&UsageDashboardDailyBreakdownQuery {
+            created_from_unix_secs: hour(1, 16).timestamp() as u64,
+            created_until_unix_secs: hour(3, 16).timestamp() as u64,
+            tz_offset_minutes: 480,
+            user_id: Some("hb-user-1".to_string()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(user_rows.len(), 2);
+    assert_eq!(user_rows[0].date, "2026-12-02");
+    assert_eq!(user_rows[0].requests, 1);
+    assert_eq!(user_rows[0].total_tokens, 150);
+    assert_eq!(user_rows[1].date, "2026-12-03");
+    assert_eq!(user_rows[1].requests, 2);
+    assert_eq!(user_rows[1].total_tokens, 1050);
 }
