@@ -1,5 +1,10 @@
 import type { ImageProgress } from './requestTrace'
 
+export function usageDetailPath(id: string, isAdmin: boolean): string {
+  const scope = isAdmin ? '/api/admin/usage' : '/api/users/me/usage'
+  return `${scope}/${encodeURIComponent(id)}`
+}
+
 export type RequestStatus = 'pending' | 'streaming' | 'completed' | 'failed' | 'cancelled'
 
 export interface UsageRecord {

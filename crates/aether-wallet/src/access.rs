@@ -87,6 +87,7 @@ impl WalletSnapshot {
 pub enum WalletAccessFailure {
     WalletUnavailable,
     BalanceDenied,
+    DailyQuotaExhausted,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -1,4 +1,5 @@
 import apiClient from './client'
+import { dashboardApi, type RequestBodyField } from './dashboard'
 import type { ImageProgress } from './requestTrace'
 import type { ActivityHeatmap } from '@/types/activity'
 import type { TieredPricingConfig } from './endpoints/types'
@@ -341,6 +342,14 @@ export const meApi = {
   },
 
   // 使用统计
+  getUsageDetail(id: string, signal?: AbortSignal) {
+    return dashboardApi.getRequestDetail(id, { isAdmin: false, signal })
+  },
+
+  getUsageBody(id: string, field: RequestBodyField, signal?: AbortSignal) {
+    return dashboardApi.getRequestBody(id, field, signal, undefined, false)
+  },
+
   async getUsage(params?: {
     start_date?: string
     end_date?: string

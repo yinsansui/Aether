@@ -3745,6 +3745,7 @@ pub(crate) fn execute_execution_runtime_stream<'a>(
             None,
             None,
             &mut cancellation_guard,
+            None,
         )
         .await;
         // The attempt reached its own terminal path, or handed settlement to the
@@ -3763,6 +3764,7 @@ pub(crate) fn execute_execution_runtime_stream_with_retry_scope<'a>(
     plan_kind: &'a str,
     report_kind: Option<String>,
     report_context: Option<serde_json::Value>,
+    on_upstream_start: &'a mut (dyn FnMut() + Send),
 ) -> Pin<
     Box<
         dyn Future<Output = Result<AiAttemptExecutionOutcome<Response<Body>>, GatewayError>>
@@ -3789,6 +3791,7 @@ pub(crate) fn execute_execution_runtime_stream_with_retry_scope<'a>(
             Some(&mut retry_scope),
             Some(&mut fallback_response),
             &mut cancellation_guard,
+            Some(on_upstream_start),
         )
         .await;
         // The attempt reached its own terminal path, or handed settlement to the
@@ -3852,6 +3855,7 @@ async fn execute_execution_runtime_stream_inner(
     mut retry_scope_out: Option<&mut AiAttemptRetryScope>,
     mut retry_fallback_out: Option<&mut Option<Response<Body>>>,
     cancellation_guard: &mut AttemptCancellationGuard,
+    on_upstream_start: Option<&mut (dyn FnMut() + Send)>,
 ) -> Result<Option<Response<Body>>, GatewayError> {
     let stream_started_at = Instant::now();
     let mut stage_trace = RequestStageTrace::from_env();
@@ -3957,6 +3961,9 @@ async fn execute_execution_runtime_stream_inner(
         .and_then(|context| context.candidate_index)
         .map(|value| value.to_string())
         .unwrap_or_else(|| "-".to_string());
+    if let Some(on_upstream_start) = on_upstream_start {
+        on_upstream_start();
+    }
     match maybe_execute_grok_stream(&plan, report_context.as_ref()).await {
         Ok(Some(grok_stream)) => {
             return execute_stream_from_frame_stream_with_retry_scope(

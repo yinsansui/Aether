@@ -1,4 +1,5 @@
 import apiClient from './client'
+import { usageDetailPath } from './usageRecords'
 import { cachedRequest, buildCacheKey } from '@/utils/cache'
 
 const REQUEST_DETAIL_PREFETCH_TTL_MS = 5_000
@@ -469,26 +470,26 @@ export const dashboardApi = {
   },
 
   // 获取请求详情
-  // NOTE: This method now calls the new RESTful API at /api/admin/usage/{id}
   async getRequestDetail(
     requestId: string,
-    options: { includeBodies?: boolean, cacheTtlMs?: number, signal?: AbortSignal } = {}
+    options: { includeBodies?: boolean, cacheTtlMs?: number, signal?: AbortSignal, isAdmin?: boolean } = {}
   ): Promise<RequestDetail> {
+    const isAdmin = options.isAdmin ?? true
     const includeBodies = options.includeBodies ?? false
     const cacheTtlMs = options.cacheTtlMs ?? 0
     const cacheKey = buildCacheKey('dashboard:request-detail', { requestId, includeBodies })
     const fetchDetail = async () => {
-      const response = await apiClient.get<RequestDetail>(`/api/admin/usage/${requestId}`, {
+      const response = await apiClient.get<RequestDetail>(usageDetailPath(requestId, isAdmin), {
         params: { include_bodies: includeBodies },
         ...(options.signal ? { signal: options.signal } : {}),
       })
       return response.data
     }
-    return options.signal ? fetchDetail() : cachedRequest(cacheKey, fetchDetail, cacheTtlMs)
+    return options.signal || !isAdmin ? fetchDetail() : cachedRequest(cacheKey, fetchDetail, cacheTtlMs)
   },
 
-  async getRequestBody(requestId: string, field: RequestBodyField, signal?: AbortSignal, onProgress?: (loaded: number) => void) {
-    const response = await apiClient.get<ArrayBuffer>(`/api/admin/usage/${requestId}`, {
+  async getRequestBody(requestId: string, field: RequestBodyField, signal?: AbortSignal, onProgress?: (loaded: number) => void, isAdmin = true) {
+    const response = await apiClient.get<ArrayBuffer>(usageDetailPath(requestId, isAdmin), {
       params: { include_bodies: true, body_field: field, body_format: 'raw' },
       responseType: 'arraybuffer',
       signal,

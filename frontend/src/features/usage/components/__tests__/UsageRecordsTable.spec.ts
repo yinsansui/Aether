@@ -185,6 +185,25 @@ afterEach(() => {
   vi.useRealTimers()
 })
 
+it('shows a specific failure and opens ordinary-user details on desktop and mobile', async () => {
+  const onShowDetail = vi.fn()
+  const error = '今日可用额度已用完，请在额度重置后重试'
+  const root = mountUsageRecordsTable([buildRecord({ status: 'failed', error_message: error })], {
+    isAdmin: false,
+    onShowDetail,
+  })
+  await nextTick()
+  const desktop = root.querySelector('tbody tr[tabindex="0"]')
+  const mobile = root.querySelector('div[tabindex="0"].cursor-pointer')
+  expect(desktop?.textContent).toContain(error)
+  expect(mobile?.textContent).toContain(error)
+  for (const row of [desktop, mobile]) {
+    row?.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 }))
+    row?.dispatchEvent(new MouseEvent('click', { bubbles: true, button: 0 }))
+  }
+  expect(onShowDetail.mock.calls).toEqual([['usage-1'], ['usage-1']])
+})
+
 describe('UsageRecordsTable', () => {
   it('marks otherwise identical settled rows as peak or off-peak', () => {
     const root = mountUsageRecordsTable([

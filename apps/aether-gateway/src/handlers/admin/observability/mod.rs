@@ -10,4 +10,4 @@ pub(crate) use self::stats::{
     round_to,
 };
 pub(crate) use self::stats::{AdminStatsTimeRange, AdminStatsUsageFilter};
-pub(crate) use self::usage::maybe_build_local_admin_usage_response;
+pub(crate) use self::usage::{build_usage_detail_response, maybe_build_local_admin_usage_response};

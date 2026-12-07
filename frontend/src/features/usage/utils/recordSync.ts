@@ -100,6 +100,10 @@ export function mergeUsageRecordErrorMessage(
 
   if (!next) return existing
 
+  // A legacy list or candidate snapshot can omit the specific failure text.
+  const genericError = /^(?:request_failed|http_\d{3}|[a-z]+(?:_[a-z]+)*_error)$/
+  if (existing && !genericError.test(existing) && genericError.test(next)) return existing
+
   // Detail/trace snapshots may carry a generic runtime message. Do not let that
   // downgrade a provider Cyber Policy refusal already resolved by the usage list.
   if (isCyberPolicyError(existing) && !isCyberPolicyError(next)) return existing

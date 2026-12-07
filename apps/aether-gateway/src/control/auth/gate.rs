@@ -20,6 +20,9 @@ pub(crate) enum GatewayLocalAuthRejection {
     LockedApiKey,
     WalletUnavailable,
     BalanceDenied { remaining: Option<f64> },
+    ApiKeyBalanceDenied,
+    DailyQuotaExhausted,
+    RequestCostExceedsBalance { remaining: Option<f64> },
     ProviderNotAllowed { provider: String },
     ApiFormatNotAllowed { api_format: String },
     ModelNotAllowed { model: String },
@@ -126,10 +129,6 @@ async fn execution_plan_balance_capacity_rejection_inner(
     if auth_context.local_rejection.is_some() {
         return Ok(None);
     }
-    if auth_context.api_key_is_standalone {
-        validate_execution_plan_pricing_configuration_for_plan(state, plan, report_context).await?;
-        return Ok(None);
-    }
     let Some(available_usd) = available_balance_capacity_usd(state, auth_context).await? else {
         validate_execution_plan_pricing_configuration_for_plan(state, plan, report_context).await?;
         return Ok(None);
@@ -141,11 +140,11 @@ async fn execution_plan_balance_capacity_rejection_inner(
             Ok(None)
         }
         Some(_) | None if available_usd <= DAILY_QUOTA_EPSILON_USD => {
-            Ok(Some(GatewayLocalAuthRejection::BalanceDenied {
+            Ok(Some(GatewayLocalAuthRejection::RequestCostExceedsBalance {
                 remaining: Some(0.0),
             }))
         }
-        Some(_) => Ok(Some(GatewayLocalAuthRejection::BalanceDenied {
+        Some(_) => Ok(Some(GatewayLocalAuthRejection::RequestCostExceedsBalance {
             remaining: Some(available_usd),
         })),
         None => Ok(None),
@@ -178,9 +177,13 @@ async fn available_balance_capacity_usd(
     auth_context: &GatewayControlAuthContext,
 ) -> Result<Option<f64>, GatewayError> {
     let quota_started_at = std::time::Instant::now();
-    let quota_result = state
-        .find_user_daily_quota_availability_for_auth(&auth_context.user_id)
-        .await;
+    let quota_result = if auth_context.api_key_is_standalone {
+        Ok(None)
+    } else {
+        state
+            .find_user_daily_quota_availability_for_auth(&auth_context.user_id)
+            .await
+    };
     observe_gateway_stage_ms(
         "auth_capacity_quota",
         quota_started_at.elapsed().as_millis() as u64,
@@ -1696,7 +1699,7 @@ mod tests {
 
         assert_eq!(
             refreshed,
-            Some(GatewayLocalAuthRejection::BalanceDenied {
+            Some(GatewayLocalAuthRejection::RequestCostExceedsBalance {
                 remaining: Some(1.0),
             })
         );
@@ -1830,7 +1833,7 @@ mod tests {
 
         assert_eq!(
             rejection,
-            Some(GatewayLocalAuthRejection::BalanceDenied {
+            Some(GatewayLocalAuthRejection::RequestCostExceedsBalance {
                 remaining: Some(0.0),
             })
         );
@@ -1912,7 +1915,7 @@ mod tests {
 
         assert_eq!(
             rejection,
-            Some(GatewayLocalAuthRejection::BalanceDenied {
+            Some(GatewayLocalAuthRejection::RequestCostExceedsBalance {
                 remaining: Some(50.0),
             })
         );

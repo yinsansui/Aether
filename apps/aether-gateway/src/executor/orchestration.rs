@@ -111,62 +111,61 @@ pub(crate) async fn maybe_execute_sync_via_local_decision(
         let parts_for_task = parts.clone();
         let body_json_for_task = body_json.clone();
         let transfer_tracker_for_task = transfer_tracker.clone();
-        return Ok(LocalExecutionRequestOutcome::responded(
-            build_standard_text_sync_heartbeat_shell_response(
-                state.clone(),
-                parts_for_task,
-                trace_id.to_string(),
-                decision.clone(),
-                plan_kind.to_string(),
-                move |state, parts, trace_id, decision, plan_kind, started_at| async move {
-                    let Some((attempt_source, candidate_count)) =
-                        build_local_openai_chat_sync_attempt_source_for_kind(
-                            &state,
-                            &parts,
-                            trace_id.as_str(),
-                            &decision,
-                            &body_json_for_task,
-                            plan_kind.as_str(),
-                        )
-                        .await?
-                    else {
-                        return Ok(LocalExecutionRequestOutcome::NoPath);
-                    };
+        return build_standard_text_sync_heartbeat_shell_response(
+            state.clone(),
+            parts_for_task,
+            trace_id.to_string(),
+            decision.clone(),
+            plan_kind.to_string(),
+            move |state, parts, trace_id, decision, plan_kind, started_at| async move {
+                let Some((attempt_source, candidate_count)) =
+                    build_local_openai_chat_sync_attempt_source_for_kind(
+                        &state,
+                        &parts,
+                        trace_id.as_str(),
+                        &decision,
+                        &body_json_for_task,
+                        plan_kind.as_str(),
+                    )
+                    .await?
+                else {
+                    return Ok(LocalExecutionRequestOutcome::NoPath);
+                };
 
-                    let outcome =
-                        execute_sync_attempt_source_with_transfer_tracker::<AiSyncAttempt, _>(
+                let outcome =
+                    execute_sync_attempt_source_with_transfer_tracker::<AiSyncAttempt, _>(
+                        &state,
+                        &parts,
+                        trace_id.as_str(),
+                        &decision,
+                        plan_kind.as_str(),
+                        attempt_source,
+                        &transfer_tracker_for_task,
+                    )
+                    .await?;
+                match outcome {
+                    LocalExecutionRequestOutcome::Exhausted(exhaustion) => {
+                        set_local_openai_chat_execution_exhausted_diagnostic(
                             &state,
-                            &parts,
                             trace_id.as_str(),
                             &decision,
                             plan_kind.as_str(),
-                            attempt_source,
-                            &transfer_tracker_for_task,
+                            &body_json_for_task,
+                            candidate_count,
+                        );
+                        record_standard_text_sync_heartbeat_exhaustion(
+                            &state,
+                            exhaustion,
+                            &started_at,
                         )
-                        .await?;
-                    match outcome {
-                        LocalExecutionRequestOutcome::Exhausted(exhaustion) => {
-                            set_local_openai_chat_execution_exhausted_diagnostic(
-                                &state,
-                                trace_id.as_str(),
-                                &decision,
-                                plan_kind.as_str(),
-                                &body_json_for_task,
-                                candidate_count,
-                            );
-                            record_standard_text_sync_heartbeat_exhaustion(
-                                &state,
-                                exhaustion,
-                                &started_at,
-                            )
-                            .await;
-                            Ok(LocalExecutionRequestOutcome::NoPath)
-                        }
-                        outcome => Ok(outcome),
+                        .await;
+                        Ok(LocalExecutionRequestOutcome::NoPath)
                     }
-                },
-            )?,
-        ));
+                    outcome => Ok(outcome),
+                }
+            },
+        )
+        .await;
     }
 
     let outcome = execute_sync_attempt_source_with_transfer_tracker::<AiSyncAttempt, _>(
@@ -271,54 +270,53 @@ pub(crate) async fn maybe_execute_sync_via_local_openai_responses_decision(
         let parts_for_task = parts.clone();
         let body_json_for_task = body_json.clone();
         let transfer_tracker_for_task = transfer_tracker.clone();
-        return Ok(LocalExecutionRequestOutcome::responded(
-            build_standard_text_sync_heartbeat_shell_response(
-                state.clone(),
-                parts_for_task,
-                trace_id.to_string(),
-                decision.clone(),
-                plan_kind.to_string(),
-                move |state, parts, trace_id, decision, plan_kind, started_at| async move {
-                    let Some((attempt_source, _candidate_count)) =
-                        build_local_openai_responses_sync_attempt_source_for_kind(
-                            &state,
-                            &parts,
-                            trace_id.as_str(),
-                            &decision,
-                            &body_json_for_task,
-                            plan_kind.as_str(),
-                        )
-                        .await?
-                    else {
-                        return Ok(LocalExecutionRequestOutcome::NoPath);
-                    };
+        return build_standard_text_sync_heartbeat_shell_response(
+            state.clone(),
+            parts_for_task,
+            trace_id.to_string(),
+            decision.clone(),
+            plan_kind.to_string(),
+            move |state, parts, trace_id, decision, plan_kind, started_at| async move {
+                let Some((attempt_source, _candidate_count)) =
+                    build_local_openai_responses_sync_attempt_source_for_kind(
+                        &state,
+                        &parts,
+                        trace_id.as_str(),
+                        &decision,
+                        &body_json_for_task,
+                        plan_kind.as_str(),
+                    )
+                    .await?
+                else {
+                    return Ok(LocalExecutionRequestOutcome::NoPath);
+                };
 
-                    let outcome =
-                        execute_sync_attempt_source_with_transfer_tracker::<AiSyncAttempt, _>(
+                let outcome =
+                    execute_sync_attempt_source_with_transfer_tracker::<AiSyncAttempt, _>(
+                        &state,
+                        &parts,
+                        trace_id.as_str(),
+                        &decision,
+                        plan_kind.as_str(),
+                        attempt_source,
+                        &transfer_tracker_for_task,
+                    )
+                    .await?;
+                match outcome {
+                    LocalExecutionRequestOutcome::Exhausted(exhaustion) => {
+                        record_standard_text_sync_heartbeat_exhaustion(
                             &state,
-                            &parts,
-                            trace_id.as_str(),
-                            &decision,
-                            plan_kind.as_str(),
-                            attempt_source,
-                            &transfer_tracker_for_task,
+                            exhaustion,
+                            &started_at,
                         )
-                        .await?;
-                    match outcome {
-                        LocalExecutionRequestOutcome::Exhausted(exhaustion) => {
-                            record_standard_text_sync_heartbeat_exhaustion(
-                                &state,
-                                exhaustion,
-                                &started_at,
-                            )
-                            .await;
-                            Ok(LocalExecutionRequestOutcome::NoPath)
-                        }
-                        outcome => Ok(outcome),
+                        .await;
+                        Ok(LocalExecutionRequestOutcome::NoPath)
                     }
-                },
-            )?,
-        ));
+                    outcome => Ok(outcome),
+                }
+            },
+        )
+        .await;
     }
 
     execute_sync_attempt_source_with_transfer_tracker::<AiSyncAttempt, _>(
@@ -391,54 +389,53 @@ pub(crate) async fn maybe_execute_sync_via_standard_family_decision(
         let parts_for_task = parts.clone();
         let body_json_for_task = body_json.clone();
         let transfer_tracker_for_task = transfer_tracker.clone();
-        return Ok(LocalExecutionRequestOutcome::responded(
-            build_standard_text_sync_heartbeat_shell_response(
-                state.clone(),
-                parts_for_task,
-                trace_id.to_string(),
-                decision.clone(),
-                plan_kind.to_string(),
-                move |state, parts, trace_id, decision, plan_kind, started_at| async move {
-                    let Some((attempt_source, _candidate_count)) =
-                        build_standard_family_sync_attempt_source(
-                            &state,
-                            &parts,
-                            trace_id.as_str(),
-                            &decision,
-                            &body_json_for_task,
-                            spec,
-                        )
-                        .await?
-                    else {
-                        return Ok(LocalExecutionRequestOutcome::NoPath);
-                    };
+        return build_standard_text_sync_heartbeat_shell_response(
+            state.clone(),
+            parts_for_task,
+            trace_id.to_string(),
+            decision.clone(),
+            plan_kind.to_string(),
+            move |state, parts, trace_id, decision, plan_kind, started_at| async move {
+                let Some((attempt_source, _candidate_count)) =
+                    build_standard_family_sync_attempt_source(
+                        &state,
+                        &parts,
+                        trace_id.as_str(),
+                        &decision,
+                        &body_json_for_task,
+                        spec,
+                    )
+                    .await?
+                else {
+                    return Ok(LocalExecutionRequestOutcome::NoPath);
+                };
 
-                    let outcome =
-                        execute_sync_attempt_source_with_transfer_tracker::<AiSyncAttempt, _>(
+                let outcome =
+                    execute_sync_attempt_source_with_transfer_tracker::<AiSyncAttempt, _>(
+                        &state,
+                        &parts,
+                        trace_id.as_str(),
+                        &decision,
+                        plan_kind.as_str(),
+                        attempt_source,
+                        &transfer_tracker_for_task,
+                    )
+                    .await?;
+                match outcome {
+                    LocalExecutionRequestOutcome::Exhausted(exhaustion) => {
+                        record_standard_text_sync_heartbeat_exhaustion(
                             &state,
-                            &parts,
-                            trace_id.as_str(),
-                            &decision,
-                            plan_kind.as_str(),
-                            attempt_source,
-                            &transfer_tracker_for_task,
+                            exhaustion,
+                            &started_at,
                         )
-                        .await?;
-                    match outcome {
-                        LocalExecutionRequestOutcome::Exhausted(exhaustion) => {
-                            record_standard_text_sync_heartbeat_exhaustion(
-                                &state,
-                                exhaustion,
-                                &started_at,
-                            )
-                            .await;
-                            Ok(LocalExecutionRequestOutcome::NoPath)
-                        }
-                        outcome => Ok(outcome),
+                        .await;
+                        Ok(LocalExecutionRequestOutcome::NoPath)
                     }
-                },
-            )?,
-        ));
+                    outcome => Ok(outcome),
+                }
+            },
+        )
+        .await;
     }
 
     execute_sync_attempt_source_with_transfer_tracker::<AiSyncAttempt, _>(
@@ -622,54 +619,53 @@ pub(crate) async fn maybe_execute_sync_via_local_same_format_provider_decision(
         let parts_for_task = parts.clone();
         let body_json_for_task = body_json.clone();
         let transfer_tracker_for_task = transfer_tracker.clone();
-        return Ok(LocalExecutionRequestOutcome::responded(
-            build_standard_text_sync_heartbeat_shell_response(
-                state.clone(),
-                parts_for_task,
-                trace_id.to_string(),
-                decision.clone(),
-                plan_kind.to_string(),
-                move |state, parts, trace_id, decision, plan_kind, started_at| async move {
-                    let Some((attempt_source, _candidate_count)) =
-                        build_local_same_format_sync_attempt_source(
-                            &state,
-                            &parts,
-                            trace_id.as_str(),
-                            &decision,
-                            &body_json_for_task,
-                            spec,
-                        )
-                        .await?
-                    else {
-                        return Ok(LocalExecutionRequestOutcome::NoPath);
-                    };
+        return build_standard_text_sync_heartbeat_shell_response(
+            state.clone(),
+            parts_for_task,
+            trace_id.to_string(),
+            decision.clone(),
+            plan_kind.to_string(),
+            move |state, parts, trace_id, decision, plan_kind, started_at| async move {
+                let Some((attempt_source, _candidate_count)) =
+                    build_local_same_format_sync_attempt_source(
+                        &state,
+                        &parts,
+                        trace_id.as_str(),
+                        &decision,
+                        &body_json_for_task,
+                        spec,
+                    )
+                    .await?
+                else {
+                    return Ok(LocalExecutionRequestOutcome::NoPath);
+                };
 
-                    let outcome =
-                        execute_sync_attempt_source_with_transfer_tracker::<AiSyncAttempt, _>(
+                let outcome =
+                    execute_sync_attempt_source_with_transfer_tracker::<AiSyncAttempt, _>(
+                        &state,
+                        &parts,
+                        trace_id.as_str(),
+                        &decision,
+                        plan_kind.as_str(),
+                        attempt_source,
+                        &transfer_tracker_for_task,
+                    )
+                    .await?;
+                match outcome {
+                    LocalExecutionRequestOutcome::Exhausted(exhaustion) => {
+                        record_standard_text_sync_heartbeat_exhaustion(
                             &state,
-                            &parts,
-                            trace_id.as_str(),
-                            &decision,
-                            plan_kind.as_str(),
-                            attempt_source,
-                            &transfer_tracker_for_task,
+                            exhaustion,
+                            &started_at,
                         )
-                        .await?;
-                    match outcome {
-                        LocalExecutionRequestOutcome::Exhausted(exhaustion) => {
-                            record_standard_text_sync_heartbeat_exhaustion(
-                                &state,
-                                exhaustion,
-                                &started_at,
-                            )
-                            .await;
-                            Ok(LocalExecutionRequestOutcome::NoPath)
-                        }
-                        outcome => Ok(outcome),
+                        .await;
+                        Ok(LocalExecutionRequestOutcome::NoPath)
                     }
-                },
-            )?,
-        ));
+                    outcome => Ok(outcome),
+                }
+            },
+        )
+        .await;
     }
 
     execute_sync_attempt_source_with_transfer_tracker::<AiSyncAttempt, _>(
@@ -786,14 +782,49 @@ fn standard_text_sync_heartbeat_client_api_format_for_plan_kind(plan_kind: &str)
     }
 }
 
-fn build_standard_text_sync_heartbeat_shell_response<F, Fut>(
+type SyncHeartbeatOutcome = Result<LocalExecutionRequestOutcome, GatewayError>;
+type SyncHeartbeatReady = tokio::sync::oneshot::Receiver<Option<SyncHeartbeatOutcome>>;
+
+#[derive(Clone, Debug)]
+pub(super) struct SyncHeartbeatStart(
+    std::sync::Arc<
+        std::sync::Mutex<Option<tokio::sync::oneshot::Sender<Option<SyncHeartbeatOutcome>>>>,
+    >,
+);
+
+impl SyncHeartbeatStart {
+    fn new() -> (Self, SyncHeartbeatReady) {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        (
+            Self(std::sync::Arc::new(std::sync::Mutex::new(Some(sender)))),
+            receiver,
+        )
+    }
+
+    pub(super) fn upstream_started(&self) {
+        if let Some(sender) = self.0.lock().expect("heartbeat start lock").take() {
+            let _ = sender.send(None);
+        }
+    }
+
+    fn finish(&self, outcome: SyncHeartbeatOutcome) -> Option<SyncHeartbeatOutcome> {
+        if let Some(sender) = self.0.lock().expect("heartbeat start lock").take() {
+            let _ = sender.send(Some(outcome));
+            None
+        } else {
+            Some(outcome)
+        }
+    }
+}
+
+async fn build_standard_text_sync_heartbeat_shell_response<F, Fut>(
     state: AppState,
-    parts: http::request::Parts,
+    mut parts: http::request::Parts,
     trace_id: String,
     decision: GatewayControlDecision,
     plan_kind: String,
     execute: F,
-) -> Result<Response<Body>, GatewayError>
+) -> SyncHeartbeatOutcome
 where
     F: FnOnce(
             AppState,
@@ -823,23 +854,35 @@ where
     let (tx, rx) = mpsc::channel::<Result<Bytes, IoError>>(1);
     let request_diagnostics = current_request_diagnostics();
     let cancel_on_disconnect = crate::request_lifecycle::cancel_on_client_disconnect();
+    let (start, ready) = SyncHeartbeatStart::new();
+    parts.extensions.insert(start.clone());
 
     tokio::spawn(async move {
         scope_request_diagnostics_with(request_diagnostics, async move {
-            let completion = standard_text_sync_heartbeat_final_bytes(
-                client_api_format.as_str(),
-                redaction_slot.as_ref(),
-                tokio::select! {
-                    biased;
-                    _ = tx.closed(), if cancel_on_disconnect => return,
-                    result = execute(state, parts, trace_id, decision, plan_kind, started_at) => result,
-                },
-            );
-            let bytes = completion.await;
-            let _ = tx.send(Ok(Bytes::from(bytes))).await;
+            let outcome = tokio::select! {
+                biased;
+                _ = tx.closed(), if cancel_on_disconnect => return,
+                result = execute(state, parts, trace_id, decision, plan_kind, started_at) => result,
+            };
+            if let Some(outcome) = start.finish(outcome) {
+                let bytes = standard_text_sync_heartbeat_final_bytes(
+                    client_api_format.as_str(),
+                    redaction_slot.as_ref(),
+                    outcome,
+                )
+                .await;
+                let _ = tx.send(Ok(Bytes::from(bytes))).await;
+            }
         })
         .await;
     });
+
+    if let Some(outcome) = ready
+        .await
+        .map_err(|_| GatewayError::Internal("heartbeat task ended before execution".to_string()))?
+    {
+        return outcome;
+    }
 
     let headers = BTreeMap::from([(
         CONTENT_TYPE.as_str().to_string(),
@@ -866,6 +909,7 @@ where
         },
     )?;
     attach_control_metadata_headers(response, request_id.as_deref(), None)
+        .map(LocalExecutionRequestOutcome::responded)
 }
 
 async fn record_standard_text_sync_heartbeat_exhaustion(
@@ -879,6 +923,7 @@ async fn record_standard_text_sync_heartbeat_exhaustion(
         started_at,
         "Standard text sync heartbeat exhausted all local candidates",
         EXECUTION_PATH_LOCAL_EXECUTION_RUNTIME_MISS,
+        None,
         None,
     )
     .await;
@@ -1084,15 +1129,15 @@ fn standard_text_sync_heartbeat_error_kind(status_code: u16) -> LocalCoreSyncErr
     }
 }
 
-fn build_openai_image_sync_heartbeat_shell_response(
+async fn build_openai_image_sync_heartbeat_shell_response(
     state: AppState,
     request_path: String,
     trace_id: String,
     decision: GatewayControlDecision,
     plan_kind: String,
     attempts: Vec<AiSyncAttempt>,
-    transfer_tracker: ProviderTransferTracker,
-) -> Result<Response<Body>, GatewayError> {
+    mut transfer_tracker: ProviderTransferTracker,
+) -> SyncHeartbeatOutcome {
     let request_id = attempts
         .first()
         .map(|attempt| attempt.plan.request_id.clone())
@@ -1104,6 +1149,8 @@ fn build_openai_image_sync_heartbeat_shell_response(
     let request_diagnostics = current_request_diagnostics();
     let cancel_on_disconnect = crate::request_lifecycle::cancel_on_client_disconnect();
 
+    let (start, ready) = SyncHeartbeatStart::new();
+    transfer_tracker.sync_heartbeat_start = Some(start.clone());
     tokio::spawn(async move {
         scope_request_diagnostics_with(request_diagnostics, async move {
             let execution = execute_openai_image_sync_heartbeat_attempts(
@@ -1121,11 +1168,20 @@ fn build_openai_image_sync_heartbeat_shell_response(
                 _ = tx.closed(), if cancel_on_disconnect => return,
                 result = execution => result,
             };
-            let bytes = openai_image_sync_heartbeat_final_bytes(outcome).await;
-            let _ = tx.send(Ok(Bytes::from(bytes))).await;
+            if let Some(outcome) = start.finish(outcome) {
+                let bytes = openai_image_sync_heartbeat_final_bytes(outcome).await;
+                let _ = tx.send(Ok(Bytes::from(bytes))).await;
+            }
         })
         .await;
     });
+
+    if let Some(outcome) = ready
+        .await
+        .map_err(|_| GatewayError::Internal("heartbeat task ended before execution".to_string()))?
+    {
+        return outcome;
+    }
 
     let headers = BTreeMap::from([(
         CONTENT_TYPE.as_str().to_string(),
@@ -1152,6 +1208,7 @@ fn build_openai_image_sync_heartbeat_shell_response(
         },
     )?;
     attach_control_metadata_headers(response, request_id.as_deref(), None)
+        .map(LocalExecutionRequestOutcome::responded)
 }
 
 async fn execute_openai_image_sync_heartbeat_attempts(
@@ -1187,6 +1244,7 @@ async fn execute_openai_image_sync_heartbeat_attempts(
                 &started_at,
                 "OpenAI image sync heartbeat exhausted all local candidates",
                 EXECUTION_PATH_LOCAL_EXECUTION_RUNTIME_MISS,
+                None,
                 None,
             )
             .await;
@@ -1321,17 +1379,16 @@ pub(crate) async fn maybe_execute_sync_via_local_image_decision(
         while let Some(attempt) = attempt_source.next_execution_attempt().await? {
             attempts.push(attempt);
         }
-        return Ok(LocalExecutionRequestOutcome::responded(
-            build_openai_image_sync_heartbeat_shell_response(
-                state.clone(),
-                parts.uri.path().to_string(),
-                trace_id.to_string(),
-                decision.clone(),
-                plan_kind.to_string(),
-                attempts,
-                transfer_tracker.clone(),
-            )?,
-        ));
+        return build_openai_image_sync_heartbeat_shell_response(
+            state.clone(),
+            parts.uri.path().to_string(),
+            trace_id.to_string(),
+            decision.clone(),
+            plan_kind.to_string(),
+            attempts,
+            transfer_tracker.clone(),
+        )
+        .await;
     }
 
     let outcome = execute_sync_attempt_source_with_transfer_tracker::<AiSyncAttempt, _>(
@@ -1569,12 +1626,14 @@ mod tests {
 
     struct TestSyncAttemptSource {
         attempts: VecDeque<AiSyncAttempt>,
+        wait_after_attempts: bool,
     }
 
     impl TestSyncAttemptSource {
         fn new(attempts: Vec<AiSyncAttempt>) -> Self {
             Self {
                 attempts: VecDeque::from(attempts),
+                wait_after_attempts: false,
             }
         }
     }
@@ -1582,6 +1641,9 @@ mod tests {
     #[async_trait::async_trait]
     impl LocalExecutionAttemptSource<AiSyncAttempt> for TestSyncAttemptSource {
         async fn next_execution_attempt(&mut self) -> Result<Option<AiSyncAttempt>, GatewayError> {
+            if self.wait_after_attempts && self.attempts.is_empty() {
+                return std::future::pending().await;
+            }
             Ok(self.attempts.pop_front())
         }
 
@@ -1920,9 +1982,13 @@ mod tests {
                 )],
                 ProviderTransferTracker::default(),
             )
+            .await
         })
         .await
         .expect("heartbeat shell should build");
+        let LocalExecutionRequestOutcome::Responded(response) = response else {
+            panic!("heartbeat should return an HTTP response");
+        };
 
         let body = to_bytes(
             response.into_body(),
@@ -2237,6 +2303,110 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sync_heartbeat_preserves_rejection_before_upstream_start() {
+        let (parts, _) = http::Request::builder()
+            .uri("/v1/responses")
+            .body(())
+            .unwrap()
+            .into_parts();
+        let outcome = build_standard_text_sync_heartbeat_shell_response(
+            AppState::new().unwrap(),
+            parts,
+            "trace-pre-upstream-rejected".to_string(),
+            test_standard_text_heartbeat_decision(),
+            TEST_STANDARD_TEXT_SYNC_PLAN_KIND.to_string(),
+            |_, _, trace_id, decision, _, _| async move {
+                crate::api::response::build_coded_local_error_response(
+                    &trace_id,
+                    Some(&decision),
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "request_cost_exceeds_balance",
+                    "可用余额不足以覆盖本次请求的预计费用",
+                )
+                .map(LocalExecutionRequestOutcome::responded)
+            },
+        )
+        .await
+        .unwrap();
+        let LocalExecutionRequestOutcome::Responded(response) = outcome else {
+            panic!("pre-upstream rejection should reach the frontdoor");
+        };
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            response.headers()["x-aether-error-code"],
+            "request_cost_exceeds_balance"
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_heartbeat_records_planning_timeout_after_upstream_retry() {
+        let (mut state, usage_repository) = heartbeat_usage_test_state(json!({}));
+        Arc::make_mut(&mut state.frontdoor_runtime_guards).local_execution_planning_timeout =
+            Duration::from_millis(10);
+        let state = state.with_execution_runtime_sync_override_for_tests(|plan| {
+            Ok(test_openai_image_execution_result(
+                plan,
+                StatusCode::TOO_MANY_REQUESTS.as_u16(),
+                json!({"error": {"message": "retry this candidate"}}),
+            ))
+        });
+        let (parts, _) = http::Request::post("/v1/responses")
+            .body(())
+            .unwrap()
+            .into_parts();
+        let request_id = "trace-standard-text-heartbeat-retry";
+        let outcome = build_standard_text_sync_heartbeat_shell_response(
+            state,
+            parts,
+            request_id.to_string(),
+            test_standard_text_heartbeat_decision(),
+            TEST_STANDARD_TEXT_SYNC_PLAN_KIND.to_string(),
+            |state, parts, trace_id, decision, plan_kind, _| async move {
+                execute_sync_attempt_source::<AiSyncAttempt, _>(
+                    &state,
+                    &parts,
+                    &trace_id,
+                    &decision,
+                    &plan_kind,
+                    TestSyncAttemptSource {
+                        attempts: [test_standard_text_heartbeat_attempt(
+                            0,
+                            "endpoint-retry",
+                            "candidate-retry",
+                            "openai:responses:compact",
+                        )]
+                        .into(),
+                        wait_after_attempts: true,
+                    },
+                )
+                .await
+            },
+        )
+        .await
+        .unwrap();
+        let LocalExecutionRequestOutcome::Responded(response) = outcome else {
+            panic!("heartbeat should return an HTTP response");
+        };
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"]["upstream_status"], json!(504));
+        let usage = usage_repository
+            .find_by_request_id(request_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(usage.status, "failed");
+        assert_eq!(usage.status_code, Some(504));
+        assert_eq!(
+            usage.provider_endpoint_id.as_deref(),
+            Some("endpoint-retry")
+        );
+    }
+
+    #[tokio::test]
     async fn standard_text_sync_heartbeat_shell_sends_whitespace_before_background_finishes() {
         let state = AppState::new().expect("state should build");
         let (parts, _) = http::Request::builder()
@@ -2253,7 +2423,12 @@ mod tests {
             "trace-standard-text-heartbeat-shell".to_string(),
             test_standard_text_heartbeat_decision(),
             TEST_STANDARD_TEXT_SYNC_PLAN_KIND.to_string(),
-            move |_state, _parts, _trace_id, _decision, _plan_kind, _started_at| async move {
+            move |_state, parts, _trace_id, _decision, _plan_kind, _started_at| async move {
+                parts
+                    .extensions
+                    .get::<super::SyncHeartbeatStart>()
+                    .unwrap()
+                    .upstream_started();
                 let _ = release_rx.await;
                 Ok(LocalExecutionRequestOutcome::responded(
                     Response::builder()
@@ -2263,7 +2438,11 @@ mod tests {
                 ))
             },
         )
+        .await
         .expect("heartbeat shell should build");
+        let LocalExecutionRequestOutcome::Responded(response) = response else {
+            panic!("heartbeat should return an HTTP response");
+        };
         let mut body_stream = response.into_body().into_data_stream();
 
         let first = body_stream
@@ -2309,6 +2488,11 @@ mod tests {
                         .is_some(),
                     "background request parts should carry admission"
                 );
+                parts
+                    .extensions
+                    .get::<super::SyncHeartbeatStart>()
+                    .unwrap()
+                    .upstream_started();
                 let _ = started_tx.send(());
                 let _ = release_rx.await;
                 Ok(LocalExecutionRequestOutcome::responded(
@@ -2319,7 +2503,11 @@ mod tests {
                 ))
             },
         )
+        .await
         .expect("heartbeat shell should build");
+        let LocalExecutionRequestOutcome::Responded(response) = response else {
+            panic!("heartbeat should return an HTTP response");
+        };
 
         started_rx.await.expect("background execution should start");
         drop(response);
@@ -2356,18 +2544,28 @@ mod tests {
                 .body(())
                 .unwrap()
                 .into_parts();
-            build_standard_text_sync_heartbeat_shell_response(
+            let outcome = build_standard_text_sync_heartbeat_shell_response(
                 AppState::new().unwrap(),
                 parts,
                 "trace-heartbeat-disconnect".to_string(),
                 test_standard_text_heartbeat_decision(),
                 TEST_STANDARD_TEXT_SYNC_PLAN_KIND.to_string(),
-                move |_, _, _, _, _, _| async move {
+                move |_, parts, _, _, _, _| async move {
+                    parts
+                        .extensions
+                        .get::<super::SyncHeartbeatStart>()
+                        .unwrap()
+                        .upstream_started();
                     started_tx.send(()).unwrap();
                     release_rx.await.unwrap();
                     Ok(LocalExecutionRequestOutcome::NoPath)
                 },
             )
+            .await?;
+            let LocalExecutionRequestOutcome::Responded(response) = outcome else {
+                panic!("heartbeat should return an HTTP response");
+            };
+            Ok(response)
         })
         .await
         .unwrap();
@@ -2417,9 +2615,13 @@ mod tests {
                     .await
                 },
             )
+            .await
         })
         .await
         .expect("heartbeat shell should build");
+        let LocalExecutionRequestOutcome::Responded(response) = response else {
+            panic!("heartbeat should return an HTTP response");
+        };
 
         let body = to_bytes(
             response.into_body(),

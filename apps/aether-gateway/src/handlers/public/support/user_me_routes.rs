@@ -212,6 +212,19 @@ pub(crate) async fn maybe_build_local_users_me_response(
         Some("usage") if request_context.request_path == "/api/users/me/usage" => {
             Some(handle_users_me_usage_get(state, request_context, headers).await)
         }
+        Some("usage_detail") => {
+            let mut response = super::user_me_usage::handle_users_me_usage_detail_get(
+                state,
+                request_context,
+                headers,
+            )
+            .await;
+            response
+                .headers_mut()
+                .entry(http::header::CACHE_CONTROL)
+                .or_insert(http::HeaderValue::from_static("no-store"));
+            Some(response)
+        }
         Some("usage_active") if request_context.request_path == "/api/users/me/usage/active" => {
             Some(handle_users_me_usage_active_get(state, request_context, headers).await)
         }

@@ -556,6 +556,9 @@ async fn assert_ai_route_locally_denied_after_execution_runtime_miss_with_reques
     if request_path.trim_end_matches('/') == "/v1/messages" {
         assert_eq!(payload["type"], "error");
         assert_eq!(payload["error"]["type"], "overloaded_error");
+    } else if route_family == "gemini" && route_kind != "files" {
+        assert_eq!(payload["error"]["code"], 503);
+        assert_eq!(payload["error"]["status"], "UNAVAILABLE");
     } else {
         assert!(payload.get("type").is_none());
         assert_eq!(payload["error"]["type"], "http_error");

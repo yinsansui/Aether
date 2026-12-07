@@ -75,11 +75,15 @@ async fn resolve_wallet_auth_gate_with_cache(
                 ))));
             }
             if !wallet_is_unlimited
-                && decision.failure.is_none()
+                && decision.failure != Some(WalletAccessFailure::WalletUnavailable)
                 && !quota.allow_wallet_overage
                 && !has_remaining_quota
             {
-                return Ok(Some(WalletAccessDecision::balance_denied(Some(0.0))));
+                return Ok(Some(WalletAccessDecision {
+                    allowed: false,
+                    remaining: Some(0.0),
+                    failure: Some(WalletAccessFailure::DailyQuotaExhausted),
+                }));
             }
         }
     }
@@ -88,10 +92,17 @@ async fn resolve_wallet_auth_gate_with_cache(
 
 pub(crate) fn local_rejection_from_wallet_access(
     decision: &WalletAccessDecision,
+    standalone: bool,
 ) -> Option<GatewayLocalAuthRejection> {
     match decision.failure.as_ref() {
         Some(WalletAccessFailure::WalletUnavailable) => {
             Some(GatewayLocalAuthRejection::WalletUnavailable)
+        }
+        Some(WalletAccessFailure::DailyQuotaExhausted) => {
+            Some(GatewayLocalAuthRejection::DailyQuotaExhausted)
+        }
+        Some(WalletAccessFailure::BalanceDenied) if standalone => {
+            Some(GatewayLocalAuthRejection::ApiKeyBalanceDenied)
         }
         Some(WalletAccessFailure::BalanceDenied) => {
             Some(GatewayLocalAuthRejection::BalanceDenied {
@@ -184,7 +195,7 @@ mod tests {
         let decision = map_wallet_snapshot(&stored).access_decision(false);
         assert_eq!(decision.failure, Some(WalletAccessFailure::BalanceDenied));
         assert_eq!(
-            local_rejection_from_wallet_access(&decision),
+            local_rejection_from_wallet_access(&decision, false),
             Some(GatewayLocalAuthRejection::BalanceDenied {
                 remaining: Some(0.0),
             })
@@ -246,7 +257,7 @@ mod tests {
         assert!(!decision.allowed);
         assert_eq!(decision.failure, Some(WalletAccessFailure::BalanceDenied));
         assert_eq!(
-            local_rejection_from_wallet_access(&decision),
+            local_rejection_from_wallet_access(&decision, false),
             Some(GatewayLocalAuthRejection::BalanceDenied {
                 remaining: Some(0.0),
             })
@@ -269,6 +280,27 @@ mod tests {
         assert!(decision.allowed);
         assert_eq!(decision.failure, None);
         assert_eq!(decision.remaining, Some(4.0));
+    }
+
+    #[tokio::test]
+    async fn exhausted_non_overage_quota_is_distinct_from_wallet_balance() {
+        let state = state_with_wallet_and_quota(
+            empty_user_wallet(),
+            Some(quota_availability(10.0, 0.0, false)),
+        );
+        let decision = resolve_wallet_auth_gate(&state, &ordinary_user_api_key_snapshot())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            local_rejection_from_wallet_access(&decision, false),
+            Some(GatewayLocalAuthRejection::DailyQuotaExhausted)
+        );
+        let decision = map_wallet_snapshot(&empty_user_wallet()).access_decision(false);
+        assert_eq!(
+            local_rejection_from_wallet_access(&decision, true),
+            Some(GatewayLocalAuthRejection::ApiKeyBalanceDenied)
+        );
     }
 
     #[tokio::test]

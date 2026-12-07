@@ -26,6 +26,12 @@ function buildUsageRecord(overrides: Partial<UsageRecord> = {}): UsageRecord {
   }
 }
 
+it('keeps a specific failure message when a sparse update supplies a legacy placeholder', () => {
+  expect(mergeUsageRecordErrorMessage('上游渠道额度暂不可用', 'http_503')).toBe('上游渠道额度暂不可用')
+  expect(mergeUsageRecordErrorMessage('request_failed', 'provider credit exhausted')).toBe('provider credit exhausted')
+  expect(mergeUsageRecordErrorMessage('旧错误', null, { authoritative: true })).toBeUndefined()
+})
+
 describe('syncUsageRecordStreamResolution', () => {
   it('updates the matching row with resolved client and upstream stream modes', () => {
     const records = [

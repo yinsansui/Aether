@@ -117,9 +117,9 @@
       @show-detail="showRequestDetail"
     />
 
-    <!-- 请求详情抽屉 - 仅管理员可见 -->
+    <!-- 请求详情抽屉 -->
     <RequestDetailDrawer
-      v-if="isAdminPage"
+      :is-admin="isAdminPage"
       :is-open="detailModalOpen"
       :request-id="selectedRequestId"
       :summary-record="selectedRequestSummary"
@@ -1124,8 +1124,12 @@ async function handleManualRefresh() {
 }
 
 // 显示请求详情
+watch(isAdminPage, () => {
+  detailModalOpen.value = false
+  selectedRequestId.value = null
+})
+
 function showRequestDetail(id: string) {
-  if (!isAdminPage.value) return
   selectedRequestId.value = id
   detailModalOpen.value = true
 }

@@ -8671,6 +8671,11 @@ ORDER BY api_key_id ASC
                     let previous_usage =
                         find_usage_by_request_id_in_tx(tx, &usage.request_id).await?;
                     if let Some(previous) = previous_usage.as_ref() {
+                        if previous.user_id.is_some() && previous.user_id != usage.user_id {
+                            return Err(DataLayerError::InvalidInput(
+                                "usage request ID belongs to a different user".to_string(),
+                            ));
+                        }
                         if !usage_lifecycle_update_allowed(
                             &previous.status,
                             &previous.billing_status,
@@ -10037,6 +10042,7 @@ DO UPDATE SET
     CAST(EXTRACT(EPOCH FROM "usage".created_at) AS BIGINT)
   )
   WHERE "usage".billing_status = 'pending'
+  AND ("usage".user_id IS NULL OR "usage".user_id = EXCLUDED.user_id)
   AND "usage".status IN ('pending', 'streaming')
   AND "usage".finalized_at IS NULL
   AND EXCLUDED.updated_at_unix_secs >= COALESCE(

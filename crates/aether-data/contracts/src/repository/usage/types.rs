@@ -387,7 +387,7 @@ impl StoredRequestUsageAudit {
         total_cost_usd: f64,
         actual_total_cost_usd: f64,
         status_code: Option<i32>,
-        _error_message: Option<String>,
+        error_message: Option<String>,
         error_category: Option<String>,
         response_time_ms: Option<i32>,
         first_byte_time_ms: Option<i32>,
@@ -469,7 +469,9 @@ impl StoredRequestUsageAudit {
             total_cost_usd,
             actual_total_cost_usd,
             status_code: parse_u16(status_code, "usage.status_code")?,
-            error_message: None,
+            error_message: error_message
+                .as_deref()
+                .and_then(super::policy::sanitize_usage_error_message),
             error_category: super::policy::sanitize_usage_error_category(error_category),
             response_time_ms: parse_optional_u64(response_time_ms, "usage.response_time_ms")?,
             first_byte_time_ms: parse_optional_u64(first_byte_time_ms, "usage.first_byte_time_ms")?,

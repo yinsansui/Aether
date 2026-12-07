@@ -4,6 +4,7 @@ const { getMock } = vi.hoisted(() => ({ getMock: vi.fn() }))
 vi.mock('@/api/client', () => ({ default: { get: getMock } }))
 
 import { dashboardApi } from '@/api/dashboard'
+import { meApi } from '@/api/me'
 import { requestTraceApi } from '@/api/requestTrace'
 import { cache } from '@/utils/cache'
 
@@ -14,6 +15,19 @@ beforeEach(() => {
 })
 
 describe('dashboard body loading', () => {
+  it('routes user details and raw bodies to the authenticated self endpoint', async () => {
+    await meApi.getUsageDetail('usage-1')
+    expect(getMock).toHaveBeenCalledWith('/api/users/me/usage/usage-1', { params: { include_bodies: false } })
+    const bytes = new ArrayBuffer(20)
+    getMock.mockResolvedValue({ data: bytes, headers: { 'x-aether-body-encoding': 'json', 'x-aether-usage-id': 'usage-1', 'x-aether-body-field': 'response_body' } })
+    await expect(meApi.getUsageBody('usage-1', 'response_body')).resolves.toEqual({ bytes, encoding: 'json' })
+    expect(getMock).toHaveBeenLastCalledWith('/api/users/me/usage/usage-1', {
+      params: { include_bodies: true, body_field: 'response_body', body_format: 'raw' },
+      responseType: 'arraybuffer',
+      signal: undefined,
+    })
+  })
+
   it('reports download progress so diagnostic exports can abort oversized bodies', async () => {
     const onProgress = vi.fn()
     getMock.mockResolvedValue({ data: new ArrayBuffer(0), headers: { 'x-aether-body-encoding': 'json', 'x-aether-usage-id': 'usage-1', 'x-aether-body-field': 'response_body' } })

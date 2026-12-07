@@ -6609,6 +6609,136 @@ async fn gateway_handles_users_me_usage_active_locally_without_proxying_upstream
 }
 
 #[tokio::test]
+async fn gateway_user_usage_detail_is_owner_scoped_for_json_and_raw_bodies() {
+    let now = Utc::now();
+    let mut user = sample_auth_user(now);
+    user.role = "user".to_string();
+    let token = build_test_auth_token(
+        "access",
+        serde_json::Map::from_iter([
+            ("user_id".to_string(), json!(user.id)),
+            ("role".to_string(), json!(user.role)),
+            (
+                "created_at".to_string(),
+                json!(user.created_at.map(|value| value.to_rfc3339())),
+            ),
+            ("session_id".to_string(), json!("session-usage-detail")),
+        ]),
+        now + chrono::Duration::hours(1),
+    );
+    let mut own = sample_user_usage_audit(
+        "usage-own",
+        "request-own",
+        &user.id,
+        "gpt-4.1",
+        "OpenAI",
+        "failed",
+        now,
+    );
+    own.error_message = Some("upstream credit exhausted".to_string());
+    own.client_response_body = Some(json!({"error": {"message": "client saw credit exhausted"}}));
+    own.response_body = Some(json!({"error": {"message": "upstream credit exhausted"}}));
+    own.request_body = Some(json!({"model": "gpt-4.1"}));
+    own.provider_request_headers = Some(json!({
+        "authorization": "Bearer provider-private-token", "content-type": "application/json",
+    }));
+    let mut other = own.clone();
+    other.id = "usage-other".to_string();
+    other.request_id = "request-other".to_string();
+    other.user_id = Some("user-other".to_string());
+    let usage_repository = Arc::new(InMemoryUsageReadRepository::seed(vec![own, other]));
+    let state = AppState::new()
+        .unwrap()
+        .with_data_state_for_tests(GatewayDataState::with_user_wallet_and_usage_for_tests(
+            Arc::new(InMemoryUserReadRepository::seed_auth_users(vec![user])),
+            Arc::new(InMemoryWalletRepository::seed(vec![sample_auth_wallet(
+                "user-auth-1",
+                now,
+            )])),
+            usage_repository,
+        ))
+        .with_auth_sessions_for_tests([sample_auth_session(
+            "user-auth-1",
+            "session-usage-detail",
+            "device-detail",
+            "unused",
+            now,
+        )]);
+    let gateway = build_router_with_state(state);
+    let send = |request| super::super::send_request(gateway.clone(), request);
+    let get = |path: &str| {
+        let request = Request::builder()
+            .uri(path)
+            .header("authorization", format!("Bearer {token}"))
+            .header("x-client-device-id", "device-detail")
+            .header("user-agent", "AetherTest/1.0")
+            .body(Body::empty())
+            .unwrap();
+        send(request)
+    };
+    let read_json = |response: axum::response::Response| async move {
+        serde_json::from_slice::<serde_json::Value>(
+            &to_bytes(response.into_body(), 1024 * 1024).await.unwrap(),
+        )
+        .unwrap()
+    };
+
+    let response = send(
+        Request::builder()
+            .uri("/api/users/me/usage/usage-own")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let response = get("/api/users/me/usage/usage-own?include_bodies=false").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let detail = read_json(response).await;
+    assert_eq!(detail["error_message"], "upstream credit exhausted");
+    assert_eq!(
+        detail["client_error"]["message"],
+        "client saw credit exhausted"
+    );
+    assert_eq!(
+        detail["upstream_error"]["message"],
+        "upstream credit exhausted"
+    );
+    assert!(detail["failure_summary"].is_object());
+    assert!(detail["request_body"].is_null());
+    assert!(detail["provider_request_headers"]["authorization"].is_null());
+
+    let raw_query = "?include_bodies=true&body_field=request_body&body_format=raw";
+    let response = get(&format!("/api/users/me/usage/usage-own{raw_query}")).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["x-aether-usage-id"], "usage-own");
+    let body = read_json(response).await;
+    assert_eq!(body["model"], "gpt-4.1");
+
+    for id in ["usage-other", "usage-missing"] {
+        for query in ["?include_bodies=false", raw_query, "?body_field=invalid"] {
+            let response = get(&format!("/api/users/me/usage/{id}{query}")).await;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        }
+    }
+    assert_eq!(
+        get("/api/users/me/usage/usage-own/replay").await.status(),
+        StatusCode::NOT_FOUND
+    );
+    let list = read_json(get("/api/users/me/usage").await).await;
+    assert_eq!(
+        list["records"][0]["error_message"],
+        "upstream credit exhausted"
+    );
+    assert_eq!(list["records"].as_array().unwrap().len(), 1);
+    let active = read_json(get("/api/users/me/usage/active?ids=usage-own,usage-other").await).await;
+    assert_eq!(
+        active["requests"][0]["error_message"],
+        "upstream credit exhausted"
+    );
+    assert_eq!(active["requests"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn gateway_handles_users_me_usage_interval_timeline_and_heatmap_locally_without_proxying_upstream(
 ) {
     let now = Utc::now();

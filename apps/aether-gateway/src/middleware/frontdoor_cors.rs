@@ -33,6 +33,8 @@ fn apply_frontdoor_cors_headers(
         http::header::ACCESS_CONTROL_EXPOSE_HEADERS,
         HeaderValue::from_static(if headers.contains_key("x-aether-body-field") {
             "*, X-Aether-Body-Encoding, X-Aether-Body-Field, X-Aether-Body-Error, X-Aether-Usage-Id"
+        } else if headers.contains_key("x-aether-error-code") {
+            "*, X-Aether-Error-Code"
         } else {
             "*"
         }),

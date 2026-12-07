@@ -2906,6 +2906,11 @@ impl UsageWriteRepository for InMemoryUsageReadRepository {
         let mut by_request_id = self.by_request_id.write().expect("usage repository lock");
         let existing = by_request_id.get(&usage.request_id).cloned();
         if let Some(existing) = existing.as_ref() {
+            if existing.user_id.is_some() && existing.user_id != usage.user_id {
+                return Err(DataLayerError::InvalidInput(
+                    "usage request ID belongs to a different user".to_string(),
+                ));
+            }
             if !usage_lifecycle_update_allowed(
                 &existing.status,
                 &existing.billing_status,

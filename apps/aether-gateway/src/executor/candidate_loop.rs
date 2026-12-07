@@ -19,6 +19,7 @@ use tracing::{debug, warn, Instrument};
 
 use crate::ai_serving::LocalExecutionAttemptSource;
 use crate::clock::current_unix_ms;
+use crate::constants::EXECUTION_PATH_LOCAL_EXECUTION_RUNTIME_MISS;
 use crate::control::GatewayControlDecision;
 use crate::execution_runtime::{
     acquire_upstream_execution_gate, build_transport_error_stop_response,
@@ -29,7 +30,8 @@ use crate::execution_runtime::{
 };
 use crate::executor::{
     attach_deferred_usage_context, build_local_execution_exhaustion,
-    mark_deferred_upstream_response, LocalExecutionRequestOutcome,
+    mark_deferred_upstream_response, record_failed_usage_for_exhausted_request,
+    LocalExecutionRequestOutcome,
 };
 use crate::handlers::shared::provider_pool::release_admin_provider_pool_key_lease;
 use crate::log_ids::short_request_id;
@@ -153,18 +155,21 @@ where
             )
             .await;
         }
-        match loop_result? {
+        let outcome = match loop_result? {
             AiAttemptLoopOutcome::Responded(response) => {
-                Ok(LocalExecutionRequestOutcome::responded(response))
+                LocalExecutionRequestOutcome::responded(response)
             }
-            AiAttemptLoopOutcome::Deferred(response) => Ok(
-                LocalExecutionRequestOutcome::responded(mark_deferred_upstream_response(response)),
-            ),
+            AiAttemptLoopOutcome::Deferred(response) => {
+                LocalExecutionRequestOutcome::responded(mark_deferred_upstream_response(response))
+            }
             AiAttemptLoopOutcome::Exhausted(exhaustion) => {
-                Ok(LocalExecutionRequestOutcome::Exhausted(exhaustion))
+                LocalExecutionRequestOutcome::Exhausted(exhaustion)
             }
-            AiAttemptLoopOutcome::NoPath => Ok(LocalExecutionRequestOutcome::NoPath),
-        }
+            AiAttemptLoopOutcome::NoPath => LocalExecutionRequestOutcome::NoPath,
+        };
+        transfer_tracker
+            .finish_candidate_loop(state, decision, Ok(outcome))
+            .await
     }
     .instrument(span)
     .await
@@ -246,7 +251,9 @@ where
             )
             .await;
         }
-        loop_result
+        transfer_tracker
+            .finish_candidate_loop(state, decision, loop_result)
+            .await
     }
     .instrument(span)
     .await
@@ -370,6 +377,18 @@ where
         {
             return Ok(AiAttemptExecutionOutcome::Responded(response));
         }
+        let heartbeat_start = self
+            .parts
+            .extensions
+            .get::<super::orchestration::SyncHeartbeatStart>()
+            .or(self.transfer_tracker.sync_heartbeat_start.as_ref());
+        let mut upstream_started = false;
+        let mut on_upstream_start = || {
+            upstream_started = true;
+            if let Some(start) = heartbeat_start {
+                start.upstream_started();
+            }
+        };
         let upstream_execution_gate_held_started_at = std::time::Instant::now();
         let deferred_report_context = report_context.clone();
         let execution = execute_execution_runtime_sync_with_retry_scope(
@@ -381,6 +400,7 @@ where
             self.plan_kind,
             attempt.report_kind(),
             report_context,
+            &mut on_upstream_start,
         )
         .await;
         let execution = match execution {
@@ -419,6 +439,11 @@ where
                 fallback_response: None,
                 ..
             } => {}
+        }
+        if upstream_started && matches!(execution, AiAttemptExecutionOutcome::Retry { .. }) {
+            self.transfer_tracker
+                .record_failed_upstream_attempt(attempt)
+                .await;
         }
         Ok(execution)
     }
@@ -533,18 +558,21 @@ where
             )
             .await;
         }
-        match loop_result? {
+        let outcome = match loop_result? {
             AiAttemptLoopOutcome::Responded(response) => {
-                Ok(LocalExecutionRequestOutcome::responded(response))
+                LocalExecutionRequestOutcome::responded(response)
             }
-            AiAttemptLoopOutcome::Deferred(response) => Ok(
-                LocalExecutionRequestOutcome::responded(mark_deferred_upstream_response(response)),
-            ),
+            AiAttemptLoopOutcome::Deferred(response) => {
+                LocalExecutionRequestOutcome::responded(mark_deferred_upstream_response(response))
+            }
             AiAttemptLoopOutcome::Exhausted(exhaustion) => {
-                Ok(LocalExecutionRequestOutcome::Exhausted(exhaustion))
+                LocalExecutionRequestOutcome::Exhausted(exhaustion)
             }
-            AiAttemptLoopOutcome::NoPath => Ok(LocalExecutionRequestOutcome::NoPath),
-        }
+            AiAttemptLoopOutcome::NoPath => LocalExecutionRequestOutcome::NoPath,
+        };
+        transfer_tracker
+            .finish_candidate_loop(state, decision, Ok(outcome))
+            .await
     }
     .instrument(span)
     .await
@@ -622,7 +650,9 @@ where
             )
             .await;
         }
-        loop_result
+        transfer_tracker
+            .finish_candidate_loop(state, decision, loop_result)
+            .await
     }
     .instrument(span)
     .await
@@ -656,6 +686,7 @@ struct ProviderTransferStateTracker {
     by_provider: BTreeMap<String, ProviderTransferState>,
     exhausted_provider_ids: BTreeSet<String>,
     global: GlobalTransferState,
+    last_failed_attempt: Option<(aether_contracts::ExecutionPlan, Option<serde_json::Value>)>,
 }
 
 #[derive(Debug, Default)]
@@ -732,10 +763,14 @@ pub(crate) struct ProviderTransferTracker {
         std::sync::Arc<std::sync::Mutex<Option<aether_contracts::ExecutionPlan>>>,
     usage_policy_cost_reserved: std::sync::Arc<AtomicBool>,
     _background_admission_permit: Option<BackgroundAdmissionPermit>,
+    pub(super) sync_heartbeat_start: Option<super::orchestration::SyncHeartbeatStart>,
 }
 
 impl ProviderTransferTracker {
     pub(crate) fn for_request(parts: &http::request::Parts) -> Self {
+        if let Some(tracker) = parts.extensions.get::<Self>() {
+            return tracker.clone();
+        }
         let background_admission_permit =
             parts.extensions.get::<BackgroundAdmissionPermit>().cloned();
         let usage_policy_reservation = parts
@@ -748,6 +783,7 @@ impl ProviderTransferTracker {
             usage_policy_reservation_plan: Default::default(),
             usage_policy_cost_reserved: Default::default(),
             _background_admission_permit: background_admission_permit,
+            sync_heartbeat_start: None,
         }
     }
 
@@ -769,6 +805,78 @@ impl ProviderTransferTracker {
             .lock()
             .expect("usage policy reservation plan lock")
             .clone()
+    }
+
+    async fn record_failed_upstream_attempt(&self, attempt: &impl AiExecutionAttempt) {
+        self.state.lock().await.last_failed_attempt =
+            Some((attempt.execution_plan().clone(), attempt.report_context()));
+    }
+
+    async fn finish_candidate_loop(
+        &self,
+        state: &AppState,
+        decision: &GatewayControlDecision,
+        outcome: Result<LocalExecutionRequestOutcome, GatewayError>,
+    ) -> Result<LocalExecutionRequestOutcome, GatewayError> {
+        use crate::api::response::{
+            build_local_execution_planning_timeout_response, LocalUsageError,
+        };
+
+        let mut response = match outcome {
+            Ok(LocalExecutionRequestOutcome::Responded(response))
+                if response.extensions().get::<LocalUsageError>().is_some() =>
+            {
+                response
+            }
+            Err(error @ GatewayError::LocalExecutionPlanningTimeout { .. }) => {
+                if self.state.lock().await.last_failed_attempt.is_none() {
+                    return Err(error);
+                }
+                let GatewayError::LocalExecutionPlanningTimeout {
+                    trace_id,
+                    phase,
+                    timeout_ms,
+                } = error
+                else {
+                    unreachable!();
+                };
+                build_local_execution_planning_timeout_response(
+                    &trace_id,
+                    Some(decision),
+                    phase,
+                    timeout_ms,
+                )?
+            }
+            other => return other,
+        };
+        let (failed_attempt, started_at) = {
+            let tracker = self.state.lock().await;
+            (
+                tracker.last_failed_attempt.clone(),
+                tracker.global.first_attempt_started_at,
+            )
+        };
+        if let (Some((plan, context)), Some(started_at)) = (failed_attempt, started_at) {
+            // The outer HTTP handler must not persist this as a zero-attempt rejection.
+            let error = response
+                .extensions_mut()
+                .remove::<LocalUsageError>()
+                .expect("candidate rejection carries a local usage error");
+            let context =
+                attach_plan_usage_reservation_token(context, self.usage_policy_reservation_token());
+            let exhaustion = build_local_execution_exhaustion(state, &plan, context.as_ref()).await;
+            record_failed_usage_for_exhausted_request(
+                state,
+                exhaustion,
+                &started_at.into_std(),
+                error.message.as_str(),
+                EXECUTION_PATH_LOCAL_EXECUTION_RUNTIME_MISS,
+                None,
+                Some((response.status(), &error)),
+            )
+            .await;
+        }
+        Ok(LocalExecutionRequestOutcome::responded(response))
     }
 }
 
@@ -1341,6 +1449,8 @@ where
             LocalFailoverDecision::StopLocalFailover
         );
         let watchdog_started_at = std::time::Instant::now();
+        let mut upstream_started = false;
+        let mut on_upstream_start = || upstream_started = true;
         let execution = execute_stream_candidate_with_watchdog(
             self.state,
             self.trace_id,
@@ -1369,6 +1479,7 @@ where
                     execution_plan_kind.as_str(),
                     execution_report_kind,
                     report_context,
+                    &mut on_upstream_start,
                 )
                 .await
             },
@@ -1422,6 +1533,11 @@ where
                 fallback_response: None,
                 ..
             } => {}
+        }
+        if upstream_started && matches!(execution, AiAttemptExecutionOutcome::Retry { .. }) {
+            self.transfer_tracker
+                .record_failed_upstream_attempt(attempt)
+                .await;
         }
         Ok(execution)
     }
@@ -2924,6 +3040,83 @@ mod tests {
                 assert_eq!(timeout_ms, 5);
             }
             other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn backup_cost_rejection_records_the_failed_upstream_attempt() {
+        use aether_data::repository::usage::InMemoryUsageReadRepository;
+        use aether_data_contracts::repository::usage::UsageReadRepository;
+
+        let usage = Arc::new(InMemoryUsageReadRepository::default());
+        let state = AppState::new()
+            .unwrap()
+            .with_data_state_for_tests(
+                crate::data::GatewayDataState::with_usage_repository_for_tests(usage.clone()),
+            )
+            .with_usage_runtime_for_tests(crate::usage::UsageRuntimeConfig {
+                enabled: true,
+                ..Default::default()
+            });
+        let decision = GatewayControlDecision::synthetic(
+            "/v1/chat/completions",
+            Some("ai_public".into()),
+            Some("openai".into()),
+            Some("chat".into()),
+            Some("openai:chat".into()),
+        );
+        let tracker = ProviderTransferTracker::default();
+        let attempt = crate::ai_serving::AiSyncAttempt {
+            plan: test_plan(None),
+            report_kind: None,
+            report_context: Some(test_report_context()),
+        };
+        let request_id = attempt.plan.request_id.as_str();
+        for has_upstream_attempt in [false, true] {
+            if has_upstream_attempt {
+                record_provider_transfer_attempt_started(&tracker, &attempt).await;
+                tracker.record_failed_upstream_attempt(&attempt).await;
+            }
+            let response = crate::api::response::build_local_auth_rejection_response(
+                request_id,
+                Some(&decision),
+                &crate::control::GatewayLocalAuthRejection::RequestCostExceedsBalance {
+                    remaining: Some(0.0),
+                },
+            )
+            .unwrap();
+            let status = response.status();
+            let outcome = tracker
+                .finish_candidate_loop(
+                    &state,
+                    &decision,
+                    Ok(LocalExecutionRequestOutcome::responded(response)),
+                )
+                .await
+                .unwrap();
+            let LocalExecutionRequestOutcome::Responded(response) = outcome else {
+                panic!("cost rejection should preserve its response");
+            };
+            assert_eq!(response.status(), status);
+            assert_eq!(
+                response
+                    .extensions()
+                    .get::<crate::api::response::LocalUsageError>()
+                    .is_none(),
+                has_upstream_attempt
+            );
+
+            let record = usage.find_by_request_id(request_id).await.unwrap();
+            if has_upstream_attempt {
+                let record = record.expect("backup rejection should be recorded");
+                assert_eq!(record.status, "failed");
+                assert_eq!(record.provider_endpoint_id.as_deref(), Some("endpoint_id"));
+            } else {
+                assert!(
+                    record.is_none(),
+                    "frontdoor handles the pre-upstream rejection"
+                );
+            }
         }
     }
 

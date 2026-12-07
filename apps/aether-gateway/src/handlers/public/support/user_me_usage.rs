@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use aether_admin::observability::usage::usage_visible_error_message;
 use aether_ai_serving::UPSTREAM_IS_STREAM_KEY;
 use aether_billing::{
     normalize_input_tokens_for_billing, normalize_total_input_context_for_cache_hit_rate,
@@ -40,29 +41,6 @@ const USERS_ME_USAGE_DATA_UNAVAILABLE_DETAIL: &str = "用户用量数据暂不�
 const MAX_USERS_ME_USAGE_IDS: usize = 256;
 const MAX_USERS_ME_USAGE_ID_BYTES: usize = 256;
 const MAX_USERS_ME_USAGE_IDS_QUERY_BYTES: usize = 64 * 1024;
-
-fn users_me_usage_public_error_message(item: &StoredRequestUsageAudit) -> Option<String> {
-    if item
-        .error_message
-        .as_deref()
-        .is_none_or(|value| value.trim().is_empty())
-        && item.status_code.is_none_or(|status| status < 400)
-    {
-        return None;
-    }
-
-    item.error_category
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(ToOwned::to_owned)
-        .or_else(|| {
-            item.status_code
-                .filter(|status| *status >= 400)
-                .map(|status| format!("http_{status}"))
-        })
-        .or_else(|| Some("request_failed".to_string()))
-}
 
 fn build_users_me_usage_reader_unavailable_response() -> Response<Body> {
     build_auth_error_response(
@@ -599,7 +577,7 @@ fn build_users_me_usage_record_payload(
         "cache_creation_ephemeral_1h_input_tokens": item.cache_creation_ephemeral_1h_input_tokens,
         "cache_read_input_tokens": item.cache_read_input_tokens,
         "status_code": item.status_code,
-        "error_message": users_me_usage_public_error_message(item),
+        "error_message": usage_visible_error_message(item),
         "request_type": item.request_type,
         "input_price_per_1m": input_price_per_1m,
         "output_price_per_1m": output_price_per_1m,
@@ -661,7 +639,7 @@ fn build_users_me_usage_active_payload(item: &StoredRequestUsageAudit) -> serde_
         "updated_at": unix_secs_to_rfc3339(item.updated_at_unix_secs),
         "response_time_updated_at": users_me_usage_response_time_updated_at(item),
         "status_code": item.status_code,
-        "error_message": users_me_usage_public_error_message(item),
+        "error_message": usage_visible_error_message(item),
         "api_format": item.api_format,
         "endpoint_api_format": item.endpoint_api_format,
         "is_stream": item.is_stream,
@@ -798,6 +776,15 @@ fn users_me_usage_terminal_candidate_state_override(
     if let Some(status_code) = candidate.status_code {
         payload["status_code"] = json!(status_code);
     }
+    if status == "failed" {
+        if let Some(message) = candidate
+            .error_message
+            .as_deref()
+            .and_then(aether_data_contracts::repository::usage::sanitize_usage_error_message)
+        {
+            payload["error_message"] = json!(message);
+        }
+    }
     Some(payload)
 }
 
@@ -809,20 +796,19 @@ async fn resolve_users_me_usage_active_state_overrides_by_request_id(
         return Ok(BTreeMap::new());
     }
 
-    let active_request_ids = items
+    let mut overrides = BTreeMap::new();
+    for item in items
         .iter()
         .filter(|item| matches!(item.status.as_str(), "pending" | "streaming"))
-        .map(|item| item.request_id.clone())
-        .collect::<BTreeSet<_>>();
-    let mut overrides = BTreeMap::new();
-    for request_id in active_request_ids {
-        let candidates = state
-            .read_request_candidates_by_request_id(&request_id)
+    {
+        let mut candidates = state
+            .read_request_candidates_by_request_id(&item.request_id)
             .await?;
+        candidates.retain(|candidate| candidate.user_id == item.user_id);
         if let Some(override_payload) =
             users_me_usage_terminal_candidate_state_override(&candidates)
         {
-            overrides.insert(request_id, override_payload);
+            overrides.insert(item.request_id.clone(), override_payload);
         }
     }
     Ok(overrides)
@@ -1363,6 +1349,37 @@ pub(super) async fn handle_users_me_usage_get(
         "records": records,
     });
     Json(payload).into_response()
+}
+
+pub(super) async fn handle_users_me_usage_detail_get(
+    state: &AppState,
+    request_context: &GatewayPublicRequestContext,
+    headers: &http::HeaderMap,
+) -> Response<Body> {
+    let auth = match resolve_authenticated_local_user(state, request_context, headers).await {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let Some(id) = request_context
+        .request_path
+        .strip_prefix("/api/users/me/usage/")
+    else {
+        return http::StatusCode::NOT_FOUND.into_response();
+    };
+    match crate::handlers::admin::observability::build_usage_detail_response(
+        &crate::handlers::admin::request::AdminAppState::new(state),
+        id,
+        request_context.request_query_string.as_deref(),
+        Some(&auth.user.id),
+    )
+    .await
+    {
+        Ok(response) => response,
+        Err(error) => {
+            tracing::warn!(?error, "failed to read user usage detail");
+            build_users_me_usage_reader_unavailable_response()
+        }
+    }
 }
 
 pub(super) async fn handle_users_me_usage_active_get(
@@ -2006,7 +2023,7 @@ mod tests {
     }
 
     #[test]
-    fn user_usage_payload_does_not_return_historical_raw_error_text() {
+    fn user_usage_payloads_return_specific_error_with_credentials_redacted() {
         let item = StoredRequestUsageAudit {
             status_code: Some(401),
             error_message: Some(
@@ -2019,8 +2036,10 @@ mod tests {
 
         let record = build_users_me_usage_record_payload(&item, &BTreeMap::new(), false);
         let active = build_users_me_usage_active_payload(&item);
-        assert_eq!(record["error_message"], "authentication_error");
-        assert_eq!(active["error_message"], "authentication_error");
+        let expected =
+            "upstream said Authorization: Bearer [REDACTED] at https://api.example?key=[REDACTED]";
+        assert_eq!(record["error_message"], expected);
+        assert_eq!(active["error_message"], expected);
         assert!(!record.to_string().contains("live-secret"));
         assert!(!active.to_string().contains("live-secret"));
     }

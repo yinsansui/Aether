@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createApp, defineComponent, h, nextTick, ref, type App } from 'vue'
 import { AxiosError } from 'axios'
 import type { RequestBodyField, RequestDetail } from '@/api/dashboard'
+import type { UsageRecord } from '@/api/usageRecords'
 import { BodyDocumentError } from '../../utils/body-document-protocol'
 import RequestDetailDrawer from '../RequestDetailDrawer.vue'
 
@@ -61,12 +62,12 @@ function buildDetail(captured: boolean): RequestDetail {
   }
 }
 
-async function openDrawer() {
+async function openDrawer(isAdmin = true, summaryRecord?: UsageRecord) {
   const isOpen = ref(false)
   const requestId = ref('usage-full-capture')
   const root = document.createElement('div')
   document.body.appendChild(root)
-  const app = createApp(defineComponent({ setup: () => () => h(RequestDetailDrawer, { isOpen: isOpen.value, requestId: requestId.value }) }))
+  const app = createApp(defineComponent({ setup: () => () => h(RequestDetailDrawer, { isOpen: isOpen.value, requestId: requestId.value, isAdmin, summaryRecord }) }))
   app.mount(root)
   mountedApps.push({ app, root })
   isOpen.value = true
@@ -120,6 +121,78 @@ describe('RequestDetailDrawer body capture', () => {
     document.body.querySelector<HTMLButtonElement>('button[title="复制"]')!.click()
     await vi.waitFor(() => expect(mocks.copyToClipboard).toHaveBeenCalledWith(JSON.stringify(detail.client_response_headers, null, 2), false))
     expect(mocks.getRequestBody).not.toHaveBeenCalled()
+  })
+
+  it('shows raw request errors and loads details and bodies in user scope', async () => {
+    mocks.getRequestDetail.mockResolvedValue({
+      ...buildDetail(true),
+      status: 'failed',
+      status_code: 503,
+      error_message: 'quota exhausted on upstream',
+      client_error: { message: 'upstream temporarily unavailable' },
+      upstream_error: { message: 'provider credit exhausted' },
+    })
+    await openDrawer(false)
+    expect(mocks.getRequestDetail).toHaveBeenCalledWith('usage-full-capture', expect.objectContaining({ isAdmin: false }))
+    expect(document.body.textContent).toContain('quota exhausted on upstream')
+    expect(document.body.textContent).toContain('upstream temporarily unavailable')
+    expect(document.body.textContent).toContain('provider credit exhausted')
+    expect(document.querySelector('button[title="回放请求"]')).toBeNull()
+    findButton('请求体')!.click()
+    await expectBody('request_body')
+    expect(mocks.getRequestBody).toHaveBeenLastCalledWith('usage-full-capture', 'request_body', expect.any(AbortSignal), undefined, false)
+  })
+
+  it('hides stale error details when the list has a newer successful snapshot', async () => {
+    mocks.getRequestDetail.mockResolvedValue({
+      ...buildDetail(false),
+      updated_at: '2026-09-07T00:00:01Z',
+      status: 'failed', status_code: 503,
+      error_message: 'stale top-level failure',
+      client_error: { message: 'stale client failure' },
+    })
+    await openDrawer(true, {
+      id: 'usage-full-capture', model: 'test-model', is_stream: false,
+      status: 'completed', status_code: 200,
+      input_tokens: 10, output_tokens: 20, total_tokens: 30, cost: 0,
+      created_at: '2026-09-07T00:00:00Z',
+      updated_at: '2026-09-07T00:00:02Z',
+    })
+    expect(document.body.textContent).not.toContain('错误详情')
+    expect(document.body.textContent).not.toContain('stale client failure')
+  })
+
+  it('keeps newer error domains on silent refresh and displays each message once', async () => {
+    const failure = {
+      ...buildDetail(false),
+      updated_at: '2026-09-07T00:00:03Z',
+      status: 'failed', status_code: 503,
+      error_message: 'shared failure message',
+      client_error: { message: 'shared failure message', code: 'client_code' },
+      upstream_error: { message: 'distinct upstream failure' },
+      failure_summary: { message: 'shared failure message' },
+    }
+    mocks.getRequestDetail.mockResolvedValueOnce(failure).mockResolvedValueOnce({
+      ...failure,
+      updated_at: '2026-09-07T00:00:02Z',
+      client_error: { message: 'stale refreshed failure' },
+    }).mockResolvedValueOnce({
+      ...buildDetail(false),
+      updated_at: '2026-09-07T00:00:04Z',
+    })
+    await openDrawer()
+    expect(document.body.textContent?.match(/shared failure message/g)).toHaveLength(1)
+    expect(document.body.textContent?.match(/distinct upstream failure/g)).toHaveLength(1)
+    expect(document.body.textContent).toContain('client_code')
+
+    document.querySelector<HTMLButtonElement>('button[title="刷新"]')!.click()
+    await vi.waitFor(() => expect(mocks.getRequestDetail).toHaveBeenCalledTimes(2))
+    await nextTick()
+    expect(document.body.textContent).not.toContain('stale refreshed failure')
+    expect(document.body.textContent).toContain('client_code')
+
+    document.querySelector<HTMLButtonElement>('button[title="刷新"]')!.click()
+    await vi.waitFor(() => expect(document.body.textContent).not.toContain('错误详情'))
   })
 
   it('uses only shallow details and loads a single binary body on demand', async () => {

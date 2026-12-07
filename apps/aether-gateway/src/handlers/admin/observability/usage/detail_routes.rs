@@ -220,13 +220,7 @@ async fn build_admin_usage_raw_body_response(
     if let Ok(value) = http::HeaderValue::from_str(&item.id) {
         headers.insert("x-aether-usage-id", value);
     }
-    attach_admin_audit_response(
-        response,
-        "admin_usage_detail_viewed",
-        "view_usage_detail",
-        "usage_record",
-        &item.id,
-    )
+    response
 }
 
 fn admin_usage_raw_payload_response(payload: StoredUsageBodyPayload) -> Response<Body> {
@@ -372,200 +366,229 @@ pub(super) async fn maybe_build_local_admin_usage_detail_response(
                     .request_path
                     .starts_with("/api/admin/usage/") =>
         {
-            if !state.has_usage_data_reader() {
-                return Ok(Some(admin_usage_data_unavailable_response(
-                    ADMIN_USAGE_DATA_UNAVAILABLE_DETAIL,
-                )));
-            }
-
             let Some(usage_id) = admin_usage_id_from_detail_path(&request_context.request_path)
             else {
                 return Ok(Some(admin_usage_bad_request_response("usage_id 无效")));
             };
-            let include_bodies = query_param_bool(
+            let response = build_usage_detail_response(
+                state,
+                &usage_id,
                 request_context.request_query_string.as_deref(),
-                "include_bodies",
-                true,
-            );
-            let body_field =
-                match request_context
-                    .request_query_string
-                    .as_deref()
-                    .and_then(|query| {
-                        url::form_urlencoded::parse(query.as_bytes())
-                            .find(|(key, _)| key == "body_field")
-                            .map(|(_, value)| value.into_owned())
-                    }) {
-                    Some(value) => {
-                        match UsageBodyField::from_storage_field(value.trim()) {
-                            Some(field) if include_bodies => Some(field),
-                            _ => return Ok(Some(admin_usage_bad_request_response(
-                                "body_field 必须是有效的正文字段，且 include_bodies 必须为 true",
-                            ))),
-                        }
-                    }
-                    None => None,
-                };
-
-            let Some(item) = state.find_request_usage_by_id(&usage_id).await? else {
-                return Ok(Some(
-                    (
-                        http::StatusCode::NOT_FOUND,
-                        Json(json!({ "detail": "Usage record not found" })),
-                    )
-                        .into_response(),
-                ));
-            };
-
-            let body_format = request_context
-                .request_query_string
-                .as_deref()
-                .and_then(|query| {
-                    url::form_urlencoded::parse(query.as_bytes())
-                        .find(|(key, _)| key == "body_format")
-                        .map(|(_, value)| value.into_owned())
-                });
-            if let Some(format) = body_format {
-                if format != "raw" || body_field.is_none() {
-                    return Ok(Some(admin_usage_bad_request_response(
-                        "body_format=raw 必须指定 body_field",
-                    )));
-                }
-                if let Some(field) = body_field {
-                    return Ok(Some(
-                        build_admin_usage_raw_body_response(state, &item, field).await,
-                    ));
-                }
+                None,
+            )
+            .await?;
+            if response.status().is_success() {
+                return Ok(Some(attach_admin_audit_response(
+                    response,
+                    "admin_usage_detail_viewed",
+                    "view_usage_detail",
+                    "usage_record",
+                    &usage_id,
+                )));
             }
-
-            let user_ids = item.user_id.clone().into_iter().collect::<Vec<_>>();
-            let (users_by_id, provider_key_names, api_key_names): (
-                BTreeMap<String, aether_data::repository::users::StoredUserSummary>,
-                BTreeMap<String, String>,
-                BTreeMap<String, String>,
-            ) = try_join!(
-                state.resolve_auth_user_summaries_by_ids(&user_ids),
-                admin_usage_provider_key_names(state, std::slice::from_ref(&item)),
-                admin_usage_api_key_names(state, std::slice::from_ref(&item)),
-            )?;
-            let provider_key_name = admin_usage_provider_key_name(&item, &provider_key_names);
-
-            let mut detail_item = item.clone();
-            if matches!(detail_item.status.as_str(), "pending" | "streaming")
-                && state.has_request_candidate_data_reader()
-            {
-                let candidates = state
-                    .app()
-                    .read_request_candidates_by_request_id(&detail_item.request_id)
-                    .await?;
-                if let Some(override_payload) =
-                    admin_usage_terminal_candidate_state_override(&candidates)
-                {
-                    apply_admin_usage_state_override(&mut detail_item, &override_payload);
-                }
-            }
-            let mut body_load_errors = serde_json::Map::new();
-            let mut body_load_error_codes = serde_json::Map::new();
-            let mut request_body = if include_bodies {
-                let (request_body, provider_request_body, response_body, client_response_body) = tokio::join!(
-                    resolve_admin_usage_detail_field(
-                        state,
-                        &item,
-                        UsageBodyField::RequestBody,
-                        body_field
-                    ),
-                    resolve_admin_usage_detail_field(
-                        state,
-                        &item,
-                        UsageBodyField::ProviderRequestBody,
-                        body_field,
-                    ),
-                    resolve_admin_usage_detail_field(
-                        state,
-                        &item,
-                        UsageBodyField::ResponseBody,
-                        body_field,
-                    ),
-                    resolve_admin_usage_detail_field(
-                        state,
-                        &item,
-                        UsageBodyField::ClientResponseBody,
-                        body_field,
-                    ),
-                );
-                for (field, resolved) in [
-                    (UsageBodyField::RequestBody, &request_body),
-                    (UsageBodyField::ProviderRequestBody, &provider_request_body),
-                    (UsageBodyField::ResponseBody, &response_body),
-                    (UsageBodyField::ClientResponseBody, &client_response_body),
-                ] {
-                    if let Some(error_code) = resolved.error_code {
-                        body_load_errors.insert(field.as_storage_field().to_string(), json!(true));
-                        body_load_error_codes
-                            .insert(field.as_storage_field().to_string(), json!(error_code));
-                    }
-                }
-                if body_field.is_none_or(|field| field == UsageBodyField::ProviderRequestBody) {
-                    detail_item.provider_request_body = provider_request_body.value;
-                }
-                if body_field.is_none_or(|field| field == UsageBodyField::ResponseBody) {
-                    detail_item.response_body = response_body.value;
-                }
-                if body_field.is_none_or(|field| field == UsageBodyField::ClientResponseBody) {
-                    detail_item.client_response_body = client_response_body.value;
-                }
-                request_body.value
-            } else {
-                None
-            };
-            let default_headers = admin_usage_curl_headers();
-            let mut payload = build_admin_usage_detail_payload(
-                &detail_item,
-                &users_by_id,
-                &api_key_names,
-                state.has_auth_user_data_reader(),
-                state.has_auth_api_key_data_reader(),
-                provider_key_name.as_deref(),
-                include_bodies && body_field.is_none(),
-                if body_field.is_none() {
-                    request_body.take()
-                } else {
-                    None
-                },
-                &default_headers,
-            );
-            if let Some(field) = body_field {
-                payload[field.as_storage_field()] = match field {
-                    UsageBodyField::RequestBody => request_body,
-                    UsageBodyField::ProviderRequestBody => detail_item.provider_request_body.take(),
-                    UsageBodyField::ResponseBody => detail_item.response_body.take(),
-                    UsageBodyField::ClientResponseBody => detail_item.client_response_body.take(),
-                }
-                .unwrap_or(Value::Null);
-            }
-            payload["body_load_errors"] = if include_bodies && !body_load_errors.is_empty() {
-                Value::Object(body_load_errors)
-            } else {
-                Value::Null
-            };
-            payload["body_load_error_codes"] = if body_load_error_codes.is_empty() {
-                Value::Null
-            } else {
-                Value::Object(body_load_error_codes)
-            };
-
-            return Ok(Some(attach_admin_audit_response(
-                Json(payload).into_response(),
-                "admin_usage_detail_viewed",
-                "view_usage_detail",
-                "usage_record",
-                &item.id,
-            )));
+            return Ok(Some(response));
         }
         _ => {}
     }
 
     Ok(None)
+}
+
+pub(crate) async fn build_usage_detail_response(
+    state: &AdminAppState<'_>,
+    usage_id: &str,
+    query: Option<&str>,
+    owner_id: Option<&str>,
+) -> Result<Response<Body>, GatewayError> {
+    if !state.has_usage_data_reader() {
+        return Ok(admin_usage_data_unavailable_response(
+            ADMIN_USAGE_DATA_UNAVAILABLE_DETAIL,
+        ));
+    }
+    let Some(item) = state
+        .find_request_usage_by_id(usage_id)
+        .await?
+        .filter(|item| owner_id.is_none_or(|owner| item.user_id.as_deref() == Some(owner)))
+    else {
+        return Ok((
+            http::StatusCode::NOT_FOUND,
+            Json(json!({ "detail": "Usage record not found" })),
+        )
+            .into_response());
+    };
+    let include_bodies = query_param_bool(query, "include_bodies", true);
+    let body_field = match query.and_then(|query| {
+        url::form_urlencoded::parse(query.as_bytes())
+            .find(|(key, _)| key == "body_field")
+            .map(|(_, value)| value.into_owned())
+    }) {
+        Some(value) => match UsageBodyField::from_storage_field(value.trim()) {
+            Some(field) if include_bodies => Some(field),
+            _ => {
+                return Ok(admin_usage_bad_request_response(
+                    "body_field 必须是有效的正文字段，且 include_bodies 必须为 true",
+                ));
+            }
+        },
+        None => None,
+    };
+
+    let body_format = query.and_then(|query| {
+        url::form_urlencoded::parse(query.as_bytes())
+            .find(|(key, _)| key == "body_format")
+            .map(|(_, value)| value.into_owned())
+    });
+    if let Some(format) = body_format {
+        if format != "raw" || body_field.is_none() {
+            return Ok(admin_usage_bad_request_response(
+                "body_format=raw 必须指定 body_field",
+            ));
+        }
+        if let Some(field) = body_field {
+            return Ok(build_admin_usage_raw_body_response(state, &item, field).await);
+        }
+    }
+
+    let user_ids = item.user_id.clone().into_iter().collect::<Vec<_>>();
+    let (users_by_id, provider_key_names, api_key_names): (
+        BTreeMap<String, aether_data::repository::users::StoredUserSummary>,
+        BTreeMap<String, String>,
+        BTreeMap<String, String>,
+    ) = try_join!(
+        state.resolve_auth_user_summaries_by_ids(&user_ids),
+        admin_usage_provider_key_names(state, std::slice::from_ref(&item)),
+        admin_usage_api_key_names(state, std::slice::from_ref(&item)),
+    )?;
+    let provider_key_name = admin_usage_provider_key_name(&item, &provider_key_names);
+
+    let mut detail_item = item.clone();
+    detail_item.error_message = detail_item
+        .error_message
+        .as_deref()
+        .and_then(aether_data_contracts::repository::usage::sanitize_usage_error_message);
+    if matches!(detail_item.status.as_str(), "pending" | "streaming")
+        && state.has_request_candidate_data_reader()
+    {
+        let mut candidates = state
+            .app()
+            .read_request_candidates_by_request_id(&detail_item.request_id)
+            .await?;
+        if let Some(owner) = owner_id {
+            candidates.retain(|candidate| candidate.user_id.as_deref() == Some(owner));
+        }
+        if let Some(override_payload) = admin_usage_terminal_candidate_state_override(&candidates) {
+            apply_admin_usage_state_override(&mut detail_item, &override_payload);
+        }
+    }
+    let mut body_load_errors = serde_json::Map::new();
+    let mut body_load_error_codes = serde_json::Map::new();
+    let mut request_body = if include_bodies {
+        let (request_body, provider_request_body, response_body, client_response_body) = tokio::join!(
+            resolve_admin_usage_detail_field(state, &item, UsageBodyField::RequestBody, body_field),
+            resolve_admin_usage_detail_field(
+                state,
+                &item,
+                UsageBodyField::ProviderRequestBody,
+                body_field,
+            ),
+            resolve_admin_usage_detail_field(
+                state,
+                &item,
+                UsageBodyField::ResponseBody,
+                body_field,
+            ),
+            resolve_admin_usage_detail_field(
+                state,
+                &item,
+                UsageBodyField::ClientResponseBody,
+                body_field,
+            ),
+        );
+        for (field, resolved) in [
+            (UsageBodyField::RequestBody, &request_body),
+            (UsageBodyField::ProviderRequestBody, &provider_request_body),
+            (UsageBodyField::ResponseBody, &response_body),
+            (UsageBodyField::ClientResponseBody, &client_response_body),
+        ] {
+            if let Some(error_code) = resolved.error_code {
+                body_load_errors.insert(field.as_storage_field().to_string(), json!(true));
+                body_load_error_codes
+                    .insert(field.as_storage_field().to_string(), json!(error_code));
+            }
+        }
+        if body_field.is_none_or(|field| field == UsageBodyField::ProviderRequestBody) {
+            detail_item.provider_request_body = provider_request_body.value;
+        }
+        if body_field.is_none_or(|field| field == UsageBodyField::ResponseBody) {
+            detail_item.response_body = response_body.value;
+        }
+        if body_field.is_none_or(|field| field == UsageBodyField::ClientResponseBody) {
+            detail_item.client_response_body = client_response_body.value;
+        }
+        request_body.value
+    } else {
+        None
+    };
+    let default_headers = admin_usage_curl_headers();
+    let mut payload = build_admin_usage_detail_payload(
+        &detail_item,
+        &users_by_id,
+        &api_key_names,
+        state.has_auth_user_data_reader(),
+        state.has_auth_api_key_data_reader(),
+        provider_key_name.as_deref(),
+        include_bodies && body_field.is_none(),
+        if body_field.is_none() {
+            request_body.take()
+        } else {
+            None
+        },
+        &default_headers,
+    );
+    if let Some(field) = body_field {
+        payload[field.as_storage_field()] = match field {
+            UsageBodyField::RequestBody => request_body,
+            UsageBodyField::ProviderRequestBody => detail_item.provider_request_body.take(),
+            UsageBodyField::ResponseBody => detail_item.response_body.take(),
+            UsageBodyField::ClientResponseBody => detail_item.client_response_body.take(),
+        }
+        .unwrap_or(Value::Null);
+    }
+    payload["body_load_errors"] = if include_bodies && !body_load_errors.is_empty() {
+        Value::Object(body_load_errors)
+    } else {
+        Value::Null
+    };
+    payload["body_load_error_codes"] = if body_load_error_codes.is_empty() {
+        Value::Null
+    } else {
+        Value::Object(body_load_error_codes)
+    };
+
+    if owner_id.is_some() {
+        for field in [
+            "request_headers",
+            "provider_request_headers",
+            "response_headers",
+            "client_response_headers",
+        ] {
+            if let Some(headers) = payload[field].as_object_mut() {
+                headers.retain(|name, _| {
+                    !matches!(
+                        name.to_ascii_lowercase().as_str(),
+                        "authorization"
+                            | "proxy-authorization"
+                            | "x-api-key"
+                            | "api-key"
+                            | "x-goog-api-key"
+                            | "cookie"
+                            | "set-cookie"
+                    )
+                });
+            }
+        }
+    }
+    Ok(Json(payload).into_response())
 }
 
 #[cfg(test)]

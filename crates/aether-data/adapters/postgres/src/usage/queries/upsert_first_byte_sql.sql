@@ -117,6 +117,7 @@ DO UPDATE SET
     CAST(EXTRACT(EPOCH FROM "usage".created_at) AS BIGINT)
   )
 WHERE "usage".billing_status = 'pending'
+  AND ("usage".user_id IS NULL OR "usage".user_id = EXCLUDED.user_id)
   AND "usage".status IN ('pending', 'streaming')
   AND "usage".finalized_at IS NULL
   AND EXCLUDED.updated_at_unix_secs >= COALESCE(

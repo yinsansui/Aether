@@ -87,6 +87,7 @@
               </div>
               <div class="flex items-center gap-1 shrink-0">
                 <Button
+                  v-if="isAdmin"
                   variant="ghost"
                   size="icon"
                   class="h-8 w-8"
@@ -592,10 +593,45 @@
                 </div>
               </Card>
 
+              <Card
+                v-if="requestErrorMessage || requestErrorDetails.length"
+                class="space-y-2 border-destructive/30 p-3 sm:p-4"
+              >
+                <h3 class="text-sm font-medium text-destructive">
+                  错误详情
+                </h3>
+                <p
+                  v-if="requestErrorMessage"
+                  class="whitespace-pre-wrap break-words text-sm"
+                >
+                  {{ requestErrorMessage }}
+                </p>
+                <component
+                  :is="entry.value == null ? 'div' : 'details'"
+                  v-for="entry in requestErrorDetails"
+                  :key="entry.label"
+                  class="text-sm"
+                >
+                  <component
+                    :is="entry.value == null ? 'span' : 'summary'"
+                    class="break-words"
+                    :class="{ 'cursor-pointer': entry.value != null }"
+                  >
+                    {{ entry.label }}<template v-if="entry.message">
+                      · {{ entry.message }}
+                    </template>
+                  </component>
+                  <pre
+                    v-if="entry.value != null"
+                    class="mt-1 whitespace-pre-wrap break-all rounded bg-muted p-2 text-xs"
+                  >{{ JSON.stringify(entry.value, null, 2) }}</pre>
+                </component>
+              </Card>
+
               <!-- 请求链路追踪卡片 -->
               <div>
                 <HorizontalRequestTimeline
-                  v-if="showTimeline && traceTimelineRequestId"
+                  v-if="isAdmin && showTimeline && traceTimelineRequestId"
                   ref="timelineRef"
                   :request-id="traceTimelineRequestId"
                   :override-status-code="detail.status_code"
@@ -646,7 +682,7 @@
                       <template #toolbar-actions-before>
                         <!-- 区域1：条件性按钮（cURL、视图切换、对比） -->
                         <!-- cURL 复制（仅在请求头/请求体 Tab） -->
-                        <template v-if="['request-headers', 'request-body'].includes(activeTab)">
+                        <template v-if="isAdmin && ['request-headers', 'request-body'].includes(activeTab)">
                           <button
                             :title="curlCopied ? '已复制 cURL' : '复制 cURL'"
                             class="p-1 rounded transition-colors text-muted-foreground hover:bg-muted"
@@ -892,6 +928,7 @@
 
   <!-- 请求回放对话框 -->
   <ReplayDialog
+    v-if="isAdmin"
     :is-open="replayDialogOpen"
     :request-id="requestId"
     :detail="detail"
@@ -916,6 +953,7 @@ import Tabs from '@/components/ui/tabs.vue'
 import TabsContent from '@/components/ui/tabs-content.vue'
 import { AlertTriangle, Check, Columns2, RefreshCw, X, Monitor, Server, MessageSquareText, Code2, Terminal, Play } from 'lucide-vue-next'
 import { dashboardApi, type RequestBodyField, type RequestDetail } from '@/api/dashboard'
+import { meApi } from '@/api/me'
 import { formatRequestBodyLoadError, formatStoredBodyLoadError } from '../utils/body-load-error'
 import type { ImageProgress, RequestTrace } from '@/api/requestTrace'
 import type { UsageRecord } from '../types'
@@ -974,11 +1012,12 @@ import {
 
 type RequestStateStatus = 'pending' | 'streaming' | 'completed' | 'failed' | 'cancelled'
 
-const props = defineProps<{
+const props = withDefaults(defineProps<{
+  isAdmin?: boolean
   isOpen: boolean
   requestId: string | null
   summaryRecord?: UsageRecord | null
-}>()
+}>(), { isAdmin: true })
 
 const emit = defineEmits<{
   close: []
@@ -1653,6 +1692,44 @@ const detailCyberPolicyError = computed(() => {
     return isCyberPolicyError(detailErrors)
   }
   return isCyberPolicyError([summaryError, ...detailErrors])
+})
+const requestErrorSnapshot = computed(() => {
+  const snapshot = authoritativeErrorSource.value === 'summary'
+    ? props.summaryRecord
+    : detailForCurrentRequest.value
+  return snapshot && resolveRequestStateStatus(snapshot.status, snapshot.status_code, snapshot.error_message) === 'failed'
+    ? snapshot
+    : null
+})
+const requestErrorMessage = computed(() => (
+  requestErrorSnapshot.value ? headerModelRecord.value?.error_message?.trim() : null
+))
+const requestErrorDetails = computed(() => {
+  const current = detailForCurrentRequest.value
+  if (!current || requestErrorSnapshot.value !== current) return []
+
+  const seenMessages = new Set([requestErrorMessage.value])
+  return [
+    { label: '客户端错误', value: current.client_error },
+    { label: '上游错误', value: current.upstream_error },
+    { label: '请求错误', value: current.request_error },
+    { label: '失败摘要', value: current.failure_summary },
+    { label: '错误链路', value: current.error_flow },
+  ].flatMap<{ label: string, value: unknown, message: string | null }>(({ label, value }) => {
+    if (value == null) return []
+    const record = asRecord(value)
+    const message = getNestedString(record, 'message')
+    if (!record || !message) return [{ label, value, message: null }]
+
+    const duplicate = seenMessages.has(message)
+    seenMessages.add(message)
+    const fields = { ...record }
+    delete fields.message
+    if (Object.keys(fields).length > 0) {
+      return [{ label, value: fields, message: duplicate ? null : message }]
+    }
+    return duplicate ? [] : [{ label, value: null, message }]
+  })
 })
 const processingTierPriceMultiplier = computed(() => (
   resolveProcessingTierPriceMultiplier(detail.value)
@@ -2647,7 +2724,9 @@ async function ensureBodyContentLoaded() {
   bodyLoading.value = true
   bodyLoadError.value = null
   try {
-    const response = await dashboardApi.getRequestBody(detail.value.id, field, controller.signal)
+    const response = await (props.isAdmin
+      ? dashboardApi.getRequestBody(detail.value.id, field, controller.signal)
+      : meApi.getUsageBody(detail.value.id, field, controller.signal))
     const document = await BodyDocument.load(response.bytes, response.encoding, controller.signal)
     if (requestId !== bodyLoadRequestId || controller.signal.aborted || !detail.value ||
       !props.isOpen || !detailMatchesRequestId(detail.value, usageId)) {
@@ -2735,16 +2814,29 @@ async function loadDetail(id: string, silent = false) {
   }
   error.value = null
   try {
-    const response = await dashboardApi.getRequestDetail(id, {
-      includeBodies: false,
-      cacheTtlMs: silent ? 0 : 5_000
-    })
+    const response = await (props.isAdmin
+      ? dashboardApi.getRequestDetail(id, {
+        includeBodies: false,
+        cacheTtlMs: silent ? 0 : 5_000
+      })
+      : meApi.getUsageDetail(id))
     if (requestId !== loadDetailRequestId) return
 
     const previousDetail = detail.value
     const prevKey = previousDetail?.request_id || previousDetail?.id
     const currKey = response.request_id || response.id
     const sameRequest = !!prevKey && prevKey === currKey
+    if (silent && sameRequest && previousDetail) {
+      const previousUpdatedAt = usageSnapshotUpdatedAtMs(previousDetail)
+      const responseUpdatedAt = usageSnapshotUpdatedAtMs(response)
+      const timestampsComparable = previousUpdatedAt != null && responseUpdatedAt != null
+      const previousStatus = resolveRequestStateStatusFromDetail(previousDetail)
+      const responseStatus = resolveRequestStateStatusFromDetail(response)
+      if (timestampsComparable && previousUpdatedAt > responseUpdatedAt) return
+      if (isTerminalRequestState(previousStatus) && !isTerminalRequestState(responseStatus)) return
+      if (isSuccessfulTerminalRequestState(previousStatus) && !isSuccessfulTerminalRequestState(responseStatus) &&
+        !(timestampsComparable && responseUpdatedAt > previousUpdatedAt)) return
+    }
     const bodySnapshotChanged = sameRequest && previousDetail != null &&
       ['pending', 'streaming'].includes(previousDetail.status ?? '') && previousDetail.status !== response.status
     const preserveBodies = sameRequest && !bodySnapshotChanged

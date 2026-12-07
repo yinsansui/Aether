@@ -139,7 +139,16 @@ fn websocket_auth_rejection_error(rejection: GatewayLocalAuthRejection) -> Gatew
         GatewayLocalAuthRejection::WalletUnavailable => {
             (StatusCode::FORBIDDEN, "The account wallet is unavailable")
         }
-        GatewayLocalAuthRejection::BalanceDenied { remaining } => {
+        GatewayLocalAuthRejection::ApiKeyBalanceDenied => (
+            StatusCode::TOO_MANY_REQUESTS,
+            "The API key wallet has insufficient balance",
+        ),
+        GatewayLocalAuthRejection::DailyQuotaExhausted => (
+            StatusCode::TOO_MANY_REQUESTS,
+            "The daily quota is exhausted",
+        ),
+        GatewayLocalAuthRejection::BalanceDenied { remaining }
+        | GatewayLocalAuthRejection::RequestCostExceedsBalance { remaining } => {
             let message = match remaining {
                 Some(remaining) => format!("Insufficient balance (remaining: ${remaining:.2})"),
                 None => "Insufficient balance".to_string(),

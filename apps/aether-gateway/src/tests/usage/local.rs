@@ -1407,7 +1407,10 @@ async fn gateway_records_failed_usage_for_claude_runtime_miss_without_execution_
         stored_usage.client_response_body_state,
         Some(UsageBodyCaptureState::Disabled)
     );
-    assert!(stored_usage.error_message.is_none());
+    assert!(stored_usage
+        .error_message
+        .as_deref()
+        .is_some_and(|message| !message.is_empty()));
 
     let stored_candidates = request_candidate_repository
         .list_by_request_id("trace-claude-runtime-miss-usage-123")
@@ -2091,7 +2094,10 @@ async fn gateway_records_failed_usage_when_all_local_claude_cli_candidates_are_s
         stored_usage.routing_local_execution_runtime_miss_reason(),
         Some("all_candidates_skipped")
     );
-    assert!(stored_usage.error_message.is_none());
+    assert!(stored_usage
+        .error_message
+        .as_deref()
+        .is_some_and(|message| !message.is_empty()));
     assert_eq!(
         stored_usage.request_headers.as_ref().unwrap()["authorization"],
         "Bearer sk-client-claude-cli-usage-local-miss"

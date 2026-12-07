@@ -285,8 +285,13 @@ impl LocalOpenAiResponsesSyncAttemptSource<'_> {
             payload,
             self.spec.compact,
         ) {
-            Ok(value) => Ok(value),
+            Ok(Some(plan)) => Ok(Some(plan)),
+            Ok(None) => {
+                crate::ai_serving::planner::runtime_miss::record_local_runtime_candidate_skip_reason(self.state, self.trace_id, "execution_plan_incomplete");
+                Ok(None)
+            }
             Err(err) => {
+                crate::ai_serving::planner::runtime_miss::record_local_runtime_candidate_skip_reason(self.state, self.trace_id, "execution_plan_build_failed");
                 warn!(
                     trace_id = %self.trace_id,
                     error = ?err,
@@ -323,8 +328,13 @@ impl LocalOpenAiResponsesStreamAttemptSource<'_> {
             payload,
             self.spec.compact,
         ) {
-            Ok(value) => Ok(value),
+            Ok(Some(plan)) => Ok(Some(plan)),
+            Ok(None) => {
+                crate::ai_serving::planner::runtime_miss::record_local_runtime_candidate_skip_reason(self.state, self.trace_id, "execution_plan_incomplete");
+                Ok(None)
+            }
             Err(err) => {
+                crate::ai_serving::planner::runtime_miss::record_local_runtime_candidate_skip_reason(self.state, self.trace_id, "execution_plan_build_failed");
                 warn!(
                     trace_id = %self.trace_id,
                     error = ?err,
@@ -392,8 +402,11 @@ pub(super) async fn build_local_sync_plan_and_reports(
             spec.compact,
         ) {
             Ok(Some(value)) => plans.push(value),
-            Ok(None) => {}
+            Ok(None) => {
+                crate::ai_serving::planner::runtime_miss::record_local_runtime_candidate_skip_reason(state, trace_id, "execution_plan_incomplete");
+            }
             Err(err) => {
+                crate::ai_serving::planner::runtime_miss::record_local_runtime_candidate_skip_reason(state, trace_id, "execution_plan_build_failed");
                 warn!(
                     trace_id = %trace_id,
                     api_format = spec_metadata.api_format,
@@ -464,8 +477,11 @@ pub(super) async fn build_local_stream_plan_and_reports(
             spec.compact,
         ) {
             Ok(Some(value)) => plans.push(value),
-            Ok(None) => {}
+            Ok(None) => {
+                crate::ai_serving::planner::runtime_miss::record_local_runtime_candidate_skip_reason(state, trace_id, "execution_plan_incomplete");
+            }
             Err(err) => {
+                crate::ai_serving::planner::runtime_miss::record_local_runtime_candidate_skip_reason(state, trace_id, "execution_plan_build_failed");
                 warn!(
                     trace_id = %trace_id,
                     api_format = spec_metadata.api_format,

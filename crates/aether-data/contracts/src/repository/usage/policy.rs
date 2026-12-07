@@ -268,10 +268,29 @@ pub fn strip_deprecated_usage_display_fields(mut usage: UpsertUsageRecord) -> Up
     usage
 }
 
+pub fn sanitize_usage_error_message(value: &str) -> Option<String> {
+    use std::sync::LazyLock;
+
+    static CREDENTIALS: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r#"(?i)(\bBearer[ \t]+|(?:\b(?:x-api-key|x-goog-api-key|api[_-]?key|access_token|token|key)\b["']?[ \t]*[:=][ \t]*["']?))([^\s"',&;<>]+)|\bsk-[A-Za-z0-9_-]{8,}"#,
+        ).expect("valid usage credential pattern")
+    });
+    let value = value.trim();
+    (!value.is_empty()).then(|| {
+        CREDENTIALS
+            .replace_all(value, "${1}[REDACTED]")
+            .into_owned()
+    })
+}
+
 fn sanitize_usage_record_metadata(mut usage: UpsertUsageRecord) -> UpsertUsageRecord {
     usage = strip_deprecated_usage_display_fields(usage);
     sanitize_usage_routing_fields(&mut usage, None);
-    usage.error_message = None;
+    usage.error_message = usage
+        .error_message
+        .as_deref()
+        .and_then(sanitize_usage_error_message);
     usage.error_category = sanitize_usage_error_category(usage.error_category);
     if usage.error_category.is_none() && usage.status == "failed" {
         usage.error_category = usage
@@ -508,7 +527,17 @@ pub(crate) fn sanitize_usage_error_category(value: Option<String>) -> Option<Str
         | "server_error"
         | "stream_missing_terminal_event"
         | "stream_terminal_error"
-        | "upstream_error" => value,
+        | "upstream_error"
+        | "api_key_balance_exceeded"
+        | "balance_exceeded"
+        | "daily_quota_exhausted"
+        | "execution_plan_unavailable"
+        | "execution_planning_timeout"
+        | "upstream_quota_exhausted"
+        | "plan_cost_limit_exceeded"
+        | "plan_usage_limit_exceeded"
+        | "request_cost_exceeds_balance"
+        | "wallet_unavailable" => value,
         "" => return None,
         _ => "other_error".to_string(),
     };
@@ -785,7 +814,7 @@ mod tests {
 
         assert!(usage.username.is_none());
         assert!(usage.api_key_name.is_none());
-        assert!(usage.error_message.is_none());
+        assert_eq!(usage.error_message.as_deref(), Some("Bearer [REDACTED]"));
         assert!(usage.request_headers.is_none());
         assert!(usage.request_body.is_none());
         assert!(usage.request_body_ref.is_none());
@@ -916,7 +945,7 @@ mod tests {
             captured.client_response_headers,
             input.client_response_headers
         );
-        assert!(captured.error_message.is_none());
+        assert_eq!(captured.error_message.as_deref(), Some("Bearer [REDACTED]"));
     }
 
     #[test]

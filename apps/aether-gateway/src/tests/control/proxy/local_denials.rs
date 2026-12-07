@@ -248,7 +248,7 @@ async fn gateway_locally_denies_explicit_trusted_balance_failure_without_hitting
     );
     let payload: serde_json::Value = response.json().await.expect("response json should parse");
     assert_eq!(payload["error"]["type"], "balance_exceeded");
-    assert_eq!(payload["error"]["message"], "余额不足（剩余: $0.00）");
+    assert_eq!(payload["error"]["message"], "账户余额不足，请充值后重试");
     assert_eq!(payload["error"]["details"]["balance_type"], "USD");
     assert_eq!(payload["error"]["details"]["remaining"], 0.0);
 
@@ -350,70 +350,38 @@ async fn gateway_locally_denies_invalid_trusted_snapshot_without_hitting_control
 
 #[tokio::test]
 async fn gateway_locally_denies_missing_wallet_without_hitting_control_or_upstream() {
-    let auth_context_hits = Arc::new(Mutex::new(0usize));
-    let auth_context_hits_clone = Arc::clone(&auth_context_hits);
-    let public_hits = Arc::new(Mutex::new(0usize));
-    let public_hits_clone = Arc::clone(&public_hits);
-
-    let upstream = Router::new()
-        .route(
-            "/api/internal/gateway/auth-context",
-            any(move |_request: Request| {
-                let auth_context_hits_inner = Arc::clone(&auth_context_hits_clone);
-                async move {
-                    *auth_context_hits_inner.lock().expect("mutex should lock") += 1;
-                    Json(json!({"auth_context": null}))
-                }
-            }),
-        )
-        .route(
-            "/v1/chat/completions",
-            any(move |_request: Request| {
-                let public_hits_inner = Arc::clone(&public_hits_clone);
-                async move {
-                    *public_hits_inner.lock().expect("mutex should lock") += 1;
-                    (StatusCode::OK, Body::from("unexpected upstream hit"))
-                }
-            }),
-        );
-
     let auth_repository = Arc::new(InMemoryAuthApiKeySnapshotRepository::seed(vec![(
-        Some("hash-1".to_string()),
+        Some(hash_api_key("sk-test-missing-wallet")),
         sample_currently_usable_auth_snapshot("key-123", "user-123"),
     )]));
     let wallet_repository = Arc::new(InMemoryWalletRepository::default());
-    let (upstream_url, upstream_handle) = start_server(upstream).await;
-    let data_state =
-        GatewayDataState::with_auth_and_wallet_for_tests(auth_repository, wallet_repository);
+    let usage_repository =
+        Arc::new(aether_data::repository::usage::InMemoryUsageReadRepository::default());
+    let data_state = GatewayDataState::with_auth_wallet_and_usage_for_tests(
+        auth_repository,
+        wallet_repository,
+        Arc::clone(&usage_repository),
+    );
     let gateway = build_router_with_state(
         AppState::new()
             .expect("gateway state should build")
             .with_data_state_for_tests(data_state)
-            .with_tunnel_identity_and_relay_secret_for_tests(
-                RELAY_TEST_OWNER,
-                None,
-                RELAY_TEST_SECRET,
-            ),
+            .with_usage_runtime_for_tests(aether_usage_runtime::UsageRuntimeConfig {
+                enabled: true,
+                ..Default::default()
+            }),
     );
-    let (gateway_url, gateway_handle) = start_server(gateway).await;
-
-    let client = reqwest::Client::new();
-    let response = signed_affinity_request(
-        &client,
-        format!("{gateway_url}/v1/chat/completions"),
-        "/v1/chat/completions",
-        "user-123",
-        "key-123",
-        true,
-        None,
-        AFFINITY_TEST_BODY.as_bytes(),
-    )
-    .header(http::header::CONTENT_TYPE, "application/json")
-    .header(TRACE_ID_HEADER, "trace-control-wallet-missing-1")
-    .body(AFFINITY_TEST_BODY)
-    .send()
-    .await
-    .expect("request should succeed");
+    let request = || {
+        Request::builder()
+            .method(Method::POST)
+            .uri("/v1/chat/completions")
+            .header(http::header::AUTHORIZATION, "Bearer sk-test-missing-wallet")
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .header(TRACE_ID_HEADER, "trace-control-wallet-missing-1")
+            .body(Body::from(AFFINITY_TEST_BODY))
+            .unwrap()
+    };
+    let response = crate::tests::send_request(gateway.clone(), request()).await;
 
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
     assert_eq!(
@@ -423,15 +391,49 @@ async fn gateway_locally_denies_missing_wallet_without_hitting_control_or_upstre
             .and_then(|value| value.to_str().ok()),
         Some(EXECUTION_PATH_LOCAL_AUTH_DENIED)
     );
-    let payload: serde_json::Value = response.json().await.expect("response json should parse");
-    assert_eq!(payload["error"]["type"], "http_error");
-    assert_eq!(payload["error"]["message"], "钱包不可用");
+    assert_eq!(
+        response.headers()["x-aether-error-code"],
+        "wallet_unavailable"
+    );
+    let payload: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), 8192)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(payload["error"]["code"], "wallet_unavailable");
+    assert_eq!(payload["error"]["message"], "当前钱包不可用，请联系管理员");
 
-    assert_eq!(*auth_context_hits.lock().expect("mutex should lock"), 0);
-    assert_eq!(*public_hits.lock().expect("mutex should lock"), 0);
+    use aether_data_contracts::repository::usage::UsageReadRepository;
+    let usage = usage_repository
+        .find_by_request_id("trace-control-wallet-missing-1")
+        .await
+        .expect("usage read should succeed")
+        .expect("usage should exist");
+    assert_eq!(usage.user_id.as_deref(), Some("user-123"));
+    assert_eq!(usage.api_key_id.as_deref(), Some("key-123"));
+    assert_eq!(usage.status_code, Some(403));
+    assert_eq!(
+        usage.error_message.as_deref(),
+        Some("当前钱包不可用，请联系管理员")
+    );
+    assert_eq!(usage.status, "failed");
+    assert_eq!(usage.billing_status, "void");
+    assert_eq!(usage.total_tokens, 0);
+    assert_eq!(usage.total_cost_usd, 0.0);
+    assert!(usage.candidate_id.is_none());
+    assert!(usage.provider_api_key_id.is_none());
 
-    gateway_handle.abort();
-    upstream_handle.abort();
+    let duplicate = crate::tests::send_request(gateway, request()).await;
+    assert_eq!(duplicate.status(), StatusCode::FORBIDDEN);
+    let records = usage_repository
+        .list_usage_audits(
+            &aether_data_contracts::repository::usage::UsageAuditListQuery::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].id, usage.id);
 }
 
 #[tokio::test]

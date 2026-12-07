@@ -314,6 +314,18 @@ fn log_local_auth_rejection(trace_id: &str, decision: &GatewayControlDecision) {
         GatewayLocalAuthRejection::InvalidApiKey => ("invalid_api_key", "-".to_string()),
         GatewayLocalAuthRejection::LockedApiKey => ("locked_api_key", "-".to_string()),
         GatewayLocalAuthRejection::WalletUnavailable => ("wallet_unavailable", "-".to_string()),
+        GatewayLocalAuthRejection::ApiKeyBalanceDenied => {
+            ("api_key_balance_exceeded", "-".to_string())
+        }
+        GatewayLocalAuthRejection::DailyQuotaExhausted => {
+            ("daily_quota_exhausted", "-".to_string())
+        }
+        GatewayLocalAuthRejection::RequestCostExceedsBalance { remaining } => (
+            "request_cost_exceeds_balance",
+            remaining
+                .map(|value| format!("remaining_usd={value:.4}"))
+                .unwrap_or_default(),
+        ),
         GatewayLocalAuthRejection::BalanceDenied { remaining } => (
             "balance_denied",
             remaining
@@ -1250,15 +1262,18 @@ async fn build_data_backed_auth_context(
         Some(GatewayLocalAuthRejection::InvalidApiKey)
     } else if locked_api_key {
         Some(GatewayLocalAuthRejection::LockedApiKey)
-    } else if let Some(rejection) = wallet_access
-        .as_ref()
-        .and_then(local_rejection_from_wallet_access)
-    {
+    } else if let Some(rejection) = wallet_access.as_ref().and_then(|decision| {
+        local_rejection_from_wallet_access(decision, snapshot.api_key_is_standalone)
+    }) {
         Some(rejection)
     } else if header_access_allowed.is_some_and(|value| !value) && snapshot.currently_usable {
-        Some(GatewayLocalAuthRejection::BalanceDenied {
-            remaining: balance_remaining.or(wallet_remaining),
-        })
+        if snapshot.api_key_is_standalone {
+            Some(GatewayLocalAuthRejection::ApiKeyBalanceDenied)
+        } else {
+            Some(GatewayLocalAuthRejection::BalanceDenied {
+                remaining: balance_remaining.or(wallet_remaining),
+            })
+        }
     } else if !requested_provider.is_empty() && !requested_provider_allowed {
         Some(GatewayLocalAuthRejection::ProviderNotAllowed {
             provider: requested_provider.to_string(),

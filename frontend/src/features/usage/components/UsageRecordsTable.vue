@@ -238,9 +238,11 @@
         v-for="record in records"
         v-else
         :key="record.id"
-        class="border-b border-border/40 px-3 py-2.5"
-        :class="isAdmin ? 'cursor-pointer active:bg-muted/30 transition-colors' : ''"
-        @click="isAdmin && emit('showDetail', record.id)"
+        class="cursor-pointer border-b border-border/40 px-3 py-2.5 active:bg-muted/30 transition-colors"
+        tabindex="0"
+        @mousedown="handleMouseDown"
+        @click="handleRowClick($event, record.id)"
+        @keydown.enter.self="emit('showDetail', record.id)"
       >
         <!-- 第一行：模型 + 费用 -->
         <div class="flex items-start justify-between gap-2">
@@ -309,6 +311,11 @@
               >
                 {{ getStreamModeLabel(record) }}
               </Badge>
+              <span
+                v-if="isUsageRecordFailed(record) && record.error_message"
+                class="truncate text-[11px] text-destructive max-w-full"
+                :title="record.error_message"
+              >{{ record.error_message }}</span>
             </div>
           </div>
           <div class="flex flex-col items-end flex-shrink-0">
@@ -699,7 +706,9 @@
           v-for="record in records"
           v-else
           :key="record.id"
-          :class="isAdmin ? 'cursor-pointer border-b border-border/40 hover:bg-muted/30 transition-colors h-[72px]' : 'border-b border-border/40 hover:bg-muted/30 transition-colors h-[72px]'"
+          class="cursor-pointer border-b border-border/40 hover:bg-muted/30 transition-colors h-[72px]"
+          tabindex="0"
+          @keydown.enter.self="emit('showDetail', record.id)"
           @mousedown="handleRowMouseDown($event, record.id)"
           @click="handleRowClick($event, record.id)"
         >
@@ -896,6 +905,11 @@
             >
               {{ getStreamModeLabel(record) }}
             </Badge>
+            <div
+              v-if="isUsageRecordFailed(record) && record.error_message"
+              class="mx-auto mt-1 max-w-36 truncate text-xs text-destructive"
+              :title="record.error_message"
+            >{{ record.error_message }}</div>
           </TableCell>
           <TableCell
             v-if="isColumnVisible('tokens')"
@@ -1495,7 +1509,6 @@ function handleRowMouseDown(event: MouseEvent, id: string) {
 
 // 处理行点击，排除文本选择操作
 function handleRowClick(event: MouseEvent, id: string) {
-  if (!props.isAdmin) return
   if (!shouldTriggerRowClick(event)) return
   emit('showDetail', id)
 }

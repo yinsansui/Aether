@@ -331,6 +331,7 @@ pub(crate) async fn record_failed_usage_for_exhausted_request(
     local_execution_runtime_miss_detail: &str,
     execution_path: &str,
     diagnostic: Option<&LocalExecutionRuntimeMissDiagnostic>,
+    client_error: Option<(http::StatusCode, &crate::api::response::LocalUsageError)>,
 ) {
     if !state.usage_runtime.is_enabled() {
         return;
@@ -345,7 +346,7 @@ pub(crate) async fn record_failed_usage_for_exhausted_request(
         upstream_error_type,
     } = exhaustion;
 
-    let status_code = http::StatusCode::SERVICE_UNAVAILABLE.as_u16();
+    let status_code = client_error.map_or(503, |(status, _)| status.as_u16());
     let candidate_status_code = upstream_status_code.unwrap_or(status_code);
     data.status_code = Some(status_code);
     data.error_message = Some(local_execution_runtime_miss_detail.to_string());
@@ -376,13 +377,19 @@ pub(crate) async fn record_failed_usage_for_exhausted_request(
             Value::String(reason.to_string()),
         );
     }
+    if let Some((_, error)) = client_error {
+        client_headers.insert("x-aether-error-code".to_string(), json!(error.code));
+    }
     data.client_response_headers = Some(Value::Object(client_headers));
     let client_message =
         beautify_local_execution_client_error_message(local_execution_runtime_miss_detail);
-    data.client_response_body = Some(runtime_miss_client_error_body(
-        data.api_format.as_deref(),
-        &client_message,
-    ));
+    data.client_response_body = Some(
+        client_error
+            .map(|(_, error)| error.body.clone())
+            .unwrap_or_else(|| {
+                runtime_miss_client_error_body(data.api_format.as_deref(), &client_message)
+            }),
+    );
 
     let mut request_metadata = match data.request_metadata.take() {
         Some(Value::Object(object)) => object,
@@ -412,6 +419,77 @@ pub(crate) async fn record_failed_usage_for_exhausted_request(
         .await;
 }
 
+pub(crate) async fn record_pre_upstream_rejection(
+    state: &AppState,
+    trace_id: &str,
+    started_at: &Instant,
+    decision: &GatewayControlDecision,
+    parts: &http::request::Parts,
+    body: Option<&Bytes>,
+    execution_path: &str,
+    status: http::StatusCode,
+    error: crate::api::response::LocalUsageError,
+) {
+    let Some(auth) = decision
+        .auth_context
+        .as_ref()
+        .filter(|auth| !auth.user_id.trim().is_empty() && !auth.api_key_id.trim().is_empty())
+    else {
+        return;
+    };
+    if !state.usage_runtime.is_enabled() {
+        return;
+    }
+
+    let api_format = decision.auth_endpoint_signature.as_deref();
+    let model = crate::control::extract_requested_model(
+        decision,
+        &parts.uri,
+        &parts.headers,
+        body.unwrap_or(&Bytes::new()),
+    )
+    .unwrap_or_else(|| "unknown".to_string());
+    let request_body = runtime_miss_original_request_body_json(&parts.headers, body);
+    let is_stream = request_body
+        .as_ref()
+        .and_then(|body| body.get("stream"))
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| parts.uri.path().ends_with(":streamGenerateContent"));
+    let data = UsageEventData {
+        user_id: Some(auth.user_id.clone()),
+        api_key_id: Some(auth.api_key_id.clone()),
+        username: auth.username.clone(),
+        api_key_name: auth.api_key_name.clone(),
+        provider_name: "unknown".to_string(),
+        model,
+        request_type: Some(infer_request_type(api_format)),
+        api_format: api_format.map(str::to_string),
+        is_stream: Some(is_stream),
+        status_code: Some(status.as_u16()),
+        error_message: Some(error.message),
+        error_category: Some(error.code.to_string()),
+        response_time_ms: Some(started_at.elapsed().as_millis() as u64),
+        execution_path: Some(execution_path.to_string()),
+        route_family: decision.route_family.clone(),
+        route_kind: decision.route_kind.clone(),
+        request_headers: Some(runtime_miss_original_headers_json(&parts.headers)),
+        request_body,
+        client_response_headers: Some(json!({
+            "content-type": "application/json",
+            "x-aether-error-code": error.code,
+        })),
+        client_response_body: Some(error.body),
+        ..UsageEventData::default()
+    };
+    state
+        .usage_runtime
+        .record_terminal_event_direct(
+            state.usage_lifecycle_data_state().as_ref(),
+            UsageEvent::new(UsageEventType::Failed, trace_id.to_string(), data),
+        )
+        .await;
+}
+
 pub(crate) async fn record_failed_usage_for_runtime_miss_request(
     state: &AppState,
     request_id: &str,
@@ -423,6 +501,8 @@ pub(crate) async fn record_failed_usage_for_runtime_miss_request(
     context: &LocalExecutionRuntimeMissContext,
     request_headers: &HeaderMap,
     request_body: Option<&Bytes>,
+    status: http::StatusCode,
+    error: &crate::api::response::LocalUsageError,
 ) {
     if !state.usage_runtime.is_enabled() {
         return;
@@ -452,14 +532,13 @@ pub(crate) async fn record_failed_usage_for_runtime_miss_request(
         .and_then(|value| value.selected_provider_model_name.clone())
         .filter(|value| !value.eq_ignore_ascii_case(model.as_str()));
 
-    let status_code = http::StatusCode::SERVICE_UNAVAILABLE.as_u16();
-    let client_message =
-        beautify_local_execution_client_error_message(local_execution_runtime_miss_detail);
-    let client_body = runtime_miss_client_error_body(api_format.as_deref(), &client_message);
+    let status_code = status.as_u16();
+    let client_body = error.body.clone();
     let mut client_headers = Map::from_iter([(
         "content-type".to_string(),
         Value::String("application/json".to_string()),
     )]);
+    client_headers.insert("x-aether-error-code".to_string(), json!(error.code));
     if let Some(reason) = diagnostic
         .map(|value| value.reason.trim())
         .filter(|value| !value.is_empty())
@@ -515,7 +594,12 @@ pub(crate) async fn record_failed_usage_for_runtime_miss_request(
         }),
         status_code: Some(status_code),
         error_message: Some(local_execution_runtime_miss_detail.to_string()),
-        error_category: error_category_for_failed_status(status_code),
+        error_category: match error.code {
+            "upstream_quota_exhausted" | "execution_plan_unavailable" => {
+                Some(error.code.to_string())
+            }
+            _ => error_category_for_failed_status(status_code),
+        },
         response_time_ms: Some(started_at.elapsed().as_millis() as u64),
         request_headers: Some(runtime_miss_original_headers_json(request_headers)),
         request_body: runtime_miss_original_request_body_json(request_headers, request_body),

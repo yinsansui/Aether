@@ -111,8 +111,22 @@ const PROVIDER_KEY_CAPACITY_LIMIT_SKIP_REASONS: &[&str] = &[
     "provider_key_concurrency_limit_reached",
     "key_rpm_exhausted",
 ];
-const LOCAL_EXECUTION_PLANNING_TIMEOUT_DETAIL: &str =
-    "当前 AI 请求在本地执行规划阶段超时，请稍后重试";
+const UPSTREAM_QUOTA_SKIP_REASONS: &[&str] = &[
+    "provider_quota_blocked",
+    "account_quota_exhausted",
+    "pool_cost_limit_reached",
+    "model_quota_exhausted",
+    "pool_account_exhausted",
+];
+const HEADER_RULES_APPLY_FAILED: &str = "transport_header_rules_apply_failed";
+const EXECUTION_PLAN_FAILURE_REASONS: &[&str] = &[
+    "execution_plan_build_failed",
+    "execution_plan_incomplete",
+    "provider_request_body_build_failed",
+    HEADER_RULES_APPLY_FAILED,
+    "auth_snapshot_missing",
+    "auth_snapshot_read_failed",
+];
 const EXECUTION_PATH_TUNNEL_AFFINITY_FORWARD: &str = "tunnel_affinity_forward";
 const EXECUTION_PATH_CODEX_LIVE_CALL: &str = "codex_live_call";
 const MANAGEMENT_TOKEN_PREFIX: &str = "ae-";
@@ -143,6 +157,45 @@ fn finalize_request_body_buffer_rejection(
     ))
 }
 
+fn record_local_rejection_usage<'a>(
+    state: &'a AppState,
+    trace_id: &'a str,
+    started_at: &'a Instant,
+    decision: Option<&'a GatewayControlDecision>,
+    parts: &'a http::request::Parts,
+    body: Option<&'a Bytes>,
+    execution_path: &'static str,
+    response: &Response<Body>,
+) -> impl std::future::Future<Output = ()> + Send + 'a {
+    let error = response
+        .extensions()
+        .get::<crate::api::response::LocalUsageError>()
+        .cloned();
+    let status = response.status();
+    async move {
+        let Some(error) = error else {
+            return;
+        };
+        let Some(decision) =
+            decision.filter(|decision| decision.route_class.as_deref() == Some("ai_public"))
+        else {
+            return;
+        };
+        crate::executor::record_pre_upstream_rejection(
+            state,
+            trace_id,
+            started_at,
+            decision,
+            parts,
+            body,
+            execution_path,
+            status,
+            error,
+        )
+        .await;
+    }
+}
+
 fn local_execution_planning_timeout_parts(error: &GatewayError) -> Option<(&'static str, u64)> {
     match error {
         GatewayError::LocalExecutionPlanningTimeout {
@@ -152,7 +205,7 @@ fn local_execution_planning_timeout_parts(error: &GatewayError) -> Option<(&'sta
     }
 }
 
-fn finalize_local_execution_planning_timeout(
+async fn finalize_local_execution_planning_timeout(
     state: &AppState,
     request_context: &GatewayPublicRequestContext,
     remote_addr: &std::net::SocketAddr,
@@ -162,6 +215,8 @@ fn finalize_local_execution_planning_timeout(
     control_decision: Option<&GatewayControlDecision>,
     phase: &'static str,
     timeout_ms: u64,
+    parts: &http::request::Parts,
+    request_body: Option<&Bytes>,
 ) -> Result<Response<Body>, GatewayError> {
     let sanitized_path_and_query =
         crate::middleware::sanitize_access_log_path(&request_context.request_path_and_query());
@@ -181,12 +236,24 @@ fn finalize_local_execution_planning_timeout(
         timeout_ms,
         "gateway failed local execution before a candidate could be selected"
     );
-    let response = build_local_http_error_response(
+    let response = crate::api::response::build_local_execution_planning_timeout_response(
         trace_id,
         control_decision,
-        http::StatusCode::GATEWAY_TIMEOUT,
-        LOCAL_EXECUTION_PLANNING_TIMEOUT_DETAIL,
+        phase,
+        timeout_ms,
     )?;
+    record_local_rejection_usage(
+        state,
+        trace_id,
+        started_at,
+        control_decision,
+        parts,
+        request_body,
+        EXECUTION_PATH_LOCAL_EXECUTION_PLANNING_TIMEOUT,
+        &response,
+    )
+    .await;
+    state.clear_local_execution_runtime_miss_diagnostic(trace_id);
     Ok(finalize_gateway_response_with_context(
         state,
         response,
@@ -247,7 +314,7 @@ async fn maybe_promote_management_token_admin_principal(
         Err(crate::management_token_auth::ManagementTokenAuthError::Unavailable) => {
             return Err(GatewayError::Internal(
                 "management token authentication unavailable".to_string(),
-            ))
+            ));
         }
         Err(
             crate::management_token_auth::ManagementTokenAuthError::Missing
@@ -1775,6 +1842,17 @@ async fn proxy_request_inner(
     if let Some(rejection) = trusted_auth_local_rejection(control_decision, &parts.headers) {
         let response =
             build_local_auth_rejection_response(&trace_id, control_decision, &rejection)?;
+        record_local_rejection_usage(
+            &state,
+            &trace_id,
+            &started_at,
+            control_decision,
+            &parts,
+            buffered_body.as_ref(),
+            EXECUTION_PATH_LOCAL_AUTH_DENIED,
+            &response,
+        )
+        .await;
         return Ok(finalize_gateway_response_with_context(
             &state,
             response,
@@ -1922,6 +2000,17 @@ async fn proxy_request_inner(
                     control_decision,
                     &rejection,
                 )?;
+                record_local_rejection_usage(
+                    &state,
+                    &trace_id,
+                    &started_at,
+                    control_decision,
+                    &parts,
+                    buffered_body.as_ref(),
+                    EXECUTION_PATH_LOCAL_RATE_LIMITED,
+                    &response,
+                )
+                .await;
                 return Ok(finalize_gateway_response_with_context(
                     &state,
                     response,
@@ -1946,6 +2035,17 @@ async fn proxy_request_inner(
                     control_decision,
                     &rejection,
                 )?;
+                record_local_rejection_usage(
+                    &state,
+                    &trace_id,
+                    &started_at,
+                    control_decision,
+                    &parts,
+                    buffered_body.as_ref(),
+                    EXECUTION_PATH_LOCAL_RATE_LIMITED,
+                    &response,
+                )
+                .await;
                 return Ok(finalize_gateway_response_with_context(
                     &state,
                     response,
@@ -1980,7 +2080,7 @@ async fn proxy_request_inner(
                 aether_runtime_state::RuntimeSemaphoreError::InvalidConfiguration(message),
             )) => return Err(GatewayError::Internal(message)),
             Err(crate::plan_usage_policy::PlanUsageAdmissionError::Gateway(error)) => {
-                return Err(error)
+                return Err(error);
             }
         };
     let crate::plan_usage_policy::HttpPlanUsageAdmission {
@@ -2002,7 +2102,6 @@ async fn proxy_request_inner(
             crate::executor::candidate_loop::BackgroundAdmissionPermit::new(request_permit.clone()),
         );
     }
-
     let local_ai_public_started_at = Instant::now();
     let local_ai_public_response = super::public::maybe_build_local_ai_public_response(
         &state,
@@ -2046,6 +2145,8 @@ async fn proxy_request_inner(
     }
 
     if should_try_control_execute {
+        let transfer_tracker = crate::executor::ProviderTransferTracker::for_request(&parts);
+        parts.extensions.insert(transfer_tracker);
         let buffered_body = buffered_body
             .as_ref()
             .expect("execution runtime/control auth gate should have buffered request body");
@@ -2053,6 +2154,7 @@ async fn proxy_request_inner(
             owner_forward_request_is_stream(&parts, decision, buffered_body)
         });
         let mut local_execution_exhaustion = None;
+        let mut planning_diagnostics = Vec::new();
         if stream_request {
             let execute_stream_started_at = Instant::now();
             let stream_outcome = match maybe_execute_stream_request(
@@ -2082,7 +2184,10 @@ async fn proxy_request_inner(
                             control_decision,
                             phase,
                             timeout_ms,
-                        );
+                            &parts,
+                            Some(buffered_body),
+                        )
+                        .await;
                     }
                     return Err(err);
                 }
@@ -2109,6 +2214,17 @@ async fn proxy_request_inner(
             );
             match stream_outcome {
                 LocalExecutionRequestOutcome::Responded(execution_runtime_response) => {
+                    record_local_rejection_usage(
+                        &state,
+                        &trace_id,
+                        &started_at,
+                        control_decision,
+                        &parts,
+                        Some(buffered_body),
+                        EXECUTION_PATH_LOCAL_AUTH_DENIED,
+                        &execution_runtime_response,
+                    )
+                    .await;
                     crate::executor::record_failed_usage_for_deferred_response(
                         &state,
                         &execution_runtime_response,
@@ -2135,6 +2251,7 @@ async fn proxy_request_inner(
                 LocalExecutionRequestOutcome::NoPath => {}
             }
         }
+        planning_diagnostics.extend(state.take_local_execution_runtime_miss_diagnostic(&trace_id));
         let execute_sync_started_at = Instant::now();
         let sync_outcome = match maybe_execute_sync_request(
             &state,
@@ -2162,7 +2279,10 @@ async fn proxy_request_inner(
                         control_decision,
                         phase,
                         timeout_ms,
-                    );
+                        &parts,
+                        Some(buffered_body),
+                    )
+                    .await;
                 }
                 return Err(err);
             }
@@ -2173,6 +2293,17 @@ async fn proxy_request_inner(
         );
         match sync_outcome {
             LocalExecutionRequestOutcome::Responded(execution_runtime_response) => {
+                record_local_rejection_usage(
+                    &state,
+                    &trace_id,
+                    &started_at,
+                    control_decision,
+                    &parts,
+                    Some(buffered_body),
+                    EXECUTION_PATH_LOCAL_AUTH_DENIED,
+                    &execution_runtime_response,
+                )
+                .await;
                 crate::executor::record_failed_usage_for_deferred_response(
                     &state,
                     &execution_runtime_response,
@@ -2199,6 +2330,7 @@ async fn proxy_request_inner(
             }
             LocalExecutionRequestOutcome::NoPath => {}
         }
+        planning_diagnostics.extend(state.take_local_execution_runtime_miss_diagnostic(&trace_id));
         if parts.method != http::Method::POST {
             let execute_stream_started_at = Instant::now();
             let stream_outcome = match maybe_execute_stream_request(
@@ -2228,7 +2360,10 @@ async fn proxy_request_inner(
                             control_decision,
                             phase,
                             timeout_ms,
-                        );
+                            &parts,
+                            Some(buffered_body),
+                        )
+                        .await;
                     }
                     return Err(err);
                 }
@@ -2239,6 +2374,17 @@ async fn proxy_request_inner(
             );
             match stream_outcome {
                 LocalExecutionRequestOutcome::Responded(execution_runtime_response) => {
+                    record_local_rejection_usage(
+                        &state,
+                        &trace_id,
+                        &started_at,
+                        control_decision,
+                        &parts,
+                        Some(buffered_body),
+                        EXECUTION_PATH_LOCAL_AUTH_DENIED,
+                        &execution_runtime_response,
+                    )
+                    .await;
                     crate::executor::record_failed_usage_for_deferred_response(
                         &state,
                         &execution_runtime_response,
@@ -2277,6 +2423,17 @@ async fn proxy_request_inner(
             .await?
             {
                 LocalExecutionRequestOutcome::Responded(control_response) => {
+                    record_local_rejection_usage(
+                        &state,
+                        &trace_id,
+                        &started_at,
+                        control_decision,
+                        &parts,
+                        Some(buffered_body),
+                        EXECUTION_PATH_LOCAL_AUTH_DENIED,
+                        &control_response,
+                    )
+                    .await;
                     crate::executor::record_failed_usage_for_deferred_response(
                         &state,
                         &control_response,
@@ -2333,25 +2490,87 @@ async fn proxy_request_inner(
                 LocalExecutionRequestOutcome::NoPath => {}
             }
         }
+        planning_diagnostics.extend(state.take_local_execution_runtime_miss_diagnostic(&trace_id));
         let local_execution_runtime_miss_diagnostic =
-            state.take_local_execution_runtime_miss_diagnostic(&trace_id);
+            planning_diagnostics.iter().max_by_key(|diagnostic| {
+                (
+                    !diagnostic.skip_reasons.is_empty(),
+                    diagnostic.candidate_count.unwrap_or(0) > 0,
+                    diagnostic.reason != "candidate_list_empty",
+                )
+            });
         let local_execution_runtime_miss_context =
             build_local_execution_runtime_miss_context(&state, &trace_id, control_decision).await;
-        let auth_api_key_concurrency_limited = diagnostic_is_auth_api_key_concurrency_limited(
-            local_execution_runtime_miss_diagnostic.as_ref(),
-        ) || local_execution_runtime_miss_context
-            .all_candidates_skipped_for_reason(AUTH_API_KEY_CONCURRENCY_LIMIT_SKIP_REASON)
-            || local_execution_runtime_miss_context
-                .all_candidates_skipped_for_reason(LEGACY_API_KEY_CONCURRENCY_LIMIT_SKIP_REASON);
-        let provider_key_capacity_limited = local_execution_runtime_miss_diagnostic
-            .as_ref()
-            .map(|diagnostic| diagnostic_is_provider_key_capacity_limited(Some(diagnostic)))
+        let auth_api_key_concurrency_limited =
+            diagnostic_is_auth_api_key_concurrency_limited(local_execution_runtime_miss_diagnostic)
+                || local_execution_runtime_miss_context
+                    .all_candidates_skipped_for_reason(AUTH_API_KEY_CONCURRENCY_LIMIT_SKIP_REASON)
+                || local_execution_runtime_miss_context.all_candidates_skipped_for_reason(
+                    LEGACY_API_KEY_CONCURRENCY_LIMIT_SKIP_REASON,
+                );
+        let provider_key_capacity_limited = local_execution_exhaustion.is_none()
+            && diagnostics_confirm_skip_reasons(
+                &planning_diagnostics,
+                PROVIDER_KEY_CAPACITY_LIMIT_SKIP_REASONS,
+            )
             .unwrap_or_else(|| {
                 local_execution_runtime_miss_context
                     .all_candidates_skipped_for_reasons(PROVIDER_KEY_CAPACITY_LIMIT_SKIP_REASONS)
             });
+        let upstream_quota_exhausted = local_execution_exhaustion.is_none()
+            && diagnostics_confirm_skip_reasons(&planning_diagnostics, UPSTREAM_QUOTA_SKIP_REASONS)
+                .unwrap_or_else(|| {
+                    local_execution_runtime_miss_context
+                        .all_candidates_skipped_for_reasons(UPSTREAM_QUOTA_SKIP_REASONS)
+                });
+        let execution_plan_unavailable = local_execution_exhaustion.is_none()
+            && (diagnostics_confirm_skip_reasons(
+                &planning_diagnostics,
+                EXECUTION_PLAN_FAILURE_REASONS,
+            )
+            .unwrap_or_else(|| {
+                local_execution_runtime_miss_context
+                    .all_candidates_skipped_for_reasons(EXECUTION_PLAN_FAILURE_REASONS)
+            }));
+        let candidate_failure_detail = if local_execution_exhaustion.is_none()
+            && !provider_key_capacity_limited
+            && !auth_api_key_concurrency_limited
+        {
+            summarize_candidate_plan_failures(&planning_diagnostics)
+        } else {
+            None
+        };
+        let status = local_execution_runtime_miss_status(provider_key_capacity_limited);
+        let (error_code, client_message) = if provider_key_capacity_limited {
+            (
+                "provider_key_capacity_exhausted",
+                Some(PROVIDER_KEY_CAPACITY_LIMIT_REACHED_DETAIL),
+            )
+        } else if auth_api_key_concurrency_limited {
+            (
+                "api_key_concurrency_limit_reached",
+                Some(AUTH_API_KEY_CONCURRENCY_LIMIT_REACHED_DETAIL),
+            )
+        } else if upstream_quota_exhausted {
+            (
+                "upstream_quota_exhausted",
+                Some("上游渠道额度暂不可用，请稍后重试"),
+            )
+        } else if execution_plan_unavailable {
+            (
+                "execution_plan_unavailable",
+                Some(
+                    candidate_failure_detail
+                        .as_deref()
+                        .unwrap_or("当前请求的执行计划暂不可用，请联系管理员"),
+                ),
+            )
+        } else {
+            ("upstream_unavailable", candidate_failure_detail.as_deref())
+        };
         let local_execution_runtime_miss_detail = provider_key_capacity_limited
             .then_some(PROVIDER_KEY_CAPACITY_LIMIT_REACHED_DETAIL.to_string())
+            .or_else(|| candidate_failure_detail.clone())
             .or_else(|| {
                 (!auth_api_key_concurrency_limited)
                     .then(|| {
@@ -2363,7 +2582,7 @@ async fn proxy_request_inner(
             .or_else(|| {
                 local_execution_runtime_miss_detail(
                     control_decision,
-                    local_execution_runtime_miss_diagnostic.as_ref(),
+                    local_execution_runtime_miss_diagnostic,
                     auth_api_key_concurrency_limited,
                     stream_request,
                 )
@@ -2442,11 +2661,27 @@ async fn proxy_request_inner(
                 .auth_api_key_name
                 .as_deref()
                 .unwrap_or_default(),
+            planning_diagnostics = ?planning_diagnostics,
             request_candidates = local_execution_runtime_miss_context
                 .candidate_summary()
                 .unwrap_or_default(),
             local_execution_failure_log
         );
+        let client_message = client_message.map(str::to_string).unwrap_or_else(|| {
+            local_execution_runtime_miss_client_message(&local_execution_runtime_miss_detail)
+        });
+        let mut response = crate::api::response::build_coded_local_error_response(
+            &trace_id,
+            control_decision,
+            status,
+            error_code,
+            &client_message,
+        )?;
+        let client_error = response
+            .extensions()
+            .get::<crate::api::response::LocalUsageError>()
+            .expect("coded local error has structured usage data")
+            .clone();
         if let Some(exhaustion) = local_execution_exhaustion {
             record_failed_usage_for_exhausted_request(
                 &state,
@@ -2454,7 +2689,8 @@ async fn proxy_request_inner(
                 &started_at,
                 local_execution_runtime_miss_detail.as_str(),
                 local_execution_failure_path,
-                local_execution_runtime_miss_diagnostic.as_ref(),
+                local_execution_runtime_miss_diagnostic,
+                Some((status, &client_error)),
             )
             .await;
         } else {
@@ -2465,22 +2701,15 @@ async fn proxy_request_inner(
                 local_execution_runtime_miss_detail.as_str(),
                 local_execution_failure_path,
                 control_decision,
-                local_execution_runtime_miss_diagnostic.as_ref(),
+                local_execution_runtime_miss_diagnostic,
                 &local_execution_runtime_miss_context,
                 &parts.headers,
                 Some(buffered_body),
+                status,
+                &client_error,
             )
             .await;
         }
-        let mut response = build_local_http_error_response(
-            &trace_id,
-            control_decision,
-            local_execution_runtime_miss_status(provider_key_capacity_limited),
-            local_execution_runtime_miss_client_message(
-                local_execution_runtime_miss_detail.as_str(),
-            )
-            .as_str(),
-        )?;
         let local_execution_runtime_miss_reason = local_execution_runtime_miss_diagnostic
             .as_ref()
             .map(|diagnostic| diagnostic.reason.trim())
@@ -2607,7 +2836,7 @@ fn local_execution_runtime_miss_diagnostic_detail(
                 "本地执行候选评估未完成，暂时无法为本次{request_mode}请求选择上游提供商（{route_label}，原因代码: candidate_evaluation_incomplete）"
             ));
         }
-        "no_local_sync_plans" | "no_local_stream_plans" => {
+        "execution_plan_build_failed" | "no_local_sync_plans" | "no_local_stream_plans" => {
             return Some(format!(
                 "找到了候选提供商，但无法为本次{request_mode}请求构建本地执行计划。请检查端点路径、认证方式、Header/Body 规则和格式转换配置（{route_label}，原因代码: {}）",
                 diagnostic.reason
@@ -2718,13 +2947,19 @@ fn local_execution_runtime_miss_skip_reason_label(reason: &str) -> &str {
         }
         "auth_channel_mismatch" => "认证通道不匹配",
         "auth_snapshot_missing" => "API Key 本地执行配置缺失",
+        "auth_snapshot_read_failed" => "API Key 本地执行配置读取失败",
+        "account_quota_exhausted" => "上游账号额度已用尽",
         "endpoint_api_format_changed" => "端点 API 格式已变更",
         "endpoint_inactive" => "端点未启用",
+        "execution_plan_build_failed" => "执行计划构建失败",
+        "execution_plan_incomplete" => "执行计划不完整",
         "format_conversion_disabled" => "格式转换未启用",
         "key_api_format_disabled" => "API Key 未启用该 API 格式",
         "key_inactive" => "API Key 未启用",
         "key_model_disabled" => "API Key 未允许该模型",
         "mapped_model_missing" => "模型映射缺失",
+        "model_quota_exhausted" => "模型额度已用尽",
+        "pool_account_exhausted" => "池内账号额度已用尽",
         "pool_active_probe_sealed" => "池内账号未进入主动探测热池",
         "pool_cooldown" => "池内账号处于冷却中",
         "pool_cost_limit_reached" => "池内账号成本额度已用尽",
@@ -2733,6 +2968,7 @@ fn local_execution_runtime_miss_skip_reason_label(reason: &str) -> &str {
         "provider_concurrency_limit_reached" => "上游提供商并发已达上限",
         "provider_inactive" => "提供商未启用",
         "provider_key_concurrency_limit_reached" => "上游账号并发已达上限",
+        "provider_quota_blocked" => "上游提供商额度暂不可用",
         "provider_request_body_missing" => "无法构建上游请求体",
         "provider_request_body_build_failed" => "上游请求体转换失败",
         "transport_api_format_mismatch" => "传输层 API 格式不匹配",
@@ -2741,7 +2977,7 @@ fn local_execution_runtime_miss_skip_reason_label(reason: &str) -> &str {
         "transport_body_rules_unsupported" => "Body 规则不支持本地执行",
         "transport_custom_path_unsupported" => "自定义路径不支持本地执行",
         "transport_header_rules_unsupported" => "Header 规则不支持本地执行",
-        "transport_header_rules_apply_failed" => "Header 规则应用失败",
+        HEADER_RULES_APPLY_FAILED => "Header 规则应用失败",
         "transport_oauth_resolution_unsupported" => "OAuth 认证解析不支持本地执行",
         "transport_provider_type_unsupported" => "提供商类型不支持本地执行",
         "transport_proxy_or_profile_unsupported" => "代理或传输指纹配置不支持本地执行",
@@ -2801,6 +3037,7 @@ fn diagnostic_is_auth_api_key_concurrency_limited(
             }))
 }
 
+#[cfg(test)]
 fn diagnostic_is_provider_key_capacity_limited(
     diagnostic: Option<&LocalExecutionRuntimeMissDiagnostic>,
 ) -> bool {
@@ -2815,6 +3052,123 @@ fn diagnostic_is_provider_key_capacity_limited(
             && diagnostic.skip_reasons.iter().all(|(reason, count)| {
                 PROVIDER_KEY_CAPACITY_LIMIT_SKIP_REASONS.contains(&reason.as_str()) && *count > 0
             }))
+}
+
+#[cfg(test)]
+#[test]
+fn diagnostics_classify_quota_across_fallbacks_without_hiding_mixed_failures() {
+    let quota = LocalExecutionRuntimeMissDiagnostic {
+        reason: "all_candidates_skipped".into(),
+        candidate_count: Some(2),
+        skipped_candidate_count: Some(2),
+        skip_reasons: [
+            ("provider_quota_blocked".into(), 1),
+            ("pool_cost_limit_reached".into(), 1),
+        ]
+        .into(),
+        ..Default::default()
+    };
+    let empty = LocalExecutionRuntimeMissDiagnostic {
+        reason: "candidate_list_empty".into(),
+        ..Default::default()
+    };
+    assert_eq!(
+        diagnostics_confirm_skip_reasons(&[quota.clone(), empty], UPSTREAM_QUOTA_SKIP_REASONS),
+        Some(true)
+    );
+    let failed_plan = LocalExecutionRuntimeMissDiagnostic {
+        candidate_count: Some(1),
+        skipped_candidate_count: Some(1),
+        skip_reasons: [(HEADER_RULES_APPLY_FAILED.into(), 1)].into(),
+        ..Default::default()
+    };
+    assert_eq!(
+        summarize_candidate_plan_failures(std::slice::from_ref(&quota)),
+        None
+    );
+    assert_eq!(
+        summarize_candidate_plan_failures(std::slice::from_ref(&failed_plan)).as_deref(),
+        Some("当前请求没有可用的上游候选：Header 规则应用失败 1 次")
+    );
+    assert_eq!(
+        summarize_candidate_plan_failures(&[quota.clone(), failed_plan.clone()]).as_deref(),
+        Some("当前请求没有可用的上游候选：池内账号成本额度已用尽 1 次，上游提供商额度暂不可用 1 次，Header 规则应用失败 1 次")
+    );
+    assert_eq!(
+        local_execution_runtime_miss_status(false),
+        http::StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        diagnostics_confirm_skip_reasons(
+            &[quota, failed_plan.clone()],
+            UPSTREAM_QUOTA_SKIP_REASONS
+        ),
+        Some(false)
+    );
+    assert_eq!(
+        diagnostics_confirm_skip_reasons(&[failed_plan], EXECUTION_PLAN_FAILURE_REASONS),
+        Some(true)
+    );
+}
+
+fn diagnostics_confirm_skip_reasons(
+    diagnostics: &[LocalExecutionRuntimeMissDiagnostic],
+    reasons: &[&str],
+) -> Option<bool> {
+    let mut observed = false;
+    for diagnostic in diagnostics {
+        let candidate_count = diagnostic.candidate_count.unwrap_or(0);
+        if candidate_count == 0 && diagnostic.skip_reasons.is_empty() {
+            if reasons.contains(&diagnostic.reason.as_str()) {
+                observed = true;
+            } else if UPSTREAM_QUOTA_SKIP_REASONS.contains(&diagnostic.reason.as_str())
+                || EXECUTION_PLAN_FAILURE_REASONS.contains(&diagnostic.reason.as_str())
+                || PROVIDER_KEY_CAPACITY_LIMIT_SKIP_REASONS.contains(&diagnostic.reason.as_str())
+            {
+                return Some(false);
+            }
+            continue;
+        }
+        observed = true;
+        if diagnostic.skip_reasons.is_empty()
+            || diagnostic.skipped_candidate_count.unwrap_or(0) < candidate_count
+            || !diagnostic
+                .skip_reasons
+                .keys()
+                .all(|reason| reasons.contains(&reason.as_str()))
+        {
+            return Some(false);
+        }
+    }
+    observed.then_some(true)
+}
+
+fn summarize_candidate_plan_failures(
+    diagnostics: &[LocalExecutionRuntimeMissDiagnostic],
+) -> Option<String> {
+    let mut reasons = BTreeMap::new();
+    for diagnostic in diagnostics {
+        if diagnostic.skip_reasons.is_empty()
+            && (UPSTREAM_QUOTA_SKIP_REASONS.contains(&diagnostic.reason.as_str())
+                || EXECUTION_PLAN_FAILURE_REASONS.contains(&diagnostic.reason.as_str()))
+        {
+            *reasons.entry(diagnostic.reason.clone()).or_insert(0) += 1;
+        }
+        for (reason, count) in &diagnostic.skip_reasons {
+            *reasons.entry(reason.clone()).or_insert(0) += count;
+        }
+    }
+    let has_quota_failure = reasons
+        .keys()
+        .any(|reason| UPSTREAM_QUOTA_SKIP_REASONS.contains(&reason.as_str()));
+    let has_plan_failure = reasons
+        .keys()
+        .any(|reason| EXECUTION_PLAN_FAILURE_REASONS.contains(&reason.as_str()));
+    if !(reasons.contains_key(HEADER_RULES_APPLY_FAILED) || has_quota_failure && has_plan_failure) {
+        return None;
+    }
+    local_execution_runtime_miss_skip_reasons_summary(&reasons)
+        .map(|summary| format!("当前请求没有可用的上游候选：{summary}"))
 }
 
 fn local_execution_runtime_miss_status(provider_key_capacity_limited: bool) -> http::StatusCode {

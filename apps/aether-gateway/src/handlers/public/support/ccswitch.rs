@@ -36,9 +36,12 @@ fn ccswitch_usage_auth_error_response(
             "钱包数据暂不可用",
             false,
         ),
-        Some(GatewayLocalAuthRejection::BalanceDenied { .. }) => {
-            build_auth_error_response(http::StatusCode::FORBIDDEN, "API Key 余额不足", false)
-        }
+        Some(
+            GatewayLocalAuthRejection::BalanceDenied { .. }
+            | GatewayLocalAuthRejection::ApiKeyBalanceDenied
+            | GatewayLocalAuthRejection::DailyQuotaExhausted
+            | GatewayLocalAuthRejection::RequestCostExceedsBalance { .. },
+        ) => build_auth_error_response(http::StatusCode::FORBIDDEN, "API Key 余额不足", false),
     }
 }
 
@@ -96,12 +99,18 @@ pub(super) async fn maybe_build_local_ccswitch_response(
         _ => {
             return Some(ccswitch_usage_auth_error_response(
                 decision.local_auth_rejection.as_ref(),
-            ))
+            ));
         }
     };
 
     match auth_context.local_rejection.as_ref() {
-        None | Some(GatewayLocalAuthRejection::BalanceDenied { .. }) => {}
+        None
+        | Some(
+            GatewayLocalAuthRejection::BalanceDenied { .. }
+            | GatewayLocalAuthRejection::ApiKeyBalanceDenied
+            | GatewayLocalAuthRejection::DailyQuotaExhausted
+            | GatewayLocalAuthRejection::RequestCostExceedsBalance { .. },
+        ) => {}
         rejection => return Some(ccswitch_usage_auth_error_response(rejection)),
     }
 
@@ -119,7 +128,7 @@ pub(super) async fn maybe_build_local_ccswitch_response(
                 http::StatusCode::INTERNAL_SERVER_ERROR,
                 format!("ccswitch usage wallet lookup failed: {err:?}"),
                 false,
-            ))
+            ));
         }
     };
     let wallet_payload = build_wallet_balance_payload_for_auth_scope(
@@ -140,7 +149,7 @@ pub(super) async fn maybe_build_local_ccswitch_response(
                 http::StatusCode::INTERNAL_SERVER_ERROR,
                 err,
                 false,
-            ))
+            ));
         }
     };
 

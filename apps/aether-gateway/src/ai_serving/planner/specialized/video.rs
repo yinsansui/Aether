@@ -169,8 +169,13 @@ impl LocalVideoCreateSyncAttemptSource<'_> {
         };
 
         match build_passthrough_sync_plan_from_decision(self.parts, payload) {
-            Ok(value) => Ok(value),
+            Ok(Some(plan)) => Ok(Some(plan)),
+            Ok(None) => {
+                crate::ai_serving::planner::runtime_miss::record_local_runtime_candidate_skip_reason(self.state, self.trace_id, "execution_plan_incomplete");
+                Ok(None)
+            }
             Err(err) => {
+                crate::ai_serving::planner::runtime_miss::record_local_runtime_candidate_skip_reason(self.state, self.trace_id, "execution_plan_build_failed");
                 warn!(
                     trace_id = %self.trace_id,
                     decision_kind = spec_metadata.decision_kind,
@@ -274,8 +279,11 @@ async fn build_local_sync_plan_and_reports(
 
         match build_passthrough_sync_plan_from_decision(parts, payload) {
             Ok(Some(value)) => plans.push(value),
-            Ok(None) => {}
+            Ok(None) => {
+                crate::ai_serving::planner::runtime_miss::record_local_runtime_candidate_skip_reason(state, trace_id, "execution_plan_incomplete");
+            }
             Err(err) => {
+                crate::ai_serving::planner::runtime_miss::record_local_runtime_candidate_skip_reason(state, trace_id, "execution_plan_build_failed");
                 warn!(
                     trace_id = %trace_id,
                     decision_kind = spec_metadata.decision_kind,

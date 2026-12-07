@@ -24,7 +24,7 @@ use url::form_urlencoded;
 
 pub const ADMIN_USAGE_DATA_UNAVAILABLE_DETAIL: &str = "Admin usage data unavailable";
 
-fn admin_usage_safe_error_message(item: &StoredRequestUsageAudit) -> Option<String> {
+pub fn usage_visible_error_message(item: &StoredRequestUsageAudit) -> Option<String> {
     if item
         .error_message
         .as_deref()
@@ -32,6 +32,14 @@ fn admin_usage_safe_error_message(item: &StoredRequestUsageAudit) -> Option<Stri
         && item.status_code.is_none_or(|status| status < 400)
     {
         return None;
+    }
+
+    if let Some(message) = item
+        .error_message
+        .as_deref()
+        .and_then(aether_data_contracts::repository::usage::sanitize_usage_error_message)
+    {
+        return Some(message);
     }
 
     item.error_category
@@ -658,6 +666,15 @@ fn admin_usage_extract_candidate_supported_model(message: &str) -> Option<&str> 
 }
 
 fn admin_usage_client_error_fallback_message(item: &StoredRequestUsageAudit) -> Option<String> {
+    match item.error_category.as_deref() {
+        Some("upstream_quota_exhausted") => {
+            return Some("上游渠道额度暂不可用，请稍后重试".to_string())
+        }
+        Some("execution_plan_unavailable") => {
+            return Some("当前请求的执行计划暂不可用，请联系管理员".to_string())
+        }
+        _ => {}
+    }
     item.error_message
         .as_deref()
         .map(str::trim)
@@ -1315,7 +1332,7 @@ fn admin_usage_active_request_json(
         "updated_at": unix_secs_to_rfc3339(item.updated_at_unix_secs),
         "response_time_updated_at": admin_usage_response_time_updated_at(item),
         "status_code": item.status_code,
-        "error_message": admin_usage_safe_error_message(item),
+        "error_message": usage_visible_error_message(item),
         "provider": item.provider_name,
         "api_key_name": api_key_name,
         "provider_key_name": provider_key_name,
@@ -1415,10 +1432,7 @@ pub fn admin_usage_record_json(
         ("provider".to_string(), json!(item.provider_name)),
         ("model".to_string(), json!(item.model)),
         ("target_model".to_string(), json!(item.target_model)),
-        (
-            "input_tokens".to_string(),
-            json!(item.input_tokens),
-        ),
+        ("input_tokens".to_string(), json!(item.input_tokens)),
         (
             "effective_input_tokens".to_string(),
             json!(admin_usage_effective_input_tokens(item)),
@@ -1451,7 +1465,10 @@ pub fn admin_usage_record_json(
         ),
         ("rate_multiplier".to_string(), json!(rate_multiplier)),
         ("response_time_ms".to_string(), json!(item.response_time_ms)),
-        ("first_byte_time_ms".to_string(), json!(item.first_byte_time_ms)),
+        (
+            "first_byte_time_ms".to_string(),
+            json!(item.first_byte_time_ms),
+        ),
         (
             "created_at".to_string(),
             json!(unix_secs_to_rfc3339(item.created_at_unix_ms)),
@@ -1460,10 +1477,7 @@ pub fn admin_usage_record_json(
             "updated_at".to_string(),
             json!(unix_secs_to_rfc3339(item.updated_at_unix_secs)),
         ),
-        (
-            "input_price_per_1m".to_string(),
-            json!(input_price_per_1m),
-        ),
+        ("input_price_per_1m".to_string(), json!(input_price_per_1m)),
         (
             "output_price_per_1m".to_string(),
             json!(output_price_per_1m),
@@ -1479,7 +1493,7 @@ pub fn admin_usage_record_json(
         ("status_code".to_string(), json!(item.status_code)),
         (
             "error_message".to_string(),
-            json!(admin_usage_safe_error_message(item)),
+            json!(usage_visible_error_message(item)),
         ),
         ("status".to_string(), json!(item.status)),
         ("request_type".to_string(), json!(item.request_type)),
@@ -2861,7 +2875,7 @@ mod tests {
     }
 
     #[test]
-    fn admin_usage_summaries_do_not_return_historical_raw_error_text() {
+    fn admin_usage_summaries_keep_error_text_with_obvious_credentials_redacted() {
         let item = StoredRequestUsageAudit {
             error_category: Some("authentication_error".to_string()),
             ..sample_usage(
@@ -2883,8 +2897,10 @@ mod tests {
         );
         let active = admin_usage_active_request_json(&item, None, None, None);
 
-        assert_eq!(record["error_message"], "authentication_error");
-        assert_eq!(active["error_message"], "authentication_error");
+        let expected =
+            "upstream said Authorization: Bearer [REDACTED] at https://api.example?key=[REDACTED]";
+        assert_eq!(record["error_message"], expected);
+        assert_eq!(active["error_message"], expected);
         assert!(!record.to_string().contains("live-secret"));
         assert!(!active.to_string().contains("live-secret"));
     }
@@ -3867,8 +3883,10 @@ mod tests {
             &BTreeMap::new(),
         );
 
-        assert!(payload["client_error"]["message"].is_null());
-        assert!(payload["failure_summary"].is_null());
+        let summary = "没有可用提供商支持模型 gpt-5.4 的流式请求";
+        assert_eq!(payload["error_message"], message);
+        assert_eq!(payload["client_error"]["message"], summary);
+        assert_eq!(payload["failure_summary"]["message"], summary);
         assert_eq!(
             payload["scheduling_failure"]["title"],
             "本地调度失败：没有可调度候选"
@@ -3878,12 +3896,12 @@ mod tests {
             "candidate_list_empty"
         );
         assert!(payload["scheduling_failure"]["reason_summary"].is_null());
-        assert!(payload["scheduling_failure"]["message"].is_null());
+        assert_eq!(payload["scheduling_failure"]["message"], summary);
         assert_eq!(payload["scheduling_failure"]["no_upstream_attempt"], true);
     }
 
     #[test]
-    fn detail_payload_simplifies_all_candidates_skipped_when_client_body_is_unloaded() {
+    fn detail_payload_retains_quota_classification_when_client_body_is_unloaded() {
         let message = "找到 1 个支持模型 gpt-5.4 的候选提供商，但本次流式请求全部不可用：provider_quota_blocked 2 次（原因代码: all_candidates_skipped）";
         let item = StoredRequestUsageAudit {
             provider_api_key_id: None,
@@ -3893,7 +3911,7 @@ mod tests {
             candidate_id: None,
             execution_path: Some("local_execution_runtime_miss".to_string()),
             local_execution_runtime_miss_reason: Some("all_candidates_skipped".to_string()),
-            error_category: Some("http_error".to_string()),
+            error_category: Some("upstream_quota_exhausted".to_string()),
             client_response_headers: Some(json!({"content-type": "application/json"})),
             client_response_body: None,
             client_response_body_ref: Some(
@@ -3915,8 +3933,10 @@ mod tests {
             &BTreeMap::new(),
         );
 
-        assert!(payload["client_error"]["message"].is_null());
-        assert!(payload["failure_summary"].is_null());
+        let summary = "上游渠道额度暂不可用，请稍后重试";
+        assert_eq!(payload["error_message"], message);
+        assert_eq!(payload["client_error"]["message"], summary);
+        assert_eq!(payload["failure_summary"]["message"], summary);
         assert_eq!(
             payload["scheduling_failure"]["title"],
             "本地调度失败：所有候选均被跳过"
@@ -3925,8 +3945,11 @@ mod tests {
             payload["scheduling_failure"]["reason"],
             "all_candidates_skipped"
         );
-        assert!(payload["scheduling_failure"]["reason_summary"].is_null());
-        assert!(payload["scheduling_failure"]["message"].is_null());
+        assert_eq!(
+            payload["scheduling_failure"]["reason_summary"],
+            "provider_quota_blocked 2 次"
+        );
+        assert_eq!(payload["scheduling_failure"]["message"], summary);
         assert_eq!(payload["scheduling_failure"]["no_upstream_attempt"], true);
     }
 

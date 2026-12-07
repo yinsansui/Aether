@@ -240,41 +240,131 @@ pub(crate) fn attach_control_metadata_headers(
     Ok(response)
 }
 
-pub(crate) fn build_local_balance_denied_response(
+#[derive(Clone)]
+pub(crate) struct LocalUsageError {
+    pub code: &'static str,
+    pub message: String,
+    pub body: serde_json::Value,
+}
+
+pub(crate) fn build_local_execution_planning_timeout_response(
     trace_id: &str,
-    control_decision: Option<&GatewayControlDecision>,
-    balance_remaining: Option<f64>,
+    decision: Option<&GatewayControlDecision>,
+    phase: &'static str,
+    timeout_ms: u64,
 ) -> Result<Response<Body>, GatewayError> {
-    let message = match balance_remaining {
-        Some(remaining) => format!("余额不足（剩余: ${remaining:.2}）"),
-        None => "余额不足".to_string(),
+    let mut response = build_coded_local_error_response(
+        trace_id,
+        decision,
+        StatusCode::GATEWAY_TIMEOUT,
+        "execution_planning_timeout",
+        "当前 AI 请求在本地执行规划阶段超时，请稍后重试",
+    )?;
+    if let Some(error) = response.extensions_mut().get_mut::<LocalUsageError>() {
+        error.message = format!("{}（阶段 {phase}，{timeout_ms} ms）", error.message);
+    }
+    Ok(response)
+}
+
+fn coded_local_error_payload(
+    decision: Option<&GatewayControlDecision>,
+    status: StatusCode,
+    code: &'static str,
+    message: &str,
+    details: serde_json::Value,
+) -> serde_json::Value {
+    let format = decision.and_then(|decision| decision.auth_endpoint_signature.as_deref());
+    let format = if local_error_uses_claude_format(decision, None) {
+        Some("claude:messages")
+    } else if decision.is_some_and(|decision| {
+        decision.route_kind.as_deref() != Some("files")
+            && (decision.route_family.as_deref() == Some("gemini")
+                || format.is_some_and(|format| {
+                    crate::ai_serving::normalize_api_format_alias(format).starts_with("gemini:")
+                }))
+    }) {
+        Some("gemini:generate_content")
+    } else {
+        None
     };
-    let fallback_payload = json!({
-        "error": {
-            "type": "balance_exceeded",
-            "message": message,
-            "details": {
-                "balance_type": "USD",
-                "remaining": balance_remaining,
-            }
+    let fallback_type = if status.is_server_error()
+        || matches!(
+            code,
+            "wallet_unavailable" | "provider_key_capacity_exhausted"
+        ) {
+        "http_error"
+    } else {
+        code
+    };
+    let mut payload = format
+        .and_then(|format| {
+            build_core_error_body_for_client_format(
+                format,
+                message,
+                Some(code),
+                local_error_kind_for_status(status),
+            )
+        })
+        .unwrap_or_else(
+            || json!({ "error": { "type": fallback_type, "code": code, "message": message } }),
+        );
+    if payload["error"]["code"].is_number() {
+        payload["error"]["code"] = json!(status.as_u16());
+        if status == StatusCode::GATEWAY_TIMEOUT {
+            payload["error"]["status"] = json!("DEADLINE_EXCEEDED");
         }
-    });
-    let payload = build_local_error_payload(
-        control_decision,
-        None,
-        &message,
-        LocalCoreSyncErrorKind::RateLimit,
-        fallback_payload,
-    );
+    } else if !details.is_null() {
+        payload["error"]["details"] = details;
+    }
+    payload
+}
+
+fn build_coded_local_error_with_headers(
+    trace_id: &str,
+    decision: Option<&GatewayControlDecision>,
+    status: StatusCode,
+    code: &'static str,
+    message: &str,
+    details: serde_json::Value,
+    mut headers: BTreeMap<String, String>,
+) -> Result<Response<Body>, GatewayError> {
+    let payload = coded_local_error_payload(decision, status, code, message, details);
     let body =
         serde_json::to_vec(&payload).map_err(|err| GatewayError::Internal(err.to_string()))?;
-    let headers = BTreeMap::from([("content-type".to_string(), "application/json".to_string())]);
-    build_client_response_from_parts(
-        StatusCode::TOO_MANY_REQUESTS.as_u16(),
+    headers.insert("content-type".to_string(), "application/json".to_string());
+    let mut response = build_client_response_from_parts(
+        status.as_u16(),
         &headers,
         Body::from(body),
         trace_id,
-        control_decision,
+        decision,
+    )?;
+    response
+        .headers_mut()
+        .insert("x-aether-error-code", HeaderValue::from_static(code));
+    response.extensions_mut().insert(LocalUsageError {
+        code,
+        message: message.to_string(),
+        body: payload,
+    });
+    Ok(response)
+}
+
+pub(crate) fn build_coded_local_error_response(
+    trace_id: &str,
+    decision: Option<&GatewayControlDecision>,
+    status: StatusCode,
+    code: &'static str,
+    message: &str,
+) -> Result<Response<Body>, GatewayError> {
+    build_coded_local_error_with_headers(
+        trace_id,
+        decision,
+        status,
+        code,
+        message,
+        serde_json::Value::Null,
+        BTreeMap::new(),
     )
 }
 
@@ -320,30 +410,21 @@ pub(crate) fn build_local_plan_usage_limited_response(
     control_decision: Option<&GatewayControlDecision>,
     rejection: &PlanUsagePolicyRejection,
 ) -> Result<Response<Body>, GatewayError> {
-    let message = "套餐使用限制已达到上限，请稍后重试";
-    let fallback_payload = json!({
-        "error": {
-            "type": "plan_usage_limit_exceeded",
-            "message": message,
-            "details": {
-                "metric": rejection.metric,
-                "window": rejection.window,
-                "limit": rejection.limit,
-                "retry_after": rejection.retry_after,
-            }
-        }
+    let (code, message) = if rejection.metric == "actual_cost_usd" {
+        ("plan_cost_limit_exceeded", "当前套餐的费用额度已达上限")
+    } else {
+        (
+            "plan_usage_limit_exceeded",
+            "套餐使用限制已达到上限，请稍后重试",
+        )
+    };
+    let details = json!({
+        "metric": rejection.metric,
+        "window": rejection.window,
+        "limit": rejection.limit,
+        "retry_after": rejection.retry_after,
     });
-    let payload = build_local_error_payload(
-        control_decision,
-        None,
-        message,
-        LocalCoreSyncErrorKind::RateLimit,
-        fallback_payload,
-    );
-    let body =
-        serde_json::to_vec(&payload).map_err(|err| GatewayError::Internal(err.to_string()))?;
     let headers = BTreeMap::from([
-        ("content-type".to_string(), "application/json".to_string()),
         ("Retry-After".to_string(), rejection.retry_after.to_string()),
         ("X-RateLimit-Limit".to_string(), rejection.limit.to_string()),
         ("X-RateLimit-Remaining".to_string(), "0".to_string()),
@@ -357,12 +438,14 @@ pub(crate) fn build_local_plan_usage_limited_response(
             rejection.window.to_string(),
         ),
     ]);
-    build_client_response_from_parts(
-        StatusCode::TOO_MANY_REQUESTS.as_u16(),
-        &headers,
-        Body::from(body),
+    build_coded_local_error_with_headers(
         trace_id,
         control_decision,
+        StatusCode::TOO_MANY_REQUESTS,
+        code,
+        message,
+        details,
+        headers,
     )
 }
 
@@ -433,14 +516,48 @@ pub(crate) fn build_local_auth_rejection_response(
             StatusCode::FORBIDDEN,
             "该密钥已被管理员锁定，请联系管理员",
         ),
-        GatewayLocalAuthRejection::WalletUnavailable => build_local_http_error_response(
+        GatewayLocalAuthRejection::WalletUnavailable => build_coded_local_error_response(
             trace_id,
             control_decision,
             StatusCode::FORBIDDEN,
-            "钱包不可用",
+            "wallet_unavailable",
+            "当前钱包不可用，请联系管理员",
         ),
         GatewayLocalAuthRejection::BalanceDenied { remaining } => {
-            build_local_balance_denied_response(trace_id, control_decision, *remaining)
+            build_coded_local_error_with_headers(
+                trace_id,
+                control_decision,
+                StatusCode::TOO_MANY_REQUESTS,
+                "balance_exceeded",
+                "账户余额不足，请充值后重试",
+                json!({ "balance_type": "USD", "remaining": remaining }),
+                BTreeMap::new(),
+            )
+        }
+        GatewayLocalAuthRejection::ApiKeyBalanceDenied => build_coded_local_error_response(
+            trace_id,
+            control_decision,
+            StatusCode::TOO_MANY_REQUESTS,
+            "api_key_balance_exceeded",
+            "当前 API Key 余额不足，请联系密钥管理员",
+        ),
+        GatewayLocalAuthRejection::DailyQuotaExhausted => build_coded_local_error_response(
+            trace_id,
+            control_decision,
+            StatusCode::TOO_MANY_REQUESTS,
+            "daily_quota_exhausted",
+            "今日可用额度已用完，请在额度重置后重试",
+        ),
+        GatewayLocalAuthRejection::RequestCostExceedsBalance { remaining } => {
+            build_coded_local_error_with_headers(
+                trace_id,
+                control_decision,
+                StatusCode::TOO_MANY_REQUESTS,
+                "request_cost_exceeds_balance",
+                "可用余额不足以覆盖本次请求的预计费用",
+                json!({ "balance_type": "USD", "remaining": remaining }),
+                BTreeMap::new(),
+            )
         }
         GatewayLocalAuthRejection::ProviderNotAllowed { provider } => {
             build_local_http_error_response(
@@ -850,6 +967,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn classified_local_rejections_keep_protocol_envelopes_and_error_codes() {
+        use super::build_coded_local_error_response;
+        use http::StatusCode;
+
+        for (family, signature, expected_type) in [
+            ("openai", "openai:chat", "request_cost_exceeds_balance"),
+            ("claude", "claude:messages", "rate_limit_error"),
+            ("gemini", "gemini:generate_content", "RESOURCE_EXHAUSTED"),
+        ] {
+            let decision = GatewayControlDecision::synthetic(
+                "/test",
+                Some("ai_public".to_string()),
+                Some(family.to_string()),
+                Some("chat".to_string()),
+                Some(signature.to_string()),
+            );
+            let response = build_coded_local_error_response(
+                "trace-local-error",
+                Some(&decision),
+                StatusCode::TOO_MANY_REQUESTS,
+                "request_cost_exceeds_balance",
+                "可用余额不足以覆盖本次请求的预计费用",
+            )
+            .unwrap();
+            assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(
+                response.headers()["x-aether-error-code"],
+                "request_cost_exceeds_balance"
+            );
+            let body = response_json(response).await;
+            if family == "gemini" {
+                assert_eq!(body["error"]["code"], 429);
+                assert_eq!(body["error"]["status"], expected_type);
+            } else {
+                assert_eq!(body["error"]["type"], expected_type);
+                assert_eq!(body["error"]["code"], "request_cost_exceeds_balance");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn plan_usage_rejection_exposes_machine_readable_limit_headers() {
         let response = build_local_plan_usage_limited_response(
             "trace-plan-limit",
@@ -868,5 +1026,24 @@ mod tests {
         assert_eq!(response.headers()["x-ratelimit-window"], "calendar_week");
         let payload = response_json(response).await;
         assert_eq!(payload["error"]["type"], "plan_usage_limit_exceeded");
+
+        let response = build_local_plan_usage_limited_response(
+            "trace-cost-limit",
+            None,
+            &PlanUsagePolicyRejection {
+                metric: "actual_cost_usd",
+                limit: 5.0,
+                retry_after: 42,
+                window: "subscription_period",
+            },
+        )
+        .unwrap();
+        assert_eq!(response.status(), http::StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            response.headers()["x-aether-error-code"],
+            "plan_cost_limit_exceeded"
+        );
+        let payload = response_json(response).await;
+        assert_eq!(payload["error"]["message"], "当前套餐的费用额度已达上限");
     }
 }

@@ -137,6 +137,28 @@ fn sample_upsert_usage_record(request_id: &str) -> UpsertUsageRecord {
 }
 
 #[tokio::test]
+async fn upsert_prevents_another_user_from_replacing_usage_capture() {
+    let repository = InMemoryUsageReadRepository::default();
+    let mut first = sample_upsert_usage_record("shared-request-id");
+    first.user_id = Some("owner".to_string());
+    first.request_body = Some(json!({"model": "original"}));
+    first.request_body_state = Some(UsageBodyCaptureState::Inline);
+    repository.upsert(first.clone()).await.unwrap();
+
+    let mut other = first;
+    other.user_id = Some("other-user".to_string());
+    other.request_body = Some(json!({"model": "replacement"}));
+    assert!(repository.upsert(other).await.is_err());
+    let stored = repository
+        .find_by_request_id("shared-request-id")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.user_id.as_deref(), Some("owner"));
+    assert_eq!(stored.request_body, Some(json!({"model": "original"})));
+}
+
+#[tokio::test]
 async fn upsert_preserves_full_http_captures_across_lifecycle_updates() {
     let repository = InMemoryUsageReadRepository::default();
     let mut pending = sample_upsert_usage_record("req-full-capture");

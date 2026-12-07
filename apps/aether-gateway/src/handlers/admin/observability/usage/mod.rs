@@ -5,6 +5,7 @@ use axum::{body::Body, response::Response};
 mod analytics;
 mod analytics_routes;
 mod detail_routes;
+pub(crate) use detail_routes::build_usage_detail_response;
 mod replay;
 mod summary_routes;
 

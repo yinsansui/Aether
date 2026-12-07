@@ -1786,6 +1786,7 @@ fn build_openai_image_sync_json_heartbeat_response(
                 Some(progress_snapshot),
                 None,
                 None,
+                None,
             )
             .await,
         )
@@ -1983,6 +1984,7 @@ pub(crate) async fn execute_execution_runtime_sync(
         None,
         None,
         None,
+        None,
     )
     .await
 }
@@ -1997,6 +1999,7 @@ pub(crate) async fn execute_execution_runtime_sync_with_retry_scope(
     plan_kind: &str,
     report_kind: Option<String>,
     report_context: Option<serde_json::Value>,
+    on_upstream_start: &mut (dyn FnMut() + Send),
 ) -> Result<AiAttemptExecutionOutcome<Response<Body>>, GatewayError> {
     let mut retry_scope = AiAttemptRetryScope::Candidate;
     let mut fallback_response = None;
@@ -2013,6 +2016,7 @@ pub(crate) async fn execute_execution_runtime_sync_with_retry_scope(
         None,
         Some(&mut retry_scope),
         Some(&mut fallback_response),
+        Some(on_upstream_start),
     )
     .await?;
     Ok(match response {
@@ -2038,6 +2042,7 @@ async fn execute_execution_runtime_sync_impl(
     progress_snapshot: Option<Arc<Mutex<OpenAiImageSyncProgressSnapshot>>>,
     mut retry_scope_out: Option<&mut AiAttemptRetryScope>,
     mut retry_fallback_out: Option<&mut Option<Response<Body>>>,
+    on_upstream_start: Option<&mut (dyn FnMut() + Send)>,
 ) -> Result<Option<Response<Body>>, GatewayError> {
     if allow_json_heartbeat
         && should_enable_openai_image_sync_json_heartbeat(plan_kind, &plan, report_context.as_ref())
@@ -2138,6 +2143,9 @@ async fn execute_execution_runtime_sync_impl(
         report_context.as_ref(),
         candidate_started_unix_secs,
     );
+    if let Some(on_upstream_start) = on_upstream_start {
+        on_upstream_start();
+    }
     #[cfg(not(test))]
     let mut result = {
         match maybe_execute_grok_sync(&plan, report_context.as_ref()).await {
