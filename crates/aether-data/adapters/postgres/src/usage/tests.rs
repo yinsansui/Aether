@@ -21,7 +21,8 @@ use super::{
 };
 use crate::{PostgresPoolConfig, PostgresPoolFactory};
 use aether_data_contracts::repository::usage::{
-    UpsertUsageRecord, UsageAuditListQuery, UsageBodyCaptureState, UsageBodyField,
+    UpsertUsageRecord, UsageAuditAggregationGroupBy, UsageAuditAggregationQuery,
+    UsageAuditListQuery, UsageBodyCaptureState, UsageBodyField, UsageCacheAffinityIntervalQuery,
     UsageCostSavingsSummaryQuery, UsageDashboardDailyBreakdownQuery, UsageDashboardSummaryQuery,
     UsageProviderPerformanceQuery, UsageTimeSeriesGranularity, UsageWriteRepository,
 };
@@ -3845,7 +3846,7 @@ fn usage_sql_rebuild_matches_online_provider_key_usage_semantics() {
 
 #[test]
 fn usage_sql_cache_affinity_interval_query_coalesces_nullable_model_values() {
-    assert!(include_str!("mod.rs").contains("COALESCE(\"usage\".model, '') AS model"));
+    assert!(include_str!("mod.rs").contains("COALESCE(selected.model, '') AS model"));
 }
 
 #[test]
@@ -4182,19 +4183,177 @@ fn usage_sql_provider_aggregation_excludes_unknown_provider_labels() {
     );
     assert!(source.contains("COALESCE(\n      provider_by_id.name,"));
     assert!(!source.contains("provider_by_name.name = BTRIM(\"usage\".provider_name)"));
-    assert!(source.contains("{provider_identity_source_expr} AS provider_identity_source"));
-    assert!(source.contains(r#"secondary_name_expr: "provider_identity_source""#));
+    assert!(source.contains("secondary_name_expr: USAGE_PROVIDER_IDENTITY_SOURCE_SQL"));
     assert!(source
         .contains("COUNT(*) FILTER (WHERE secondary_name = 'provider_id') > 0 THEN 'provider_id'"));
-    assert!(source.contains(
-        "if matches!(query.group_by, UsageAuditAggregationGroupBy::Provider) {\n            return self.aggregate_usage_audits_raw(query).await;"
-    ));
+    assert!(source
+        .contains("UsageAuditAggregationGroupBy::User | UsageAuditAggregationGroupBy::Provider"));
+    assert!(source.contains(r#"raw_group_columns: "provider_id, provider_name""#));
+    let (raw, resolved) = source
+        .split_once("GROUP BY {raw_group_columns}")
+        .expect("raw grouping must precede provider resolution");
+    let raw = raw.rsplit("WITH raw_groups").next().unwrap();
+    assert!(raw.contains("FROM usage_billing_facts"));
+    assert!(!raw.contains("{provider_identity_join}"));
+    assert!(resolved.contains("FROM raw_groups AS \"usage\"\n{provider_identity_join}"));
+    assert!(source.contains("SUM(response_time_sum_ms)::DOUBLE PRECISION / SUM(request_count)"));
     assert!(source.contains("exclude_reserved_provider_labels"));
     assert!(source.contains(
         r#"lower(BTRIM(COALESCE(provider_name, ''))) NOT IN ('unknown', 'unknow', 'pending')"#
     ));
     assert!(source.contains("MAX(display_name)"));
     assert!(!source.contains("COALESCE(MAX(NULLIF(display_name, 'Unknown')), 'Unknown')"));
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated PostgreSQL 16 database in AETHER_TEST_DATABASE_URL"]
+async fn live_usage_cards_and_interval_timeline_preserve_query_semantics() {
+    let pool = stage_c_postgres_16_pool().await;
+    let repo = SqlxUsageReadRepository::new(pool.clone());
+    let start = Utc
+        .with_ymd_and_hms(2026, 12, 1, 0, 0, 0)
+        .unwrap()
+        .timestamp() as u64;
+    let day = 86_400;
+    sqlx::raw_sql(
+        r#"
+INSERT INTO providers (id, name) VALUES ('perf-provider', 'z-Renamed');
+INSERT INTO users (id, username, email_verified) VALUES ('perf-user', 'Timeline User', false);
+INSERT INTO usage (
+    id, request_id, user_id, provider_id, provider_name, model, api_format, status,
+    status_code, response_time_ms, output_tokens, total_cost_usd, created_at
+)
+SELECT id, id, user_id, provider_id, provider_name, 'perf-model', api_format, status,
+       status_code, response_time_ms, offset_minutes, offset_minutes * 0.5,
+       '2026-12-01 00:00:00+00'::timestamptz + offset_minutes * interval '1 minute'
+FROM (VALUES
+    ('perf-1', 'perf-user', 'perf-provider', 'old', NULL, 'completed', 200, 90, 1),
+    ('perf-2', 'perf-user', 'perf-provider', 'old', 'unknown', 'completed', 429, NULL, 2),
+    ('perf-3', 'perf-user', ' perf-provider ', 'Unknown', NULL, 'completed', 200, 30, 3),
+    ('perf-4', NULL, NULL, 'perf-provider', 'unknown', 'completed', 200, 40, 4),
+    ('perf-5', NULL, NULL, ' Pending ', NULL, 'completed', 200, 99, 5),
+    ('perf-6', 'perf-user', NULL, 'other', NULL, 'streaming', 200, 99, 6),
+    ('perf-7', 'perf-user', NULL, 'other', 'other:chat', 'completed', 200, 80, 1441),
+    ('perf-8', 'perf-user', NULL, 'other', 'other:chat', 'completed', 200, 100, 1442),
+    ('perf-9', 'perf-user', NULL, 'other', 'other:chat', 'completed', 200, 100, 2881),
+    ('perf-10', 'perf-user', NULL, 'other', 'other:chat', 'completed', 200, 100, 4321),
+    ('perf-11', 'perf-user', NULL, 'other', 'other:chat', 'completed', 200, 100, 5761),
+    ('perf-12', 'perf-user', NULL, 'other', 'other:chat', 'completed', 200, 100, 7201)
+) AS fixture(id, user_id, provider_id, provider_name, api_format, status,
+             status_code, response_time_ms, offset_minutes);
+"#,
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    crate::run_usage_storage_backfill_batch(&pool, 100)
+        .await
+        .unwrap();
+
+    let cards = UsageAuditAggregationQuery {
+        created_from_unix_secs: start,
+        created_until_unix_secs: start + day,
+        group_by: UsageAuditAggregationGroupBy::Provider,
+        limit: 10,
+        exclude_reserved_provider_labels: true,
+    };
+    let rows = repo.aggregate_usage_audits(&cards).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    let provider = &rows[0];
+    assert_eq!(provider.group_key, "perf-provider");
+    assert_eq!(provider.display_name.as_deref(), Some("z-Renamed"));
+    assert_eq!(provider.secondary_name.as_deref(), Some("provider_id"));
+    assert_eq!(provider.request_count, 4);
+    assert_eq!(provider.output_tokens, 10);
+    assert_eq!(provider.total_cost_usd, 5.0);
+    assert_eq!(provider.success_count, Some(3));
+    assert_eq!(provider.avg_response_time_ms, Some(40.0));
+
+    for group_by in [
+        UsageAuditAggregationGroupBy::ApiFormat,
+        UsageAuditAggregationGroupBy::Model,
+        UsageAuditAggregationGroupBy::User,
+    ] {
+        let rows = repo
+            .aggregate_usage_audits(&UsageAuditAggregationQuery { group_by, ..cards })
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        if group_by == UsageAuditAggregationGroupBy::ApiFormat {
+            assert_eq!(rows[0].group_key, "unknown");
+            assert_eq!(rows[0].avg_response_time_ms, Some(40.0));
+        }
+        assert_eq!(
+            rows[0].request_count,
+            if group_by == UsageAuditAggregationGroupBy::User {
+                3
+            } else {
+                4
+            }
+        );
+    }
+
+    let mut timeline = UsageCacheAffinityIntervalQuery {
+        created_from_unix_secs: start,
+        created_until_unix_secs: start + 30 * day,
+        max_points: Some(2),
+        ..Default::default()
+    };
+    let sampled = repo
+        .list_usage_cache_affinity_intervals(&timeline)
+        .await
+        .unwrap();
+    assert_eq!(
+        sampled
+            .iter()
+            .map(|row| row.created_at_unix_secs)
+            .collect::<Vec<_>>(),
+        [start + 120, start + day + 120]
+    );
+    assert!(
+        sampled
+            .iter()
+            .all(|row| row.interval_minutes == 1.0
+                && row.username.as_deref() == Some("Timeline User"))
+    );
+
+    timeline.max_points = None;
+    let full = repo
+        .list_usage_cache_affinity_intervals(&timeline)
+        .await
+        .unwrap();
+    assert_eq!(full.len(), 8);
+    assert_eq!(full[2].interval_minutes, 1438.0);
+    timeline.max_points = Some(100);
+    assert_eq!(
+        repo.list_usage_cache_affinity_intervals(&timeline)
+            .await
+            .unwrap(),
+        full
+    );
+    timeline.user_id = Some("perf-user".to_string());
+    timeline.max_points = Some(3);
+    assert_eq!(
+        repo.list_usage_cache_affinity_intervals(&timeline)
+            .await
+            .unwrap(),
+        full[..3]
+    );
+    timeline.user_id = None;
+    timeline.max_points = Some(2);
+    timeline.created_until_unix_secs = start + day;
+    assert_eq!(
+        repo.list_usage_cache_affinity_intervals(&timeline)
+            .await
+            .unwrap(),
+        full[..2]
+    );
+    timeline.max_points = Some(0);
+    assert!(repo
+        .list_usage_cache_affinity_intervals(&timeline)
+        .await
+        .unwrap()
+        .is_empty());
 }
 
 #[test]

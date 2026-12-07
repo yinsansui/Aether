@@ -7,6 +7,7 @@ use sqlx::{postgres::PgPoolOptions, Connection, PgConnection};
 
 use super::{
     backfill_stats_hourly_dashboard_breakdown_for_hour,
+    mark_stats_hourly_dashboard_breakdown_aggregated,
     next_stats_hourly_dashboard_breakdown_backfill_bucket,
     perform_stats_hourly_aggregation_for_hour, TRY_LOCK_STATS_HOURLY_USER_TOTALS_SQL,
 };
@@ -16,6 +17,44 @@ use crate::lifecycle::export::{
 };
 use crate::repository::usage::UsageDashboardDailyBreakdownQuery;
 use crate::DatabaseDriver;
+
+#[tokio::test]
+#[ignore = "requires a PostgreSQL database in AETHER_TEST_POSTGRES_URL"]
+async fn live_hourly_dashboard_breakdown_marker_decodes_int4_requests() {
+    let mut connection = PgConnection::connect(&std::env::var("AETHER_TEST_POSTGRES_URL").unwrap())
+        .await
+        .unwrap();
+    let mut tx = connection.begin().await.unwrap();
+    sqlx::raw_sql(
+        r#"
+CREATE TEMP TABLE stats_hourly (
+    hour_utc timestamptz PRIMARY KEY, total_requests integer NOT NULL,
+    is_complete boolean NOT NULL, dashboard_breakdown_aggregated_at timestamptz,
+    updated_at timestamptz NOT NULL
+);
+INSERT INTO stats_hourly VALUES
+    ('2026-12-01 00:00+00', 42, TRUE, NULL, '2026-12-01 00:00+00'),
+    ('2026-12-01 01:00+00', 7, FALSE, NULL, '2026-12-01 01:00+00');
+"#,
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    let hour = |hour| Utc.with_ymd_and_hms(2026, 12, 1, hour, 0, 0).unwrap();
+    assert_eq!(
+        mark_stats_hourly_dashboard_breakdown_aggregated(&mut tx, hour(0), hour(2))
+            .await
+            .unwrap(),
+        Some(42)
+    );
+    assert_eq!(
+        mark_stats_hourly_dashboard_breakdown_aggregated(&mut tx, hour(1), hour(2))
+            .await
+            .unwrap(),
+        None
+    );
+    tx.rollback().await.unwrap();
+}
 
 #[tokio::test]
 #[ignore = "requires a disposable migrated PostgreSQL database in AETHER_TEST_POSTGRES_URL"]

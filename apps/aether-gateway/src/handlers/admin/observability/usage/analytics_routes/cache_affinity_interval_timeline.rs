@@ -53,12 +53,18 @@ pub(super) async fn build_admin_usage_cache_affinity_interval_timeline_response(
     };
     let user_id = query_param_value(query, "user_id");
     let include_user_info = query_param_bool(query, "include_user_info", false);
+    let max_points = if include_user_info && user_id.is_none() {
+        limit.saturating_mul(2).min(limit.max(6_000))
+    } else {
+        limit
+    };
     let intervals = list_usage_cache_affinity_intervals(
         state,
         hours,
         UsageCacheAffinityIntervalGroupBy::User,
         user_id.as_deref(),
         None,
+        Some(max_points),
     )
     .await?;
     let mut grouped: BTreeMap<String, Vec<serde_json::Value>> = BTreeMap::new();
@@ -113,12 +119,24 @@ pub(super) async fn build_admin_usage_cache_affinity_interval_timeline_response(
         let user_limits =
             admin_usage_proportional_limits(&grouped, limit, total_points_before_limit);
         let mut selected = Vec::new();
-        for (group_user_id, mut items) in grouped {
+        for (group_user_id, items) in grouped {
             let take = user_limits
                 .get(&group_user_id)
                 .copied()
-                .unwrap_or(items.len());
-            selected.extend(items.drain(..std::cmp::min(take, items.len())));
+                .unwrap_or(items.len())
+                .min(items.len());
+            if hours > 24 && (2..items.len()).contains(&take) {
+                let last = items.len() - 1;
+                let mut indices = (0..take).map(|index| index * last / (take - 1)).peekable();
+                selected.extend(
+                    items
+                        .into_iter()
+                        .enumerate()
+                        .filter_map(|(index, point)| indices.next_if_eq(&index).map(|_| point)),
+                );
+            } else {
+                selected.extend(items.into_iter().take(take));
+            }
         }
         selected.sort_by(admin_usage_point_sort_key);
         selected

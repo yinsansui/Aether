@@ -1190,6 +1190,9 @@ pub struct UsageCacheAffinityIntervalQuery {
     pub group_by: UsageCacheAffinityIntervalGroupBy,
     pub user_id: Option<String>,
     pub api_key_id: Option<String>,
+    /// Limit timeline output and allow sampling across wide, unscoped ranges.
+    #[serde(default)]
+    pub max_points: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, serde::Serialize, serde::Deserialize)]

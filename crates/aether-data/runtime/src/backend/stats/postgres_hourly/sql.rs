@@ -24,7 +24,7 @@ SET dashboard_breakdown_aggregated_at = $2,
     updated_at = GREATEST(updated_at, $2)
 WHERE hour_utc = $1
   AND is_complete IS TRUE
-RETURNING total_requests
+RETURNING total_requests::BIGINT AS total_requests
 "#;
 pub(super) const SELECT_STATS_HOURLY_AGGREGATE_SQL: &str = r#"
 SELECT

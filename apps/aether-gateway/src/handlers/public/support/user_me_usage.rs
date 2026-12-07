@@ -1511,6 +1511,7 @@ pub(super) async fn handle_users_me_usage_interval_timeline_get(
             group_by: UsageCacheAffinityIntervalGroupBy::User,
             user_id: Some(auth.user.id.clone()),
             api_key_id: None,
+            max_points: Some(limit),
         })
         .await
     {

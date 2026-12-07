@@ -1844,18 +1844,6 @@ const USAGE_PROVIDER_IDENTITY_FILTER_SQL: &str = r#" AND (
         AND lower(BTRIM(COALESCE("usage".provider_name, ''))) NOT IN ('unknown', 'unknow', 'pending')
       )
     )"#;
-const USAGE_RAW_PROVIDER_GROUP_KEY_SQL: &str = r#"CASE
-      WHEN BTRIM(COALESCE("usage".provider_id, '')) = ''
-        OR lower(BTRIM(COALESCE("usage".provider_id, ''))) IN ('unknown', 'unknow', 'pending')
-      THEN BTRIM("usage".provider_name)
-      ELSE BTRIM("usage".provider_id)
-    END"#;
-const USAGE_RAW_PROVIDER_DISPLAY_NAME_SQL: &str = r#"CASE
-      WHEN BTRIM(COALESCE("usage".provider_name, '')) = ''
-        OR lower(BTRIM(COALESCE("usage".provider_name, ''))) IN ('unknown', 'unknow', 'pending')
-      THEN NULL
-      ELSE BTRIM("usage".provider_name)
-    END"#;
 const USAGE_PROVIDER_IDENTITY_SOURCE_SQL: &str = r#"CASE
       WHEN BTRIM(COALESCE("usage".provider_id, '')) <> ''
         AND lower(BTRIM(COALESCE("usage".provider_id, ''))) NOT IN ('unknown', 'unknow', 'pending')
@@ -1895,9 +1883,8 @@ const USAGE_RESOLVED_PROVIDER_DISPLAY_NAME_SQL: &str = r#"COALESCE(
     )"#;
 
 struct UsageAuditAggregationSqlFragments {
+    raw_group_columns: &'static str,
     provider_identity_join: &'static str,
-    provider_group_key_expr: &'static str,
-    provider_display_name_expr: &'static str,
     filtered_extra_where: &'static str,
     group_key_expr: &'static str,
     display_name_expr: &'static str,
@@ -1913,9 +1900,8 @@ fn usage_audit_aggregation_sql_fragments(
 ) -> UsageAuditAggregationSqlFragments {
     match group_by {
         UsageAuditAggregationGroupBy::Model => UsageAuditAggregationSqlFragments {
+            raw_group_columns: "model",
             provider_identity_join: "",
-            provider_group_key_expr: USAGE_RAW_PROVIDER_GROUP_KEY_SQL,
-            provider_display_name_expr: USAGE_RAW_PROVIDER_DISPLAY_NAME_SQL,
             filtered_extra_where: "",
             group_key_expr: "model",
             display_name_expr: "NULL::varchar",
@@ -1926,35 +1912,32 @@ fn usage_audit_aggregation_sql_fragments(
             success_count_expr: "NULL::BIGINT",
         },
         UsageAuditAggregationGroupBy::Provider => UsageAuditAggregationSqlFragments {
+            raw_group_columns: "provider_id, provider_name",
             provider_identity_join: USAGE_PROVIDER_IDENTITY_JOIN_SQL,
-            provider_group_key_expr: USAGE_RESOLVED_PROVIDER_GROUP_KEY_SQL,
-            provider_display_name_expr: USAGE_RESOLVED_PROVIDER_DISPLAY_NAME_SQL,
             filtered_extra_where: "",
-            group_key_expr: "provider_group_key",
-            display_name_expr: "provider_display_name",
-            secondary_name_expr: "provider_identity_source",
+            group_key_expr: USAGE_RESOLVED_PROVIDER_GROUP_KEY_SQL,
+            display_name_expr: USAGE_RESOLVED_PROVIDER_DISPLAY_NAME_SQL,
+            secondary_name_expr: USAGE_PROVIDER_IDENTITY_SOURCE_SQL,
             aggregate_display_name_expr: "MAX(display_name)",
             aggregate_secondary_name_expr: "CASE WHEN COUNT(*) FILTER (WHERE secondary_name = 'provider_id') > 0 THEN 'provider_id' WHEN COUNT(*) FILTER (WHERE secondary_name = 'legacy_name') > 0 THEN 'legacy_name' ELSE NULL END",
-            avg_response_time_expr: "AVG(response_time_ms::DOUBLE PRECISION)",
-            success_count_expr: "COALESCE(SUM(success_flag), 0)::BIGINT",
+            avg_response_time_expr: "SUM(response_time_sum_ms)::DOUBLE PRECISION / SUM(request_count)",
+            success_count_expr: "SUM(success_count)::BIGINT",
         },
         UsageAuditAggregationGroupBy::ApiFormat => UsageAuditAggregationSqlFragments {
+            raw_group_columns: "api_format",
             provider_identity_join: "",
-            provider_group_key_expr: USAGE_RAW_PROVIDER_GROUP_KEY_SQL,
-            provider_display_name_expr: USAGE_RAW_PROVIDER_DISPLAY_NAME_SQL,
             filtered_extra_where: "",
-            group_key_expr: "api_format_group_key",
+            group_key_expr: "COALESCE(api_format, 'unknown')",
             display_name_expr: "NULL::varchar",
             secondary_name_expr: "NULL::varchar",
             aggregate_display_name_expr: "NULL::varchar",
             aggregate_secondary_name_expr: "NULL::varchar",
-            avg_response_time_expr: "AVG(response_time_ms::DOUBLE PRECISION)",
+            avg_response_time_expr: "SUM(response_time_sum_ms)::DOUBLE PRECISION / SUM(request_count)",
             success_count_expr: "NULL::BIGINT",
         },
         UsageAuditAggregationGroupBy::User => UsageAuditAggregationSqlFragments {
+            raw_group_columns: "user_id",
             provider_identity_join: "",
-            provider_group_key_expr: USAGE_RAW_PROVIDER_GROUP_KEY_SQL,
-            provider_display_name_expr: USAGE_RAW_PROVIDER_DISPLAY_NAME_SQL,
             filtered_extra_where: " AND \"usage\".user_id IS NOT NULL",
             group_key_expr: "user_id",
             display_name_expr: "NULL::varchar",
@@ -4771,85 +4754,160 @@ WHERE hour_utc >= $1
         &self,
         query: &UsageCacheAffinityIntervalQuery,
     ) -> Result<Vec<StoredUsageCacheAffinityIntervalRow>, DataLayerError> {
+        if query.max_points == Some(0)
+            || query.created_from_unix_secs >= query.created_until_unix_secs
+        {
+            return Ok(Vec::new());
+        }
         let group_column = match query.group_by {
             UsageCacheAffinityIntervalGroupBy::User => "\"usage\".user_id",
             UsageCacheAffinityIntervalGroupBy::ApiKey => "\"usage\".api_key_id",
         };
-        let mut builder = QueryBuilder::<Postgres>::new(
-            r#"
-WITH filtered_usage AS (
-  SELECT
-    "#,
-        );
-        builder.push(group_column);
-        builder.push(
-            r#" AS group_id,
-    u.username AS username,
-    COALESCE("usage".model, '') AS model,
-    "usage".created_at AS created_at,
-    "usage".id AS usage_id
-  FROM public.usage_facts AS "usage"
-  LEFT JOIN public.users AS u ON u.id = "usage".user_id
-"#,
-        );
-        let mut has_where = false;
-
-        builder.push(if has_where { " AND " } else { " WHERE " });
-        has_where = true;
-        builder
-            .push("\"usage\".created_at >= TO_TIMESTAMP(")
-            .push_bind(query.created_from_unix_secs as f64)
-            .push("::double precision)");
-        builder.push(if has_where { " AND " } else { " WHERE " });
-        builder
-            .push("\"usage\".created_at < TO_TIMESTAMP(")
-            .push_bind(query.created_until_unix_secs as f64)
-            .push("::double precision)");
-        builder.push(if has_where { " AND " } else { " WHERE " });
-        has_where = true;
-        builder.push("\"usage\".status = 'completed'");
-        builder.push(if has_where { " AND " } else { " WHERE " });
-        builder.push(group_column).push(" IS NOT NULL");
-        if let Some(user_id) = query.user_id.as_deref() {
-            builder.push(if has_where { " AND " } else { " WHERE " });
-            builder
-                .push("\"usage\".user_id = ")
-                .push_bind(user_id.to_string());
+        let duration = query.created_until_unix_secs - query.created_from_unix_secs;
+        // Timeline callers include the current second in their exclusive upper bound.
+        let sample_windows =
+            duration > 86_401 && query.user_id.is_none() && query.api_key_id.is_none();
+        let max_points = if sample_windows {
+            query.max_points.map(|limit| limit.min(6_000))
+        } else {
+            query.max_points
+        };
+        let mut window_cap = max_points.filter(|_| sample_windows);
+        if let Some(cap) = window_cap {
+            let mut probe = QueryBuilder::<Postgres>::new(
+                r#"SELECT EXISTS (
+  SELECT 1 FROM public.usage_facts AS "usage"
+  WHERE "usage".status = 'completed' AND "#,
+            );
+            probe
+                .push(group_column)
+                .push(r#" IS NOT NULL AND "usage".created_at >= TO_TIMESTAMP("#)
+                .push_bind(query.created_from_unix_secs as f64)
+                .push(r#"::double precision) AND "usage".created_at < TO_TIMESTAMP("#)
+                .push_bind(query.created_until_unix_secs as f64)
+                .push(r#"::double precision) ORDER BY "usage".created_at LIMIT 1 OFFSET "#)
+                .push_bind((cap * 4) as i64)
+                .push(")");
+            if !probe
+                .build_query_scalar::<bool>()
+                .fetch_one(&self.pool)
+                .await
+                .map_postgres_err()?
+            {
+                window_cap = None;
+            }
         }
-        if let Some(api_key_id) = query.api_key_id.as_deref() {
-            builder.push(if has_where { " AND " } else { " WHERE " });
+        let mut builder = QueryBuilder::<Postgres>::new("WITH bounds AS (SELECT TO_TIMESTAMP(");
+        builder
+            .push_bind(query.created_from_unix_secs as f64)
+            .push("::double precision) AS start_at, TO_TIMESTAMP(")
+            .push_bind(query.created_until_unix_secs as f64)
+            .push("::double precision) AS end_at");
+        if let Some(cap) = window_cap {
+            const WINDOW_COUNT: u64 = 30;
+            let rows_per_window = (cap * 3).div_ceil(WINDOW_COUNT as usize).max(2);
             builder
-                .push("\"usage\".api_key_id = ")
-                .push_bind(api_key_id.to_string());
+                .push(", INTERVAL '1 second' * ")
+                .push_bind(duration.div_ceil(WINDOW_COUNT) as f64)
+                .push("::double precision AS window_width), filtered_usage AS (")
+                .push(
+                    r#"
+  SELECT window_start, sample.*
+  FROM bounds
+  CROSS JOIN generate_series(0, "#,
+                )
+                .push(WINDOW_COUNT - 1)
+                .push(
+                    r#") AS slices(window_idx)
+  CROSS JOIN LATERAL (SELECT start_at + window_width * window_idx AS window_start) AS windows
+  CROSS JOIN LATERAL (
+    SELECT "#,
+                )
+                .push(group_column)
+                .push(
+                    r#" AS group_id, "usage".user_id, "usage".model, "usage".created_at, "usage".id AS usage_id
+    FROM public.usage_facts AS "usage"
+    WHERE "usage".created_at >= window_start
+      AND "usage".created_at < LEAST(window_start + window_width, end_at)
+      AND "usage".status = 'completed'
+      AND "#,
+                )
+                .push(group_column)
+                .push(r#" IS NOT NULL
+    ORDER BY "usage".created_at ASC, "usage".id ASC
+    LIMIT "#)
+                .push_bind(rows_per_window as i64)
+                .push(") AS sample WHERE window_start < end_at");
+        } else {
+            builder
+                .push("), filtered_usage AS (SELECT ")
+                .push(group_column)
+                .push(
+                    r#" AS group_id, "usage".user_id, "usage".model, "usage".created_at, "usage".id AS usage_id
+  FROM public.usage_facts AS "usage" CROSS JOIN bounds
+  WHERE "usage".created_at >= start_at
+    AND "usage".created_at < end_at
+    AND "usage".status = 'completed'
+    AND "#,
+                )
+                .push(group_column)
+                .push(" IS NOT NULL");
+            if let Some(user_id) = query.user_id.as_deref() {
+                builder.push(" AND \"usage\".user_id = ").push_bind(user_id);
+            }
+            if let Some(api_key_id) = query.api_key_id.as_deref() {
+                builder
+                    .push(" AND \"usage\".api_key_id = ")
+                    .push_bind(api_key_id);
+            }
         }
         builder.push(
             r#"
 ),
 intervals AS (
   SELECT
-    group_id,
-    username,
-    model,
+    filtered_usage.*,
     CAST(EXTRACT(EPOCH FROM created_at) AS BIGINT) AS created_at_unix_secs,
-    usage_id,
-    CAST((
-      EXTRACT(EPOCH FROM (
+    CAST(EXTRACT(EPOCH FROM (
         created_at - LAG(created_at) OVER (
-          PARTITION BY group_id
+          PARTITION BY "#,
+        );
+        if window_cap.is_some() {
+            builder.push("window_start, ");
+        }
+        builder.push(
+            r#"group_id
           ORDER BY created_at ASC, usage_id ASC
         )
-      )) / 60.0
-    ) AS DOUBLE PRECISION) AS interval_minutes
+    )) / 60.0 AS DOUBLE PRECISION) AS interval_minutes
   FROM filtered_usage
+),
+selected AS (
+  SELECT * FROM intervals
+  WHERE interval_minutes IS NOT NULL
+"#,
+        );
+        if let Some(cap) = window_cap {
+            // Interleave windows before limiting so busy early windows cannot fill the cap.
+            builder
+                .push(" ORDER BY ROW_NUMBER() OVER (PARTITION BY window_start ORDER BY created_at, group_id, usage_id), window_start LIMIT ")
+                .push_bind(cap as i64);
+        } else if let Some(cap) = max_points {
+            builder
+                .push(" ORDER BY created_at_unix_secs ASC, group_id ASC, usage_id ASC LIMIT ")
+                .push_bind(i64::try_from(cap).unwrap_or(i64::MAX));
+        }
+        builder.push(
+            r#"
 )
 SELECT
   group_id,
-  username,
-  model,
+  u.username,
+  COALESCE(selected.model, '') AS model,
   created_at_unix_secs,
   interval_minutes
-FROM intervals
-WHERE interval_minutes IS NOT NULL
+FROM selected
+LEFT JOIN public.users AS u ON u.id = selected.user_id
 ORDER BY created_at_unix_secs ASC, group_id ASC, usage_id ASC
 "#,
         );
@@ -7903,76 +7961,64 @@ ORDER BY request_count DESC, group_key ASC
         query: &UsageAuditAggregationQuery,
     ) -> Result<Vec<StoredUsageAuditAggregation>, DataLayerError> {
         let fragments = usage_audit_aggregation_sql_fragments(query.group_by);
-        let provider_extra_where =
-            if matches!(query.group_by, UsageAuditAggregationGroupBy::Provider)
-                || query.exclude_reserved_provider_labels
-            {
-                USAGE_PROVIDER_IDENTITY_FILTER_SQL
-            } else {
-                ""
-            };
+        let by_provider = matches!(query.group_by, UsageAuditAggregationGroupBy::Provider);
+        let raw_provider_filter = if query.exclude_reserved_provider_labels && !by_provider {
+            USAGE_PROVIDER_IDENTITY_FILTER_SQL
+        } else {
+            ""
+        };
+        let grouped_provider_filter = if by_provider {
+            USAGE_PROVIDER_IDENTITY_FILTER_SQL
+        } else {
+            ""
+        };
         let sql = format!(
             r#"
-WITH filtered_usage AS (
+WITH raw_groups AS {materialization} (
   SELECT
-    "usage".model AS model,
-    "usage".user_id AS user_id,
-    {provider_group_key_expr} AS provider_group_key,
-    {provider_display_name_expr} AS provider_display_name,
-    {provider_identity_source_expr} AS provider_identity_source,
-    COALESCE("usage".api_format, 'unknown') AS api_format_group_key,
-    GREATEST(COALESCE("usage".effective_input_tokens, 0), 0) AS effective_input_tokens,
-    GREATEST(COALESCE("usage".output_tokens, 0), 0) AS output_tokens,
-    GREATEST(COALESCE("usage".total_tokens, 0), 0) AS total_tokens,
-    GREATEST(COALESCE("usage".total_input_context, 0), 0) AS total_input_context,
-    GREATEST(COALESCE("usage".cache_creation_input_tokens, 0), 0) AS cache_creation_tokens,
-    GREATEST(COALESCE("usage".cache_creation_input_tokens_5m, 0), 0)
+    {raw_group_columns},
+    COUNT(*) AS request_count,
+    SUM(GREATEST(COALESCE("usage".effective_input_tokens, 0), 0)) AS effective_input_tokens,
+    SUM(GREATEST(COALESCE("usage".output_tokens, 0), 0)) AS output_tokens,
+    SUM(GREATEST(COALESCE("usage".total_tokens, 0), 0)) AS total_tokens,
+    SUM(GREATEST(COALESCE("usage".total_input_context, 0), 0)) AS total_input_context,
+    SUM(GREATEST(COALESCE("usage".cache_creation_input_tokens, 0), 0)) AS cache_creation_tokens,
+    SUM(GREATEST(COALESCE("usage".cache_creation_input_tokens_5m, 0), 0))
       AS cache_creation_ephemeral_5m_tokens,
-    GREATEST(COALESCE("usage".cache_creation_input_tokens_1h, 0), 0)
+    SUM(GREATEST(COALESCE("usage".cache_creation_input_tokens_1h, 0), 0))
       AS cache_creation_ephemeral_1h_tokens,
-    GREATEST(COALESCE("usage".cache_read_input_tokens, 0), 0) AS cache_read_tokens,
-    COALESCE(CAST("usage".total_cost_usd AS DOUBLE PRECISION), 0) AS total_cost_usd,
-    COALESCE(CAST("usage".actual_total_cost_usd AS DOUBLE PRECISION), 0) AS actual_total_cost_usd,
-    GREATEST(COALESCE("usage".response_time_ms, 0), 0) AS response_time_ms,
-    CASE
-      WHEN "usage".status IN ('completed', 'success', 'ok', 'billed', 'settled')
-           AND ("usage".status_code IS NULL OR "usage".status_code < 400)
-      THEN 1
-      ELSE 0
-    END AS success_flag
+    SUM(GREATEST(COALESCE("usage".cache_read_input_tokens, 0), 0)) AS cache_read_tokens,
+    SUM(COALESCE("usage".total_cost_usd::DOUBLE PRECISION, 0)) AS total_cost_usd,
+    SUM(COALESCE("usage".actual_total_cost_usd::DOUBLE PRECISION, 0)) AS actual_total_cost_usd,
+    SUM(GREATEST(COALESCE("usage".response_time_ms, 0), 0)) AS response_time_sum_ms,
+    COUNT(*) FILTER (
+      WHERE "usage".status IN ('completed', 'success', 'ok', 'billed', 'settled')
+        AND ("usage".status_code IS NULL OR "usage".status_code < 400)
+    ) AS success_count
   FROM usage_billing_facts AS "usage"
-{provider_identity_join}
   WHERE "usage".created_at >= TO_TIMESTAMP($1::double precision)
     AND "usage".created_at < TO_TIMESTAMP($2::double precision)
     AND "usage".status NOT IN ('pending', 'streaming')
-    {provider_extra_where}
+    {raw_provider_filter}
     {filtered_extra_where}
+  GROUP BY {raw_group_columns}
 ),
 normalized_usage AS (
   SELECT
     {group_key_expr} AS group_key,
     {display_name_expr} AS display_name,
     {secondary_name_expr} AS secondary_name,
-    total_tokens,
-    output_tokens,
-    effective_input_tokens,
-    total_input_context,
-    cache_creation_tokens,
-    cache_creation_ephemeral_5m_tokens,
-    cache_creation_ephemeral_1h_tokens,
-    cache_read_tokens,
-    total_cost_usd,
-    actual_total_cost_usd,
-    response_time_ms,
-    success_flag
-  FROM filtered_usage
+    "usage".*
+  FROM raw_groups AS "usage"
+{provider_identity_join}
+  WHERE TRUE {grouped_provider_filter}
 ),
 aggregated_usage AS (
   SELECT
     group_key,
     {aggregate_display_name_expr} AS display_name,
     {aggregate_secondary_name_expr} AS secondary_name,
-    COUNT(*)::BIGINT AS request_count,
+    SUM(request_count)::BIGINT AS request_count,
     COALESCE(SUM(total_tokens), 0)::BIGINT AS total_tokens,
     COALESCE(SUM(output_tokens), 0)::BIGINT AS output_tokens,
     COALESCE(SUM(effective_input_tokens), 0)::BIGINT AS effective_input_tokens,
@@ -8011,12 +8057,10 @@ FROM aggregated_usage
 ORDER BY request_count DESC, group_key ASC
 LIMIT $3
 "#,
-            provider_extra_where = provider_extra_where,
+            raw_group_columns = fragments.raw_group_columns,
+            materialization = if by_provider { "MATERIALIZED" } else { "" },
             filtered_extra_where = fragments.filtered_extra_where,
             provider_identity_join = fragments.provider_identity_join,
-            provider_group_key_expr = fragments.provider_group_key_expr,
-            provider_display_name_expr = fragments.provider_display_name_expr,
-            provider_identity_source_expr = USAGE_PROVIDER_IDENTITY_SOURCE_SQL,
             group_key_expr = fragments.group_key_expr,
             display_name_expr = fragments.display_name_expr,
             secondary_name_expr = fragments.secondary_name_expr,
@@ -8048,14 +8092,12 @@ LIMIT $3
         &self,
         query: &UsageAuditAggregationQuery,
     ) -> Result<Vec<StoredUsageAuditAggregation>, DataLayerError> {
-        if matches!(query.group_by, UsageAuditAggregationGroupBy::User) {
-            return self.aggregate_usage_audits_raw(query).await;
-        }
-        if matches!(query.group_by, UsageAuditAggregationGroupBy::Provider) {
-            return self.aggregate_usage_audits_raw(query).await;
-        }
-        if query.exclude_reserved_provider_labels
-            && !matches!(query.group_by, UsageAuditAggregationGroupBy::Provider)
+        // Daily rows omit anonymous usage and filter by provider name alone. They
+        // cannot reproduce the provider identity filter or distinguish provider IDs.
+        if matches!(
+            query.group_by,
+            UsageAuditAggregationGroupBy::User | UsageAuditAggregationGroupBy::Provider
+        ) || query.exclude_reserved_provider_labels
         {
             return self.aggregate_usage_audits_raw(query).await;
         }

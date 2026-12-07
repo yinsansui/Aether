@@ -2240,6 +2240,10 @@ impl UsageReadRepository for InMemoryUsageReadRepository {
         &self,
         query: &UsageCacheAffinityIntervalQuery,
     ) -> Result<Vec<StoredUsageCacheAffinityIntervalRow>, DataLayerError> {
+        let max_points = query.max_points.unwrap_or(usize::MAX);
+        if max_points == 0 {
+            return Ok(Vec::new());
+        }
         let mut items: Vec<_> = self
             .by_request_id
             .read()
@@ -2254,6 +2258,7 @@ impl UsageReadRepository for InMemoryUsageReadRepository {
             left.1
                 .created_at_unix_ms
                 .cmp(&right.1.created_at_unix_ms)
+                .then_with(|| left.0.cmp(&right.0))
                 .then_with(|| left.1.id.cmp(&right.1.id))
         });
 
@@ -2276,6 +2281,9 @@ impl UsageReadRepository for InMemoryUsageReadRepository {
                     as f64
                     / 60.0,
             });
+            if rows.len() == max_points {
+                break;
+            }
         }
         Ok(rows)
     }
