@@ -30,6 +30,12 @@ use crate::lifecycle::bootstrap::postgres::{
 mod policy_nulls;
 mod wallet_daily_usage;
 
+async fn project_legacy_usage_fixtures(pool: &PgPool) {
+    aether_data_postgres::run_usage_storage_backfill_batch(pool, 100)
+        .await
+        .expect("Stage B should project historical usage fixtures");
+}
+
 /// A clean PostgreSQL database is bootstrapped from the schema snapshot first;
 /// migrations after the privacy/security frontier are intentionally left
 /// pending so their data-preserving changes still execute. Exercise the same
@@ -1594,8 +1600,19 @@ fn pending_migrations_from_applied_skips_versions_already_applied() {
             20261207000012,
             20261207000014,
             20261207000015,
+            20261208000000,
         ]
     );
+}
+
+#[test]
+fn stage_c_usage_reads_are_shared_with_postgres_bootstrap() {
+    let migration = include_str!(
+        "../../../../adapters/postgres/migrations/20261208000000_switch_usage_reads_to_usage_facts.sql"
+    );
+    assert!(EMPTY_DATABASE_SNAPSHOT_SQL.ends_with(migration));
+    assert!(migration.contains("FROM public.usage_facts AS f"));
+    assert!(!migration.contains("JOIN public.usage_audit_payloads"));
 }
 
 #[test]
@@ -1967,6 +1984,25 @@ async fn prepare_database_for_startup_bootstraps_clean_database() {
     let pool = PgPool::connect(server.database_url())
         .await
         .expect("pool should connect");
+    prepare_database_for_startup(&pool)
+        .await
+        .expect("clean database snapshot should apply");
+    let billing_view_reads_legacy_usage: bool = query_scalar(
+        r#"
+SELECT EXISTS (
+    SELECT 1
+    FROM pg_rewrite AS r
+    JOIN pg_depend AS d ON d.classid = 'pg_rewrite'::regclass AND d.objid = r.oid
+    WHERE r.ev_class = 'public.usage_billing_facts'::regclass
+      AND d.refclassid = 'pg_class'::regclass
+      AND d.refobjid = 'public.usage'::regclass
+)
+"#,
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("bootstrap billing view dependencies should be readable before pending migrations");
+    assert!(!billing_view_reads_legacy_usage);
     prepare_and_apply_clean_postgres_database(&pool).await;
     assert!(table_exists(&pool, "users")
         .await
@@ -2079,6 +2115,8 @@ INSERT INTO public.usage (
     .execute(&pool)
     .await
     .expect("usage fixture should be inserted");
+
+    project_legacy_usage_fixtures(&pool).await;
 
     let repository = aether_data_postgres::SqlxAuthApiKeySnapshotReadRepository::new(pool.clone());
     assert!(repository
@@ -2438,6 +2476,8 @@ INSERT INTO public.usage (
     .await
     .expect("deleted API key identity evidence should be inserted");
 
+    project_legacy_usage_fixtures(&pool).await;
+
     let repository = aether_data_postgres::SqlxAuthApiKeySnapshotReadRepository::new(pool.clone());
     assert!(repository
         .delete_user_api_key("leaderboard-owner", "aggregate-deleted-key")
@@ -2486,7 +2526,7 @@ INSERT INTO public.stats_daily_api_key (
     assert_eq!(by_key.get("aggregate-current-key"), Some(&3));
     assert_eq!(by_key.get("aggregate-deleted-key"), Some(&7));
 
-    query("DELETE FROM public.usage WHERE id = 'deleted-key-identity-usage'")
+    query("DELETE FROM public.usage_facts WHERE id = 'deleted-key-identity-usage'")
         .execute(&pool)
         .await
         .expect("historical identity evidence should be removable");
@@ -2661,6 +2701,8 @@ INSERT INTO public.usage (
     .await
     .expect("upgraded schema should accept a deleted API Key usage snapshot");
 
+    project_legacy_usage_fixtures(&pool).await;
+
     let stats_day = historical_stats_day();
     let stats_summary = postgres_backend(server.database_url())
         .aggregate_stats_daily(&crate::StatsDailyAggregationInput {
@@ -2687,8 +2729,8 @@ INSERT INTO public.usage (
     )
     .fetch_one(&pool)
     .await
-    .expect("upgraded daily API key stats name snapshot should be readable");
-    assert_eq!(api_key_name.as_deref(), Some("Deleted API Key Snapshot"));
+    .expect("upgraded daily API key stats name should be readable");
+    assert_eq!(api_key_name, None);
 }
 
 #[tokio::test]
@@ -2883,6 +2925,14 @@ WHERE request_id = 'billing-facts-cache-create'
     .await
     .expect("legacy billing-facts total should be readable");
     assert_eq!(legacy_total, 77);
+
+    project_legacy_usage_fixtures(&pool).await;
+    sqlx::raw_sql(include_str!(
+        "../../../../adapters/postgres/migrations/20261208000000_switch_usage_reads_to_usage_facts.sql"
+    ))
+    .execute(&pool)
+    .await
+    .expect("Stage C should restore the partitioned view after testing the earlier fix");
 
     let repository = aether_data_postgres::SqlxUsageReadRepository::new(pool.clone());
     let totals = repository

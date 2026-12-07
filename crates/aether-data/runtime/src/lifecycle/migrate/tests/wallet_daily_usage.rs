@@ -1,7 +1,8 @@
 use sqlx::{query_as, raw_sql};
 
 use super::{
-    postgres_backend, prepare_and_apply_clean_postgres_database, ManagedPostgresServer, PgPool,
+    postgres_backend, prepare_and_apply_clean_postgres_database, project_legacy_usage_fixtures,
+    ManagedPostgresServer, PgPool,
 };
 use crate::WalletDailyUsageAggregationInput;
 
@@ -60,6 +61,8 @@ INSERT INTO wallet_daily_usage_ledgers (
     .execute(&pool)
     .await
     .unwrap();
+
+    project_legacy_usage_fixtures(&pool).await;
 
     let timestamp = |value| {
         chrono::DateTime::parse_from_rfc3339(value)

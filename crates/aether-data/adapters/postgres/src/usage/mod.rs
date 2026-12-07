@@ -1502,7 +1502,23 @@ const UPSERT_USAGE_SETTLEMENT_PRICING_SNAPSHOT_SQL: &str =
 
 const FIND_BY_REQUEST_ID_SQL: &str = include_str!("queries/find_by_request_id_sql.sql");
 
-const FIND_BY_ID_SQL: &str = include_str!("queries/find_by_id_sql.sql");
+const FIND_BY_ID_SQL: &str = concat!(
+    include_str!("queries/find_by_id_sql.sql"),
+    "\nWHERE \"usage\".id = $1\nLIMIT 1"
+);
+// Keep the audit join inside the point lookup so it can prune by the matched fact's timestamp.
+const LIST_BY_IDS_SQL: &str = concat!(
+    "SELECT detail.*\n",
+    "FROM (SELECT DISTINCT id FROM unnest($1::varchar[]) AS ids(id)) AS requested\n",
+    "CROSS JOIN LATERAL (\n",
+    include_str!("queries/find_by_id_sql.sql"),
+    "\nWHERE \"usage\".id = requested.id\nLIMIT 1\n) AS detail\n",
+    "ORDER BY detail.created_at DESC, detail.id ASC"
+);
+
+// Write transactions read the legacy row before the dual-write projection runs.
+const FIND_LEGACY_USAGE_BY_REQUEST_ID_IN_TX_SQL: &str =
+    include_str!("queries/find_legacy_usage_by_request_id_in_tx.sql");
 
 const SUMMARIZE_PROVIDER_USAGE_SINCE_SQL: &str =
     include_str!("queries/summarize_provider_usage_since_sql.sql");
@@ -1748,6 +1764,22 @@ const REBUILD_PROVIDER_API_KEY_CODEX_WINDOW_USAGE_STATS_SQL: &str =
     include_str!("queries/rebuild_provider_api_key_codex_window_usage_stats_sql.sql");
 
 const LIST_USAGE_AUDITS_PREFIX: &str = include_str!("queries/list_usage_audits_prefix.sql");
+const MONITORING_USAGE_ERRORS_WHERE: &str = r#"
+WHERE "usage".created_at >= TO_TIMESTAMP($1::double precision)
+  AND "usage".created_at < TO_TIMESTAMP($2::double precision)
+  AND (
+    "usage".status IN ('failed', 'error')
+    OR ("usage".error_category IS NOT NULL AND BTRIM("usage".error_category) <> '')
+    OR (COALESCE("usage".status_code, 0) >= 400 AND BTRIM("usage".status) = '')
+    OR ("usage".error_message IS NOT NULL AND BTRIM("usage".error_message) <> ''
+        AND BTRIM("usage".status) = '')
+  )
+"#;
+const MONITORING_USAGE_ERRORS_COUNT_PREFIX: &str =
+    r#"SELECT COUNT(*)::BIGINT AS total FROM public.usage_facts AS "usage""#;
+const MONITORING_USAGE_ERRORS_LIST_SUFFIX: &str =
+    r#"ORDER BY "usage".created_at DESC, "usage".id ASC LIMIT $3"#;
+
 fn push_postgres_usage_where(builder: &mut QueryBuilder<'_, Postgres>, has_where: &mut bool) {
     builder.push(if *has_where { " AND " } else { " WHERE " });
     *has_where = true;
@@ -1767,7 +1799,7 @@ fn push_postgres_usage_client_family_filter(
 
     push_postgres_usage_where(builder, has_where);
     builder
-        .push("LOWER(COALESCE(NULLIF(BTRIM(\"usage\".request_metadata->'client_session_affinity'->>'client_family'), ''), NULLIF(BTRIM(\"usage\".request_metadata->>'client_family'), ''))) = ")
+        .push("LOWER(\"usage\".client_family) = ")
         .push_bind(client_family.to_ascii_lowercase());
 }
 
@@ -1782,8 +1814,8 @@ fn push_postgres_usage_websocket_filter(
 
     push_postgres_usage_where(builder, has_where);
     builder
-        .push("LOWER(COALESCE(\"usage\".request_metadata->>'websocket_mode', 'false')) = ")
-        .push_bind(if is_websocket { "true" } else { "false" });
+        .push("COALESCE(\"usage\".websocket_mode, FALSE) = ")
+        .push_bind(is_websocket);
 }
 
 fn push_postgres_usage_exclude_unknown_filter(
@@ -2938,12 +2970,7 @@ ORDER BY request_count DESC, "usage".provider_name ASC
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        let sql = FIND_BY_ID_SQL.replacen(
-            "WHERE \"usage\".id = $1\nLIMIT 1",
-            "WHERE \"usage\".id = ANY($1::TEXT[])\nORDER BY \"usage\".created_at DESC, \"usage\".id ASC",
-            1,
-        );
-        let mut rows = sqlx::query(&sql).bind(ids.to_vec()).fetch(&self.pool);
+        let mut rows = sqlx::query(LIST_BY_IDS_SQL).bind(ids).fetch(&self.pool);
         let mut items = Vec::new();
         while let Some(row) = rows.try_next().await.map_postgres_err()? {
             items.push(map_usage_row(&row, false)?);
@@ -3339,7 +3366,7 @@ OR (\"usage\".error_message IS NOT NULL AND BTRIM(\"usage\".error_message) <> ''
                 }
             } else {
                 builder
-                    .push(" OR LOWER(COALESCE(\"usage\".username, '')) LIKE ")
+                    .push(" OR LOWER(COALESCE(u.username, '')) LIKE ")
                     .push_bind(pattern.clone());
             }
             if query.auth_api_key_reader_available {
@@ -3358,7 +3385,7 @@ OR (\"usage\".error_message IS NOT NULL AND BTRIM(\"usage\".error_message) <> ''
                 }
             } else {
                 builder
-                    .push(" OR LOWER(COALESCE(\"usage\".api_key_name, '')) LIKE ")
+                    .push(" OR LOWER(COALESCE(ak.name, '')) LIKE ")
                     .push_bind(pattern);
             }
             builder.push(")");
@@ -3383,7 +3410,7 @@ OR (\"usage\".error_message IS NOT NULL AND BTRIM(\"usage\".error_message) <> ''
                 }
             } else {
                 builder
-                    .push("LOWER(COALESCE(\"usage\".username, '')) LIKE ")
+                    .push("LOWER(COALESCE(u.username, '')) LIKE ")
                     .push_bind(format!("%{}%", username_keyword.to_ascii_lowercase()));
             }
         }
@@ -3412,8 +3439,9 @@ OR (\"usage\".error_message IS NOT NULL AND BTRIM(\"usage\".error_message) <> ''
         &self,
         query: &UsageAuditListQuery,
     ) -> Result<u64, DataLayerError> {
-        let mut builder =
-            QueryBuilder::<Postgres>::new(r#"SELECT COUNT(*)::BIGINT AS total FROM "usage""#);
+        let mut builder = QueryBuilder::<Postgres>::new(
+            r#"SELECT COUNT(*)::BIGINT AS total FROM public.usage_facts AS "usage""#,
+        );
         let mut has_where = false;
 
         if let Some(created_from_unix_secs) = query.created_from_unix_secs {
@@ -3514,8 +3542,11 @@ OR (\"usage\".error_message IS NOT NULL AND BTRIM(\"usage\".error_message) <> ''
         &self,
         query: &UsageAuditKeywordSearchQuery,
     ) -> Result<u64, DataLayerError> {
-        let mut builder =
-            QueryBuilder::<Postgres>::new(r#"SELECT COUNT(*)::BIGINT AS total FROM "usage""#);
+        let mut builder = QueryBuilder::<Postgres>::new(
+            r#"SELECT COUNT(*)::BIGINT AS total FROM public.usage_facts AS "usage"
+LEFT JOIN public.users AS u ON u.id = "usage".user_id
+LEFT JOIN public.api_keys AS ak ON ak.id = "usage".api_key_id"#,
+        );
         let mut has_where = false;
 
         if let Some(created_from_unix_secs) = query.created_from_unix_secs {
@@ -3635,7 +3666,7 @@ OR (\"usage\".error_message IS NOT NULL AND BTRIM(\"usage\".error_message) <> ''
                 }
             } else {
                 builder
-                    .push(" OR LOWER(COALESCE(\"usage\".username, '')) LIKE ")
+                    .push(" OR LOWER(COALESCE(u.username, '')) LIKE ")
                     .push_bind(pattern.clone());
             }
             if query.auth_api_key_reader_available {
@@ -3654,7 +3685,7 @@ OR (\"usage\".error_message IS NOT NULL AND BTRIM(\"usage\".error_message) <> ''
                 }
             } else {
                 builder
-                    .push(" OR LOWER(COALESCE(\"usage\".api_key_name, '')) LIKE ")
+                    .push(" OR LOWER(COALESCE(ak.name, '')) LIKE ")
                     .push_bind(pattern);
             }
             builder.push(")");
@@ -3679,7 +3710,7 @@ OR (\"usage\".error_message IS NOT NULL AND BTRIM(\"usage\".error_message) <> ''
                 }
             } else {
                 builder
-                    .push("LOWER(COALESCE(\"usage\".username, '')) LIKE ")
+                    .push("LOWER(COALESCE(u.username, '')) LIKE ")
                     .push_bind(format!("%{}%", username_keyword.to_ascii_lowercase()));
             }
         }
@@ -4753,11 +4784,12 @@ WITH filtered_usage AS (
         builder.push(group_column);
         builder.push(
             r#" AS group_id,
-    "usage".username AS username,
+    u.username AS username,
     COALESCE("usage".model, '') AS model,
     "usage".created_at AS created_at,
     "usage".id AS usage_id
-  FROM "usage"
+  FROM public.usage_facts AS "usage"
+  LEFT JOIN public.users AS u ON u.id = "usage".user_id
 "#,
         );
         let mut has_where = false;
@@ -5860,30 +5892,13 @@ ORDER BY request_count DESC, group_key ASC
         &self,
         query: &UsageMonitoringErrorCountQuery,
     ) -> Result<u64, DataLayerError> {
-        let row = sqlx::query(
-            r#"
-SELECT COUNT(*)::BIGINT AS total
-FROM "usage"
-WHERE "usage".created_at >= TO_TIMESTAMP($1::double precision)
-  AND "usage".created_at < TO_TIMESTAMP($2::double precision)
-  AND (
-    lower(BTRIM(COALESCE("usage".status, ''))) IN ('failed', 'error')
-    OR ("usage".error_category IS NOT NULL AND BTRIM("usage".error_category) <> '')
-    OR (
-      BTRIM(COALESCE("usage".status, '')) = ''
-      AND (
-        COALESCE("usage".status_code, 0) >= 400
-        OR ("usage".error_message IS NOT NULL AND BTRIM("usage".error_message) <> '')
-      )
-    )
-  )
-"#,
-        )
-        .bind(query.created_from_unix_secs as f64)
-        .bind(query.created_until_unix_secs as f64)
-        .fetch_one(&self.pool)
-        .await
-        .map_postgres_err()?;
+        let sql = format!("{MONITORING_USAGE_ERRORS_COUNT_PREFIX}{MONITORING_USAGE_ERRORS_WHERE}");
+        let row = sqlx::query(&sql)
+            .bind(query.created_from_unix_secs as f64)
+            .bind(query.created_until_unix_secs as f64)
+            .fetch_one(&self.pool)
+            .await
+            .map_postgres_err()?;
 
         Ok(row.try_get::<i64, _>("total").map_postgres_err()?.max(0) as u64)
     }
@@ -5892,41 +5907,14 @@ WHERE "usage".created_at >= TO_TIMESTAMP($1::double precision)
         &self,
         query: &UsageMonitoringErrorListQuery,
     ) -> Result<Vec<StoredRequestUsageAudit>, DataLayerError> {
-        let mut builder = QueryBuilder::<Postgres>::new(LIST_USAGE_AUDITS_PREFIX);
-        builder.push(
-            r#"
-WHERE "usage".created_at >= TO_TIMESTAMP(
-"#,
+        let sql = format!(
+            "{LIST_USAGE_AUDITS_PREFIX}{MONITORING_USAGE_ERRORS_WHERE}{MONITORING_USAGE_ERRORS_LIST_SUFFIX}"
         );
-        builder
-            .push_bind(query.created_from_unix_secs as f64)
-            .push(
-                r#"::double precision)
-  AND "usage".created_at < TO_TIMESTAMP(
-"#,
-            )
-            .push_bind(query.created_until_unix_secs as f64)
-            .push(
-                r#"::double precision)
-  AND (
-    lower(BTRIM(COALESCE("usage".status, ''))) IN ('failed', 'error')
-    OR ("usage".error_category IS NOT NULL AND BTRIM("usage".error_category) <> '')
-    OR (
-      BTRIM(COALESCE("usage".status, '')) = ''
-      AND (
-        COALESCE("usage".status_code, 0) >= 400
-        OR ("usage".error_message IS NOT NULL AND BTRIM("usage".error_message) <> '')
-      )
-    )
-  )
-ORDER BY "usage".created_at DESC, "usage".id ASC
-"#,
-            );
-        if let Some(limit) = query.limit {
-            builder.push(" LIMIT ").push_bind(limit as i64);
-        }
-
-        let mut rows = builder.build().fetch(&self.pool);
+        let mut rows = sqlx::query(&sql)
+            .bind(query.created_from_unix_secs as f64)
+            .bind(query.created_until_unix_secs as f64)
+            .bind(query.limit.map(|limit| limit as i64))
+            .fetch(&self.pool);
         let mut items = Vec::new();
         while let Some(row) = rows.try_next().await.map_postgres_err()? {
             items.push(map_usage_row(&row, false)?);
@@ -5953,7 +5941,7 @@ SELECT
   ) AS date,
   "usage".error_category AS error_category,
   COUNT(*)::BIGINT AS count
-FROM "usage"
+FROM public.usage_facts AS "usage"
 WHERE "usage".created_at >= TO_TIMESTAMP("#,
         );
         builder.push_bind(query.created_from_unix_secs as f64);
@@ -6086,7 +6074,7 @@ WITH filtered_usage AS (
     ) AS date,
     "usage".response_time_ms AS response_time_ms,
     "usage".first_byte_time_ms AS first_byte_time_ms
-  FROM "usage"
+  FROM public.usage_facts AS "usage"
   WHERE "usage".created_at >= TO_TIMESTAMP("#,
         );
         builder.push_bind(query.created_from_unix_secs as f64);
@@ -7725,7 +7713,7 @@ WHERE stats_daily_api_key.date >=
   api_keys.id IS NULL
   AND stats_daily_api_key.api_key_id IN (
     SELECT identity_usage.api_key_id
-    FROM usage AS identity_usage
+    FROM public.usage_facts AS identity_usage
     WHERE identity_usage.user_id = "#,
                         )
                         .push_bind(user_id.to_string())
@@ -10974,7 +10962,7 @@ async fn find_usage_by_request_id_in_tx(
     tx: &mut sqlx::Transaction<'_, Postgres>,
     request_id: &str,
 ) -> Result<Option<StoredRequestUsageAudit>, DataLayerError> {
-    sqlx::query(FIND_BY_REQUEST_ID_SQL)
+    sqlx::query(FIND_LEGACY_USAGE_BY_REQUEST_ID_IN_TX_SQL)
         .bind(request_id)
         .fetch_optional(&mut **tx)
         .await
@@ -12135,7 +12123,13 @@ fn map_usage_row(
         "client_response_body_compressed",
         resolve_compressed_bodies,
     )?;
-    let request_metadata: Option<Value> = row.try_get("request_metadata").map_postgres_err()?;
+    let mut request_metadata: Option<Value> = row.try_get("request_metadata").map_postgres_err()?;
+    if let Some(snapshot) = row_try_get_optional::<Value>(row, "legacy_billing_snapshot")? {
+        let metadata = request_metadata.get_or_insert_with(|| Value::Object(Map::new()));
+        if let Some(metadata) = metadata.as_object_mut() {
+            metadata.insert("billing_snapshot".to_string(), snapshot);
+        }
+    }
     let http_audit_refs = UsageHttpAuditRefs {
         request_body_ref: row_try_get_optional(row, "http_request_body_ref")?,
         provider_request_body_ref: row_try_get_optional(row, "http_provider_request_body_ref")?,
@@ -12223,31 +12217,31 @@ fn map_usage_row(
 
 fn shallow_usage_body_projection_sql(sql: &str) -> String {
     let replacements = [
-        ("\"usage\".request_body,", "NULL::json AS request_body,"),
+        ("legacy.request_body,", "NULL::json AS request_body,"),
         (
-            "\"usage\".request_body_compressed,",
-            "CASE WHEN \"usage\".request_body_compressed IS NULL THEN NULL ELSE ''::bytea END AS request_body_compressed,",
+            "legacy.request_body_compressed,",
+            "CASE WHEN legacy.request_body_compressed IS NULL THEN NULL ELSE ''::bytea END AS request_body_compressed,",
         ),
         (
-            "\"usage\".provider_request_body,",
+            "legacy.provider_request_body,",
             "NULL::json AS provider_request_body,",
         ),
         (
-            "\"usage\".provider_request_body_compressed,",
-            "CASE WHEN \"usage\".provider_request_body_compressed IS NULL THEN NULL ELSE ''::bytea END AS provider_request_body_compressed,",
+            "legacy.provider_request_body_compressed,",
+            "CASE WHEN legacy.provider_request_body_compressed IS NULL THEN NULL ELSE ''::bytea END AS provider_request_body_compressed,",
         ),
-        ("\"usage\".response_body,", "NULL::json AS response_body,"),
+        ("legacy.response_body,", "NULL::json AS response_body,"),
         (
-            "\"usage\".response_body_compressed,",
-            "CASE WHEN \"usage\".response_body_compressed IS NULL THEN NULL ELSE ''::bytea END AS response_body_compressed,",
+            "legacy.response_body_compressed,",
+            "CASE WHEN legacy.response_body_compressed IS NULL THEN NULL ELSE ''::bytea END AS response_body_compressed,",
         ),
         (
-            "\"usage\".client_response_body,",
+            "legacy.client_response_body,",
             "NULL::json AS client_response_body,",
         ),
         (
-            "\"usage\".client_response_body_compressed,",
-            "CASE WHEN \"usage\".client_response_body_compressed IS NULL THEN NULL ELSE ''::bytea END AS client_response_body_compressed,",
+            "legacy.client_response_body_compressed,",
+            "CASE WHEN legacy.client_response_body_compressed IS NULL THEN NULL ELSE ''::bytea END AS client_response_body_compressed,",
         ),
     ];
 
@@ -13893,6 +13887,8 @@ fn usage_routing_snapshot_from_row(
 fn usage_settlement_pricing_snapshot_from_row(
     row: &sqlx::postgres::PgRow,
 ) -> Result<UsageSettlementPricingSnapshot, DataLayerError> {
+    let resolved_prices: Option<Value> = row_try_get_optional(row, "settlement_resolved_prices")?;
+    let resolved_prices = resolved_prices.as_ref().and_then(Value::as_object);
     Ok(UsageSettlementPricingSnapshot {
         billing_status: None,
         billing_snapshot_schema_version: row_try_get_optional(
@@ -13955,9 +13951,12 @@ fn usage_settlement_pricing_snapshot_from_row(
         cache_creation_price_per_1m: row_try_get_optional(
             row,
             "settlement_cache_creation_price_per_1m",
-        )?,
-        cache_read_price_per_1m: row_try_get_optional(row, "settlement_cache_read_price_per_1m")?,
-        price_per_request: row_try_get_optional(row, "settlement_price_per_request")?,
+        )?
+        .or_else(|| metadata_number_value(resolved_prices, "cache_creation_price_per_1m")),
+        cache_read_price_per_1m: row_try_get_optional(row, "settlement_cache_read_price_per_1m")?
+            .or_else(|| metadata_number_value(resolved_prices, "cache_read_price_per_1m")),
+        price_per_request: row_try_get_optional(row, "settlement_price_per_request")?
+            .or_else(|| metadata_number_value(resolved_prices, "price_per_request")),
     })
 }
 

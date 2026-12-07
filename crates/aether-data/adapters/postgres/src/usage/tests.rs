@@ -30,6 +30,520 @@ fn normalize_newlines(value: &str) -> String {
     value.replace("\r\n", "\n")
 }
 
+async fn stage_c_postgres_16_pool() -> sqlx::PgPool {
+    let pool = sqlx::PgPool::connect(&std::env::var("AETHER_TEST_DATABASE_URL").unwrap())
+        .await
+        .unwrap();
+    let version: i32 = sqlx::query_scalar("SELECT current_setting('server_version_num')::int")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(version / 10_000, 16);
+    crate::run_migrations(&pool).await.unwrap();
+    pool
+}
+
+#[tokio::test]
+#[ignore = "requires an empty, isolated PostgreSQL 16 database in AETHER_TEST_DATABASE_URL"]
+async fn live_stage_c_billing_view_preserves_legacy_column_contract_and_billing_values() {
+    let pool = stage_c_postgres_16_pool().await;
+    let legacy_migration =
+        include_str!("../../migrations/20260716000000_fix_usage_billing_facts_total_tokens.sql");
+    let legacy_view = legacy_migration.split_once(";\n").unwrap().0.replace(
+        "CREATE OR REPLACE VIEW public.usage_billing_facts",
+        "CREATE OR REPLACE VIEW public.stage_c_legacy_billing_facts",
+    );
+    sqlx::raw_sql(&legacy_view).execute(&pool).await.unwrap();
+    let columns_sql = "SELECT attname::text, format_type(atttypid, atttypmod)
+                       FROM pg_attribute WHERE attrelid = $1::regclass AND attnum > 0
+                       ORDER BY attnum";
+    let legacy_columns: Vec<(String, String)> = sqlx::query_as(columns_sql)
+        .bind("public.stage_c_legacy_billing_facts")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    let stage_c_columns: Vec<(String, String)> = sqlx::query_as(columns_sql)
+        .bind("public.usage_billing_facts")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(stage_c_columns, legacy_columns);
+    sqlx::raw_sql(
+        r#"
+INSERT INTO users (id, username, email_verified) VALUES ('c-user', 'Stage C User', false);
+INSERT INTO api_keys (id, user_id, key_hash, name) VALUES ('c-key', 'c-user', 'c-key-hash', 'Stage C Key');
+INSERT INTO usage (
+    id, request_id, user_id, api_key_id, username, api_key_name, provider_name, model,
+    api_format, input_tokens, output_tokens, cache_read_input_tokens,
+    cache_creation_input_tokens_5m, input_cost_usd, output_cost_usd, total_cost_usd, created_at
+) VALUES
+    ('c-legacy', 'c-legacy', 'c-user', 'c-key', 'Old User', 'Old Key', 'Provider', 'Model',
+     'openai:chat', 100, 5, 30, 10, 0.1, 0.2, 0.3, '2001-01-02 12:00:00+00'),
+    ('c-settled', 'c-settled', 'c-user', 'c-key', 'Stage C User', 'Stage C Key', 'Provider', 'Model',
+     'anthropic:messages', 90, 10, 0, 0, 0.4, 0.5, 0.9, '2001-01-09 12:00:00+00');
+INSERT INTO usage_settlement_snapshots (
+    request_id, billing_status, finalized_at, billing_input_tokens, billing_effective_input_tokens,
+    billing_output_tokens, billing_cache_creation_5m_tokens, billing_cache_read_tokens,
+    billing_total_cost_usd, billing_actual_total_cost_usd, input_price_per_1m, output_price_per_1m,
+    price_per_request, billing_pricing_source, billing_rule_id, billing_rule_version
+) VALUES (
+    'c-settled', 'settled', '2001-01-09 12:00:01+00', 80, 60, 20, 15, 5, 0.12345678, 0.1,
+    2, 7, 0.01, 'rule', 'c-rule', 'v1'
+);
+"#,
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    crate::run_usage_storage_backfill_batch(&pool, 100)
+        .await
+        .unwrap();
+
+    let columns = "ARRAY['username', 'api_key_name', 'input_cost_usd', 'output_cost_usd',
+                         'cache_creation_price_per_1m', 'cache_read_price_per_1m',
+                         'price_per_request', 'billing_pricing_source',
+                         'billing_rule_id', 'billing_rule_version']";
+    let comparison = format!(
+        "SELECT count(*) FROM stage_c_legacy_billing_facts AS legacy
+         FULL JOIN usage_billing_facts AS current USING (request_id)
+         WHERE (to_jsonb(legacy) - {columns}) IS DISTINCT FROM (to_jsonb(current) - {columns})"
+    );
+    let differences: i64 = sqlx::query_scalar(&comparison)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(differences, 0);
+    let placeholder_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM usage_billing_facts
+         WHERE username = 'Stage C User' AND api_key_name = 'Stage C Key'
+           AND input_cost_usd = 0 AND output_cost_usd = 0
+           AND cache_creation_price_per_1m IS NULL AND cache_read_price_per_1m IS NULL
+           AND price_per_request IS NULL AND billing_pricing_source IS NULL
+           AND billing_rule_id IS NULL AND billing_rule_version IS NULL",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(placeholder_count, 2);
+
+    let plan: serde_json::Value = sqlx::query_scalar(
+        "EXPLAIN (VERBOSE, FORMAT JSON)
+         SELECT username, api_key_name, input_cost_usd, output_cost_usd, total_tokens
+         FROM public.usage_billing_facts
+         WHERE created_at >= '2001-01-09 UTC' AND created_at < '2001-01-10 UTC'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let plan = plan.to_string();
+    assert!(
+        plan.contains(r#""Relation Name":"usage_facts_20010108""#),
+        "{plan}"
+    );
+    assert!(!plan.contains(r#""Relation Name":"usage""#), "{plan}");
+    assert!(
+        !plan.contains(r#""Relation Name":"usage_audit_payloads""#),
+        "{plan}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires an empty, isolated PostgreSQL 16 database in AETHER_TEST_DATABASE_URL"]
+async fn live_stage_c_usage_lists_details_monitoring_and_partition_plans() {
+    use aether_data_contracts::repository::usage::{
+        UsageAuditKeywordSearchQuery, UsageErrorDistributionQuery, UsageMonitoringErrorCountQuery,
+        UsageMonitoringErrorListQuery, UsagePerformancePercentilesQuery,
+    };
+
+    let pool = stage_c_postgres_16_pool().await;
+    let from = Utc.with_ymd_and_hms(2001, 1, 2, 0, 0, 0).unwrap();
+    let until = from + chrono::Duration::days(1);
+    sqlx::raw_sql(
+        r#"
+INSERT INTO users (id, username, email_verified) VALUES ('c-user', 'Stage C User', false);
+INSERT INTO api_keys (id, user_id, key_hash, name) VALUES ('c-key', 'c-user', 'c-key-hash', 'Stage C Key');
+INSERT INTO usage (
+    id, request_id, user_id, api_key_id, provider_name, model, api_format,
+    input_tokens, output_tokens, status, status_code, error_category, response_time_ms,
+    first_byte_time_ms, request_body, request_metadata, created_at
+)
+SELECT 'c-id-' || n, 'c-request-' || n, 'c-user', 'c-key', 'Provider', 'Model', 'openai:chat',
+    50, 10, CASE WHEN n = 0 THEN 'failed' ELSE 'completed' END,
+    CASE WHEN n = 0 THEN 502 ELSE 200 END, CASE WHEN n = 0 THEN 'upstream_error' END,
+    n * 10, n * 5, '{"legacy_body":true}',
+    '{"client_session_affinity":{"client_family":"Codex"},
+      "client_ip":"203.0.113.1","request_path":"/v1/responses","requested_reasoning_effort":"high",
+      "websocket_mode":true,"websocket_transport":"websocket","usage_available":true,
+      "usage_pricing_available":false,"realtime_session":{"input_audio_tokens":7},
+      "end_to_end_time_ms":123,"end_to_end_first_byte_time_ms":45,
+      "billing_snapshot":{"resolved_variables":{"price_per_request":0.02}}}',
+    '2001-01-02 12:00:00+00'::timestamptz + n * interval '1 second'
+FROM generate_series(0, 10) AS series(n);
+INSERT INTO usage_settlement_snapshots (
+    request_id, billing_status, billing_input_tokens, billing_effective_input_tokens,
+    billing_total_cost_usd, billing_actual_total_cost_usd, output_price_per_1m,
+    price_per_request, cache_creation_price_per_1m, cache_read_price_per_1m,
+    settlement_snapshot, billing_dimensions, wallet_balance_before, wallet_balance_after, rate_multiplier
+) VALUES ('c-request-1', 'settled', 60, 50, 0.25, 0.125, 4, 0.02, 0.03, 0.04,
+          '{"schema_version":"v3"}', '{"dimensions":{"input_tokens":60}}', 50, 49.875, 0.5);
+SELECT public.ensure_usage_partition_for_timestamp('2001-01-09 12:00:00+00');
+"#,
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    crate::run_usage_storage_backfill_batch(&pool, 100)
+        .await
+        .unwrap();
+    // A fact-only row proves monitoring and counts no longer read the legacy tables.
+    sqlx::raw_sql(
+        r#"
+INSERT INTO usage_facts
+SELECT (jsonb_populate_record(NULL::usage_facts, to_jsonb(f) ||
+        '{"id":"c-fact-only","request_id":"c-fact-only"}'::jsonb)).*
+FROM usage_facts AS f WHERE request_id = 'c-request-0';
+INSERT INTO usage_audit_payloads (created_at, request_id, settlement_snapshot, updated_at)
+SELECT created_at, request_id,
+       '{"resolved_variables":{"price_per_request":0.03,"cache_read_price_per_1m":0.05}}',
+       statement_timestamp()
+FROM usage_facts WHERE request_id = 'c-fact-only';
+-- Populate every child so the point-lookup test exercises realistic planner costs.
+INSERT INTO usage_facts
+SELECT (jsonb_populate_record(NULL::usage_facts, to_jsonb(f) ||
+         jsonb_build_object('id', 'filler-' || p.oid || '-' || n,
+                            'request_id', 'filler-' || p.oid || '-' || n,
+                            'created_at', bounds.start_at, 'user_id', NULL,
+                            'api_key_id', NULL))).*
+FROM usage_facts AS f
+CROSS JOIN pg_partition_tree('usage_facts') AS tree
+JOIN pg_class AS p ON p.oid = tree.relid
+CROSS JOIN LATERAL (
+    SELECT split_part(pg_get_expr(p.relpartbound, p.oid), '''', 2)::timestamptz AS start_at
+) AS bounds
+CROSS JOIN generate_series(1, 700) AS series(n)
+WHERE f.request_id = 'c-request-1' AND tree.isleaf;
+INSERT INTO usage_audit_payloads (created_at, request_id, updated_at)
+SELECT created_at, request_id, statement_timestamp()
+FROM usage_facts WHERE request_id LIKE 'filler-%';
+ANALYZE usage_facts;
+ANALYZE usage_audit_payloads;
+"#,
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let repository = SqlxUsageReadRepository::new(pool.clone());
+    let from_secs = from.timestamp() as u64;
+    let until_secs = until.timestamp() as u64;
+    let filter = UsageAuditListQuery {
+        created_from_unix_secs: Some(from_secs),
+        created_until_unix_secs: Some(until_secs),
+        user_id: Some("c-user".into()),
+        client_family: Some(" codex ".into()),
+        is_websocket: Some(true),
+        newest_first: true,
+        ..Default::default()
+    };
+    assert_eq!(repository.count_usage_audits(&filter).await.unwrap(), 12);
+    let listed = repository.list_usage_audits(&filter).await.unwrap();
+    assert_eq!(listed.len(), 12);
+    assert_eq!(listed[0].username.as_deref(), Some("Stage C User"));
+    assert_eq!(listed[0].api_key_name.as_deref(), Some("Stage C Key"));
+    assert_eq!(
+        listed[0].request_metadata,
+        Some(json!({
+            "client_ip": "203.0.113.1",
+            "request_path": "/v1/responses",
+            "requested_reasoning_effort": "high",
+            "websocket_mode": true,
+            "websocket_transport": "websocket",
+            "usage_available": true,
+            "usage_pricing_available": false,
+        }))
+    );
+    assert_eq!(listed[0].created_at_unix_ms, from_secs + 12 * 3600 + 10);
+    assert_eq!(
+        repository
+            .list_recent_usage_audits(Some("c-user"), 1)
+            .await
+            .unwrap()[0]
+            .id,
+        listed[0].id
+    );
+
+    let search = UsageAuditKeywordSearchQuery {
+        created_from_unix_secs: Some(from_secs),
+        created_until_unix_secs: Some(until_secs),
+        keywords: vec!["stage c key".into()],
+        username_keyword: Some("stage c user".into()),
+        is_websocket: Some(true),
+        ..Default::default()
+    };
+    assert_eq!(
+        repository
+            .count_usage_audits_by_keyword_search(&search)
+            .await
+            .unwrap(),
+        12
+    );
+    assert_eq!(
+        repository
+            .list_usage_audits_by_keyword_search(&search)
+            .await
+            .unwrap()
+            .len(),
+        12
+    );
+
+    let by_ids = repository
+        .list_by_ids(&[
+            "c-fact-only".to_string(),
+            "c-id-1".to_string(),
+            "c-id-1".to_string(),
+            "c-missing".to_string(),
+        ])
+        .await
+        .unwrap();
+    assert_eq!(by_ids.len(), 2);
+    assert_eq!(by_ids[0].id, "c-id-1");
+    assert_eq!(by_ids[1].id, "c-fact-only");
+    assert_eq!(by_ids[0].request_body, Some(json!({"legacy_body": true})));
+    let metadata = by_ids[0].request_metadata.as_ref().unwrap();
+    assert_eq!(metadata["end_to_end_time_ms"], 123);
+    assert_eq!(metadata["end_to_end_first_byte_time_ms"], 45);
+
+    let batch_plan: Vec<String> =
+        sqlx::query_scalar(&format!("EXPLAIN (ANALYZE) {}", super::LIST_BY_IDS_SQL))
+            .bind(["c-fact-only", "c-id-1"])
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    let batch_plan = batch_plan.join("\n");
+    assert!(
+        batch_plan.contains("Index Scan using usage_facts_20010101_id_idx"),
+        "{batch_plan}"
+    );
+    assert!(
+        !batch_plan.contains("Seq Scan on usage_facts_"),
+        "{batch_plan}"
+    );
+    assert!(
+        batch_plan.lines().any(|line| {
+            line.contains("on usage_audit_payloads_20010101") && line.contains("actual time")
+        }),
+        "{batch_plan}"
+    );
+    assert!(
+        batch_plan
+            .lines()
+            .filter(|line| {
+                line.contains("on usage_audit_payloads_")
+                    && !line.contains("on usage_audit_payloads_20010101")
+            })
+            .all(|line| line.contains("(never executed)")),
+        "{batch_plan}"
+    );
+
+    for detail in [
+        repository.find_by_id("c-id-1").await.unwrap().unwrap(),
+        repository
+            .find_by_request_id("c-request-1")
+            .await
+            .unwrap()
+            .unwrap(),
+    ] {
+        assert_eq!(detail.input_tokens, 60);
+        assert_eq!(detail.total_tokens, 60);
+        assert_eq!(detail.actual_total_cost_usd, 0.125);
+        assert_eq!(detail.request_body, Some(json!({"legacy_body": true})));
+        assert_eq!(detail.output_price_per_1m, Some(4.0));
+        assert_eq!(detail.settlement_rate_multiplier(), Some(0.5));
+        assert_eq!(detail.settlement_cache_creation_price_per_1m(), Some(0.03));
+        assert_eq!(detail.settlement_cache_read_price_per_1m(), Some(0.04));
+        assert_eq!(detail.settlement_price_per_request(), Some(0.02));
+        let metadata = detail.request_metadata.unwrap();
+        assert_eq!(metadata["settlement_snapshot"]["schema_version"], "v3");
+        assert_eq!(
+            metadata["billing_dimensions"]["dimensions"]["input_tokens"],
+            60
+        );
+        assert_eq!(metadata["wallet_balance_before"].as_f64(), Some(50.0));
+        assert_eq!(metadata["wallet_balance_after"].as_f64(), Some(49.875));
+        assert_eq!(metadata["realtime_session"]["input_audio_tokens"], 7);
+    }
+    let shallow = repository
+        .find_by_request_id_shallow("c-request-1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(shallow.request_body.is_none());
+    let fact_only = repository
+        .find_by_request_id("c-fact-only")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(fact_only.settlement_price_per_request(), Some(0.03));
+    assert_eq!(fact_only.settlement_cache_read_price_per_1m(), Some(0.05));
+
+    assert_eq!(
+        repository
+            .count_monitoring_usage_errors(&UsageMonitoringErrorCountQuery {
+                created_from_unix_secs: from_secs,
+                created_until_unix_secs: until_secs,
+            })
+            .await
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        repository
+            .list_monitoring_usage_errors(&UsageMonitoringErrorListQuery {
+                created_from_unix_secs: from_secs,
+                created_until_unix_secs: until_secs,
+                limit: None,
+            })
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+    let monitoring_count_sql = format!(
+        "{}{}",
+        super::MONITORING_USAGE_ERRORS_COUNT_PREFIX,
+        super::MONITORING_USAGE_ERRORS_WHERE
+    );
+    let monitoring_list_sql = format!(
+        "{}{}{}",
+        super::LIST_USAGE_AUDITS_PREFIX,
+        super::MONITORING_USAGE_ERRORS_WHERE,
+        super::MONITORING_USAGE_ERRORS_LIST_SUFFIX
+    );
+    let error_indexes: Vec<String> = sqlx::query_scalar(
+        "SELECT relname::text FROM pg_inherits JOIN pg_class ON oid = inhrelid
+         WHERE inhparent = 'usage_facts_errors_idx'::regclass",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    for (sql, list) in [(&monitoring_count_sql, false), (&monitoring_list_sql, true)] {
+        let explain = format!("EXPLAIN (ANALYZE) {sql}");
+        let mut query = sqlx::query_scalar(&explain)
+            .bind(from_secs as f64)
+            .bind(until_secs as f64);
+        if list {
+            query = query.bind(10_i64);
+        }
+        let plan: Vec<String> = query.fetch_all(&pool).await.unwrap();
+        let plan = plan.join("\n");
+        assert!(
+            error_indexes.iter().any(|index| plan.contains(index)),
+            "{plan}"
+        );
+        assert!(plan.contains("usage_facts_20010101"), "{plan}");
+        assert!(!plan.contains("usage_facts_20010108"), "{plan}");
+    }
+    let errors = repository
+        .summarize_usage_error_distribution_raw(&UsageErrorDistributionQuery {
+            created_from_unix_secs: from_secs,
+            created_until_unix_secs: until_secs,
+            tz_offset_minutes: 0,
+        })
+        .await
+        .unwrap();
+    assert_eq!(errors[0].count, 2);
+    let percentiles = repository
+        .summarize_usage_performance_percentiles(&UsagePerformancePercentilesQuery {
+            created_from_unix_secs: from_secs,
+            created_until_unix_secs: until_secs,
+            tz_offset_minutes: 0,
+        })
+        .await
+        .unwrap();
+    assert_eq!(percentiles[0].p50_response_time_ms, Some(55));
+    assert_eq!(percentiles[0].p90_response_time_ms, Some(91));
+
+    let range_plan_sql = format!(
+        r#"EXPLAIN (ANALYZE) {} WHERE "usage".created_at >= $1 AND "usage".created_at < $2"#,
+        super::LIST_USAGE_AUDITS_PREFIX
+    );
+    let range_plan: Vec<String> = sqlx::query_scalar(&range_plan_sql)
+        .bind(from)
+        .bind(until)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    let range_plan = range_plan.join("\n");
+    assert!(range_plan.contains("usage_facts_20010101"), "{range_plan}");
+    assert!(!range_plan.contains("usage_facts_20010108"), "{range_plan}");
+    assert!(!range_plan.contains("usage_audit_payloads"), "{range_plan}");
+    let recent_plan_sql = format!(
+        r#"EXPLAIN (ANALYZE) {} WHERE "usage".user_id = $1
+        ORDER BY "usage".created_at DESC, "usage".id ASC LIMIT $2"#,
+        super::LIST_RECENT_USAGE_AUDITS_PREFIX
+    );
+    let recent_plan: Vec<String> = sqlx::query_scalar(&recent_plan_sql)
+        .bind("c-user")
+        .bind(1_i64)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    let recent_plan = recent_plan.join("\n");
+    assert!(
+        !recent_plan.contains("usage_audit_payloads"),
+        "{recent_plan}"
+    );
+    for (sql, lookup, parent) in [
+        (super::FIND_BY_ID_SQL, "c-id-1", "usage_facts_id_idx"),
+        (
+            super::FIND_BY_REQUEST_ID_SQL,
+            "c-request-1",
+            "usage_facts_request_id_idx",
+        ),
+    ] {
+        let indexes: Vec<String> = sqlx::query_scalar(
+            "SELECT relname::text FROM pg_inherits JOIN pg_class ON oid = inhrelid
+             WHERE inhparent = $1::regclass",
+        )
+        .bind(parent)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let point_plan: Vec<String> = sqlx::query_scalar(&format!("EXPLAIN (ANALYZE) {sql}"))
+            .bind(lookup)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        let point_plan = point_plan.join("\n");
+        assert!(indexes.len() >= 2);
+        assert!(
+            indexes
+                .iter()
+                .any(|idx| point_plan.contains(&format!("Index Scan using {idx}"))),
+            "{parent}\n{point_plan}"
+        );
+        assert!(
+            !point_plan.contains("Seq Scan on usage_facts_"),
+            "{point_plan}"
+        );
+        assert!(
+            point_plan.lines().any(|line| {
+                line.contains("usage_audit_payloads_20010101") && line.contains("actual time")
+            }),
+            "{point_plan}"
+        );
+        assert!(
+            point_plan
+                .lines()
+                .filter(|line| {
+                    line.contains("on usage_audit_payloads_")
+                        && !line.contains("on usage_audit_payloads_20010101")
+                })
+                .all(|line| line.contains("(never executed)")),
+            "{point_plan}"
+        );
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires an empty, isolated PostgreSQL database in AETHER_TEST_DATABASE_URL"]
 async fn live_stage_b_usage_storage_backfill_resumes_and_preserves_projections() {
@@ -3011,7 +3525,7 @@ fn api_key_leaderboard_user_filter_keeps_aggregates_with_historical_identity_evi
     assert!(aggregate_path.contains("api_keys.user_id = "));
     assert!(aggregate_path.contains("api_keys.id IS NULL"));
     assert!(aggregate_path.contains("stats_daily_api_key.api_key_id IN ("));
-    assert!(aggregate_path.contains("FROM usage AS identity_usage"));
+    assert!(aggregate_path.contains("FROM public.usage_facts AS identity_usage"));
     assert!(aggregate_path.contains("identity_usage.user_id = "));
     assert!(aggregate_path.contains("GROUP BY identity_usage.api_key_id"));
 }
@@ -3327,11 +3841,6 @@ fn usage_sql_rebuild_matches_online_provider_key_usage_semantics() {
     assert!(sql.contains("AND BTRIM(provider_api_key_id) <> ''"));
     assert!(sql.contains("WHEN status NOT IN ('pending', 'streaming')"));
     assert!(sql.contains("WHEN status IN ('pending', 'streaming') THEN 0"));
-}
-
-#[test]
-fn usage_sql_supports_recent_usage_audits_query() {
-    assert!(super::LIST_RECENT_USAGE_AUDITS_PREFIX.contains("FROM \"usage\""));
 }
 
 #[test]
@@ -4263,183 +4772,65 @@ fn usage_sql_reads_http_audits_for_single_record_fetches() {
 
 #[test]
 fn usage_sql_single_record_fetches_preserve_full_request_metadata() {
-    for sql in [super::FIND_BY_REQUEST_ID_SQL, super::FIND_BY_ID_SQL] {
-        assert!(
-            sql.contains("\n  \"usage\".request_metadata,\n"),
-            "single-record usage detail queries must preserve the full request metadata, \
-             including WebSocket and Live session summaries"
-        );
-        assert!(
-            !sql.contains("END AS request_metadata"),
-            "bounded list metadata projection must not leak into detail queries"
-        );
-    }
-}
-
-#[test]
-fn usage_sql_reads_routing_snapshots_for_single_record_fetches() {
-    assert!(super::FIND_BY_REQUEST_ID_SQL.contains("LEFT JOIN usage_routing_snapshots"));
-    assert!(super::FIND_BY_ID_SQL.contains("LEFT JOIN usage_routing_snapshots"));
-    assert!(super::FIND_BY_REQUEST_ID_SQL.contains("routing_candidate_id"));
-    assert!(super::FIND_BY_REQUEST_ID_SQL.contains("routing_candidate_index"));
-    assert!(super::FIND_BY_ID_SQL.contains("routing_local_execution_runtime_miss_reason"));
-}
-
-#[test]
-fn usage_sql_reads_settlement_snapshots_for_single_record_fetches() {
-    assert!(super::FIND_BY_REQUEST_ID_SQL.contains("LEFT JOIN usage_settlement_snapshots"));
-    assert!(super::FIND_BY_ID_SQL.contains("LEFT JOIN usage_settlement_snapshots"));
-    assert!(super::FIND_BY_REQUEST_ID_SQL.contains("settlement_billing_snapshot_schema_version"));
-    assert!(super::FIND_BY_ID_SQL.contains("settlement_price_per_request"));
     for sql in [
         super::FIND_BY_REQUEST_ID_SQL,
         super::FIND_BY_ID_SQL,
-        super::LIST_USAGE_AUDITS_PREFIX,
-        super::LIST_RECENT_USAGE_AUDITS_PREFIX,
+        super::LIST_BY_IDS_SQL,
     ] {
-        assert!(sql.contains("CAST(\"usage\".input_tokens AS INTEGER) AS input_tokens"));
+        assert!(sql.contains(r#"FROM public.usage_facts AS "usage""#));
+        assert!(sql.contains("LEFT JOIN public.usage_audit_payloads AS audit"));
         assert!(sql.contains(
-            "usage_settlement_snapshots.billing_input_tokens AS settlement_billing_input_tokens"
+            r#"audit.created_at = "usage".created_at AND audit.request_id = "usage".request_id"#
         ));
-        assert!(sql.contains(
-            "WHEN usage_settlement_snapshots.billing_effective_input_tokens IS NOT NULL"
-        ));
-        assert!(
-            sql.contains("WHEN usage_settlement_snapshots.billing_total_input_context IS NOT NULL")
-        );
-        assert!(sql.contains("NULLIF(GREATEST(COALESCE(\"usage\".total_tokens, 0), 0), 0)"));
-        assert!(!sql.contains("THEN COALESCE(usage_settlement_snapshots.billing_input_tokens, 0)"));
-        assert!(sql.contains("usage_settlement_snapshots.billing_cache_creation_5m_tokens"));
-        assert!(sql.contains(
-            "CAST(usage_settlement_snapshots.billing_total_cost_usd AS DOUBLE PRECISION)"
-        ));
+        assert!(sql.contains("audit.request_metadata_ext"));
+        assert!(sql.contains("audit.settlement_snapshot"));
+        assert!(sql.contains("audit.billing_dimensions AS settlement_billing_dimensions"));
+        assert!(sql.contains("audit.wallet_balance_before"));
+        assert!(sql.contains("settlement_price_per_request"));
+        assert!(sql.contains("LEFT JOIN usage_routing_snapshots"));
+        assert!(sql.contains("routing_candidate_id"));
+        assert!(sql.contains("routing_local_execution_runtime_miss_reason"));
     }
+    assert!(super::FIND_BY_REQUEST_ID_SQL.contains(r#"WHERE "usage".request_id = $1"#));
+    assert!(super::FIND_BY_ID_SQL.contains(r#"WHERE "usage".id = $1"#));
+    assert!(super::LIST_BY_IDS_SQL.contains(r#"WHERE "usage".id = requested.id"#));
+    assert!(super::FIND_LEGACY_USAGE_BY_REQUEST_ID_IN_TX_SQL
+        .contains("LEFT JOIN usage_settlement_snapshots"));
 }
 
 #[test]
-fn usage_sql_qualifies_shared_usage_columns_for_single_record_fetches() {
-    for sql in [super::FIND_BY_REQUEST_ID_SQL, super::FIND_BY_ID_SQL] {
-        assert!(sql.contains("\"usage\".request_id"));
-        assert!(
-                sql.contains(
-                    "COALESCE(usage_settlement_snapshots.billing_status, \"usage\".billing_status) AS billing_status"
-                )
-            );
-        assert!(sql
-            .contains("CAST(usage_settlement_snapshots.output_price_per_1m AS DOUBLE PRECISION)"));
-        assert!(sql.contains("EXTRACT(EPOCH FROM \"usage\".created_at)"));
-        assert!(sql.contains("usage_settlement_snapshots.finalized_at"));
-        assert!(!sql.contains("CAST(EXTRACT(EPOCH FROM created_at) AS BIGINT)"));
-        assert!(!sql.contains("CAST(output_price_per_1m AS DOUBLE PRECISION)"));
-    }
-
-    assert!(super::FIND_BY_REQUEST_ID_SQL.contains("WHERE \"usage\".request_id = $1"));
-    assert!(super::FIND_BY_ID_SQL.contains("WHERE \"usage\".id = $1"));
-}
-
-#[test]
-fn usage_sql_uses_json_null_placeholders_for_usage_payload_columns() {
-    assert!(super::LIST_USAGE_AUDITS_PREFIX.contains("NULL::json AS request_headers"));
-    assert!(super::LIST_USAGE_AUDITS_PREFIX.contains("NULL::json AS provider_request_body"));
-    assert!(super::LIST_USAGE_AUDITS_PREFIX.contains("NULL::bytea AS request_body_compressed"));
-    assert!(super::LIST_USAGE_AUDITS_PREFIX.contains("NULL::varchar AS http_request_body_ref"));
-    assert!(super::LIST_USAGE_AUDITS_PREFIX.contains("NULL::varchar AS http_request_body_state"));
-    assert!(super::LIST_USAGE_AUDITS_PREFIX
-        .contains("NULL::varchar AS http_client_response_body_state"));
-    assert!(super::LIST_USAGE_AUDITS_PREFIX.contains("usage_routing_snapshots.candidate_id"));
-    assert!(super::LIST_USAGE_AUDITS_PREFIX.contains("usage_routing_snapshots.candidate_index"));
-    assert!(super::LIST_USAGE_AUDITS_PREFIX.contains("request_metadata->>'candidate_index'"));
-    assert!(super::LIST_USAGE_AUDITS_PREFIX.contains("LEFT JOIN usage_routing_snapshots"));
-    assert!(super::LIST_USAGE_AUDITS_PREFIX.contains("LEFT JOIN usage_settlement_snapshots"));
-    assert!(super::LIST_USAGE_AUDITS_PREFIX.contains("settlement_billing_snapshot_schema_version"));
-    assert!(super::LIST_RECENT_USAGE_AUDITS_PREFIX.contains("NULL::json AS request_headers"));
-    assert!(super::LIST_RECENT_USAGE_AUDITS_PREFIX.contains("NULL::json AS provider_request_body"));
-    assert!(super::LIST_RECENT_USAGE_AUDITS_PREFIX
-        .contains("NULL::bytea AS client_response_body_compressed"));
-    assert!(super::LIST_RECENT_USAGE_AUDITS_PREFIX
-        .contains("NULL::varchar AS http_client_response_body_ref"));
-    assert!(
-        super::LIST_RECENT_USAGE_AUDITS_PREFIX.contains("NULL::varchar AS http_request_body_state")
-    );
-    assert!(super::LIST_RECENT_USAGE_AUDITS_PREFIX
-        .contains("NULL::varchar AS http_client_response_body_state"));
-    assert!(
-        super::LIST_RECENT_USAGE_AUDITS_PREFIX.contains("usage_routing_snapshots.candidate_index")
-    );
-    assert!(super::LIST_RECENT_USAGE_AUDITS_PREFIX.contains("request_metadata->>'candidate_index'"));
-    assert!(super::LIST_RECENT_USAGE_AUDITS_PREFIX.contains("LEFT JOIN usage_routing_snapshots"));
-    assert!(
-        super::LIST_RECENT_USAGE_AUDITS_PREFIX.contains("usage_routing_snapshots.execution_path")
-    );
-    assert!(super::LIST_RECENT_USAGE_AUDITS_PREFIX.contains("LEFT JOIN usage_settlement_snapshots"));
-    assert!(super::LIST_RECENT_USAGE_AUDITS_PREFIX.contains("settlement_price_per_request"));
+fn usage_sql_lists_project_metadata_from_fact_columns_only() {
     for sql in [
         super::LIST_USAGE_AUDITS_PREFIX,
         super::LIST_RECENT_USAGE_AUDITS_PREFIX,
     ] {
-        assert!(sql.contains("jsonb_strip_nulls(jsonb_build_object("));
-        assert!(!sql.contains("jsonb_typeof(\"usage\".provider_request_body::jsonb)"));
-        assert!(!sql.contains("\"usage\".provider_request_body->"));
-        assert!(!sql.contains("jsonb_typeof(\"usage\".provider_request_body)"));
-        assert!(sql.contains("'client_ip'"));
-        assert!(sql.contains("request_metadata->>'client_ip'"));
-        assert!(sql.contains("'user_agent'"));
-        assert!(sql.contains("request_metadata->>'user_agent'"));
-        assert!(sql.contains("request_metadata->>'requested_reasoning_effort'"));
-        assert!(sql.contains("request_metadata->>'provider_reasoning_effort'"));
-        assert!(sql.contains("request_metadata->>'provider_service_tier'"));
-        assert!(sql.contains("request_metadata->>'provider_actual_service_tier'"));
-        assert!(sql.contains("request_metadata->>'websocket_mode'"));
-        assert!(sql.contains("'websocket_mode'"));
-        assert!(sql.contains("AS client_family"));
-        assert!(sql.contains("request_metadata->'client_session_affinity'->>'client_family'"));
-        assert!(sql.contains("request_metadata->>'client_family'"));
-        assert!(sql.contains("CAST(\"usage\".input_tokens AS INTEGER) AS input_tokens"));
-        assert!(sql.contains(
-            "usage_settlement_snapshots.billing_input_tokens AS settlement_billing_input_tokens"
-        ));
-        assert!(sql.contains("usage_settlement_snapshots.billing_cache_creation_1h_tokens"));
-        assert!(sql.contains(
-            "CAST(usage_settlement_snapshots.billing_total_cost_usd AS DOUBLE PRECISION)"
-        ));
-    }
-    assert!(!super::LIST_USAGE_AUDITS_PREFIX.contains("NULL::jsonb"));
-    assert!(!super::LIST_RECENT_USAGE_AUDITS_PREFIX.contains("NULL::jsonb"));
-}
-
-#[test]
-fn usage_sql_list_queries_project_bounded_live_and_realtime_metadata() {
-    for sql in [
-        super::LIST_USAGE_AUDITS_PREFIX,
-        super::LIST_RECENT_USAGE_AUDITS_PREFIX,
-    ] {
-        assert!(sql.contains("'websocket_transport'"));
+        assert!(sql.contains(r#"FROM public.usage_facts AS "usage""#));
+        assert!(!sql.contains("usage_audit_payloads"));
+        assert!(!sql.contains("usage_settlement_snapshots"));
+        assert!(!sql.contains(r#""usage".request_metadata"#));
+        assert!(sql.contains("NULL::json AS request_headers"));
+        assert!(sql.contains("NULL::bytea AS client_response_body_compressed"));
+        assert!(sql.contains("usage_routing_snapshots.candidate_index"));
+        assert!(sql.contains(r#""usage".client_family"#));
+        assert!(sql.contains(r#""usage".total_tokens::integer AS total_tokens"#));
         assert!(
-            sql.contains("NULLIF(BTRIM(\"usage\".request_metadata->>'websocket_transport'), '')")
+            sql.contains(r#""usage".output_price_per_1m::double precision AS output_price_per_1m"#)
         );
-
-        for key in ["usage_available", "usage_pricing_available"] {
-            assert!(sql.contains(format!("'{key}'").as_str()));
-            assert!(sql.contains(
-                format!("WHEN (\"usage\".request_metadata->>'{key}') IN ('true', 'false')")
-                    .as_str()
-            ));
-            assert!(sql.contains(
-                format!("THEN (\"usage\".request_metadata->>'{key}')::boolean").as_str()
-            ));
+        for key in [
+            "client_ip",
+            "request_path",
+            "requested_reasoning_effort",
+            "provider_reasoning_effort",
+            "provider_service_tier",
+            "provider_actual_service_tier",
+            "client_requested_stream",
+            "websocket_mode",
+            "websocket_transport",
+            "usage_available",
+            "usage_pricing_available",
+        ] {
+            assert!(sql.contains(&format!(r#"'{key}', "usage".{key}"#)));
         }
-
-        for key in ["live_session", "realtime_session"] {
-            assert!(sql.contains(format!("'{key}'").as_str()));
-            assert!(sql.contains(
-                format!("WHEN json_typeof(\"usage\".request_metadata->'{key}') = 'object'")
-                    .as_str()
-            ));
-            assert!(sql.contains(format!("THEN \"usage\".request_metadata->'{key}'").as_str()));
-        }
-
-        assert!(sql.contains("END AS request_metadata"));
-        assert!(!sql.contains("\n  \"usage\".request_metadata,\n"));
     }
 }
 
@@ -4447,8 +4838,7 @@ fn usage_sql_list_queries_project_bounded_live_and_realtime_metadata() {
 fn usage_sql_admin_record_filters_are_pushed_into_postgres_queries() {
     let source = include_str!("mod.rs");
     assert!(source.contains("push_postgres_usage_client_family_filter"));
-    assert!(source.contains("request_metadata->'client_session_affinity'->>'client_family'"));
-    assert!(source.contains("request_metadata->>'client_family'"));
+    assert!(source.contains(r#"LOWER(\"usage\".client_family) = "#));
     assert!(source.contains("exclude_unknown_model_or_provider"));
     assert!(source.contains("NOT IN ('unknown', 'unknow')"));
     assert_eq!(
@@ -4461,16 +4851,15 @@ fn usage_sql_admin_record_filters_are_pushed_into_postgres_queries() {
 }
 
 #[test]
-fn usage_sql_websocket_filter_compares_json_metadata_without_boolean_casts() {
-    let mut builder = QueryBuilder::<Postgres>::new("SELECT * FROM usage");
+fn usage_sql_websocket_filter_compares_materialized_boolean() {
+    let mut builder = QueryBuilder::<Postgres>::new("SELECT * FROM usage_facts");
     let mut has_where = false;
     push_postgres_usage_websocket_filter(&mut builder, &mut has_where, Some(true));
 
     assert!(has_where);
     assert!(builder
         .sql()
-        .contains("LOWER(COALESCE(\"usage\".request_metadata->>'websocket_mode', 'false'))"));
-    assert!(!builder.sql().contains("::boolean"));
+        .contains(r#"COALESCE("usage".websocket_mode, FALSE) = $1"#));
 }
 
 #[test]
@@ -4488,14 +4877,6 @@ fn usage_sql_keyword_search_error_filter_keeps_where_state_before_keywords() {
         .expect("error filter should precede keyword loop");
 
     assert!(error_filter.contains("has_where = true;"));
-}
-
-#[test]
-fn usage_sql_reads_list_output_price_from_settlement_snapshots_before_legacy_usage_column() {
-    assert!(super::LIST_USAGE_AUDITS_PREFIX
-        .contains("CAST(usage_settlement_snapshots.output_price_per_1m AS DOUBLE PRECISION)"));
-    assert!(super::LIST_RECENT_USAGE_AUDITS_PREFIX
-        .contains("CAST(usage_settlement_snapshots.output_price_per_1m AS DOUBLE PRECISION)"));
 }
 
 #[test]

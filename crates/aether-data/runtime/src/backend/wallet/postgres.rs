@@ -44,8 +44,7 @@ WITH daily_requests AS (
         WHERE usage.request_id = daily.request_id
           -- Free-tier requests count when the list price is positive.
           AND usage.total_cost_usd > 0
-        -- Keep the billing view lookup keyed by request_id after filtering the day.
-        OFFSET 0
+        LIMIT 1
     ) AS usage ON TRUE
     GROUP BY daily.wallet_id
 ), upserted AS (
@@ -163,5 +162,11 @@ mod tests {
 
         assert!(sql.contains("usage.total_cost_usd > 0"));
         assert!(!sql.contains("usage.actual_total_cost_usd > 0"));
+    }
+
+    #[test]
+    fn daily_ledger_stops_after_the_first_billable_match() {
+        assert!(REBUILD_WALLET_DAILY_USAGE_LEDGERS_SQL
+            .contains("AND usage.total_cost_usd > 0\n        LIMIT 1\n    ) AS usage ON TRUE"));
     }
 }

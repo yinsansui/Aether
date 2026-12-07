@@ -71,7 +71,7 @@ SELECT
     (SELECT COUNT(*) FROM users) AS total_users,
     (SELECT COUNT(*) FROM users WHERE is_active IS TRUE) AS active_users,
     (SELECT COUNT(*) FROM api_keys) AS total_api_keys,
-    (SELECT COUNT(*) FROM usage) AS total_requests
+    (SELECT COUNT(*) FROM public.usage_facts) AS total_requests
 "#;
 
 async fn export_postgres_admin_system_usage_aggregates(

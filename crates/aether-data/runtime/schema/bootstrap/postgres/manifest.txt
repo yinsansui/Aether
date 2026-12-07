@@ -14,3 +14,4 @@
 170_usage_legacy_body_ref_cleanup_index.sql
 180_usage_stale_pending_cleanup_index.sql
 ../../../../adapters/postgres/migrations/20261207000000_expand_usage_storage.sql
+../../../../adapters/postgres/migrations/20261208000000_switch_usage_reads_to_usage_facts.sql

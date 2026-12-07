@@ -241,6 +241,8 @@ ALTER TABLE public.usage_settlement_snapshots SET (
   autovacuum_analyze_threshold = 10000
 );
 
+-- Legacy view for the bootstrap baseline. The manifest reapplies the Stage C
+-- definition after the usage projection tables have been created.
 CREATE OR REPLACE VIEW public.usage_billing_facts AS
 SELECT
   usage_rows.id,

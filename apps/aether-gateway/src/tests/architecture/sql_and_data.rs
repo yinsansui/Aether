@@ -1465,6 +1465,35 @@ fn usage_repositories_are_owned_by_contracts_and_driver_adapters() {
 }
 
 #[test]
+fn usage_stage_c_reads_use_partitioned_storage() {
+    let migration = "20261208000000_switch_usage_reads_to_usage_facts.sql";
+    let manifest =
+        read_workspace_file("crates/aether-data/runtime/schema/bootstrap/postgres/manifest.txt");
+    assert!(manifest.trim_end().ends_with(migration));
+    let schema = read_workspace_file(&format!(
+        "crates/aether-data/adapters/postgres/migrations/{migration}"
+    ));
+    assert!(schema.contains("FROM public.usage_facts AS f"));
+    assert!(!schema.contains("JOIN public.usage_audit_payloads"));
+    for (query, reads_audit_payloads) in [
+        ("list_usage_audits_prefix.sql", false),
+        ("list_recent_usage_audits_prefix.sql", false),
+        ("find_by_id_sql.sql", true),
+        ("find_by_request_id_sql.sql", true),
+    ] {
+        let sql = read_workspace_file(&format!(
+            "crates/aether-data/adapters/postgres/src/usage/queries/{query}"
+        ));
+        assert!(sql.contains("FROM public.usage_facts AS \"usage\""));
+        assert_eq!(
+            sql.contains("public.usage_audit_payloads"),
+            reads_audit_payloads
+        );
+        assert!(!sql.contains("\"usage\".request_metadata"));
+    }
+}
+
+#[test]
 fn lifecycle_backfills_are_partitioned_by_driver() {
     let facade = read_workspace_file("crates/aether-data/runtime/src/lifecycle/backfill.rs");
     for module in ["mod postgres;", "mod types;", "mod tests;"] {
