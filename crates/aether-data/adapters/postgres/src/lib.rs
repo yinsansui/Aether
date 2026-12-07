@@ -63,7 +63,7 @@ pub use tx::{
     PostgresTransaction, PostgresTransactionOptions, PostgresTransactionRunner, TransactionMode,
 };
 pub use types::DatabaseRecordId;
-pub use usage::{cleanup, SqlxUsageReadRepository};
+pub use usage::{cleanup, storage::precreate_usage_partitions, SqlxUsageReadRepository};
 pub use users::SqlxUserReadRepository;
 pub use video_tasks::{SqlxVideoTaskReadRepository, SqlxVideoTaskRepository};
 pub use wallet::SqlxWalletRepository;

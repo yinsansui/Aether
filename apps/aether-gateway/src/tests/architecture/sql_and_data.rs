@@ -1443,15 +1443,25 @@ fn usage_repositories_are_owned_by_contracts_and_driver_adapters() {
             "usage SQL must move out of {path}"
         );
     }
-    assert_eq!(
-        workspace_files_with_extension(
-            "crates/aether-data/adapters/postgres/src/usage/queries",
-            "sql"
-        )
-        .len(),
-        27,
+    assert!(
+        workspace_files_with_extension("crates/aether-data/runtime/src/repository/usage", "sql")
+            .is_empty(),
         "all PostgreSQL usage SQL fragments should be owned by the adapter crate"
     );
+    let storage = read_workspace_file("crates/aether-data/adapters/postgres/src/usage/storage.rs");
+    assert!(storage.contains("include_str!(\"queries/sync_usage_storage.sql\")"));
+    let sync_sql = read_workspace_file(
+        "crates/aether-data/adapters/postgres/src/usage/queries/sync_usage_storage.sql",
+    );
+    assert!(sync_sql.contains("FROM public.usage AS u"));
+    assert!(sync_sql.contains("LEFT JOIN public.usage_settlement_snapshots AS s"));
+    assert!(!sync_sql.contains("FROM public.usage_billing_facts"));
+
+    let bootstrap_indexes =
+        read_workspace_file("crates/aether-data/runtime/schema/bootstrap/postgres/004_indexes.sql");
+    assert!(bootstrap_indexes.contains(
+        "CREATE INDEX IF NOT EXISTS idx_usage_provider_key ON public.usage USING btree (provider_id, provider_api_key_id)"
+    ));
 }
 
 #[test]

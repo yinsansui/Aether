@@ -126,4 +126,5 @@ WHERE "usage".billing_status = 'pending'
 RETURNING
   request_id,
   provider_api_key_id,
+  created_at,
   CAST(EXTRACT(EPOCH FROM created_at) AS BIGINT) AS created_at_unix_secs

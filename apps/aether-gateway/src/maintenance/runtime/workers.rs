@@ -291,6 +291,9 @@ pub(crate) fn spawn_usage_cleanup_worker(app: AppState) -> Option<tokio::task::J
             let data = app.data;
             let mut deferred_since = None;
             loop {
+                if let Err(err) = data.precreate_usage_partitions().await {
+                    log_maintenance_worker_failure("usage_partition_precreation", "tick", &err);
+                }
                 tokio::time::sleep(duration_until_next_daily_run(
                     Utc::now(),
                     timezone,

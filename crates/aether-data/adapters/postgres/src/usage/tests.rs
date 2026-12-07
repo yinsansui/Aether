@@ -30,6 +30,223 @@ fn normalize_newlines(value: &str) -> String {
     value.replace("\r\n", "\n")
 }
 
+#[tokio::test]
+#[ignore = "requires an isolated PostgreSQL database in AETHER_TEST_DATABASE_URL"]
+async fn live_stage_a_usage_storage_projects_the_lifecycle() {
+    use aether_data_contracts::repository::settlement::{
+        SettlementWriteRepository, UsageSettlementInput,
+    };
+
+    let pool = sqlx::PgPool::connect(&std::env::var("AETHER_TEST_DATABASE_URL").unwrap())
+        .await
+        .unwrap();
+    crate::run_migrations(&pool).await.unwrap();
+    let usage = SqlxUsageReadRepository::new(pool.clone());
+    let settlement = crate::SqlxSettlementRepository::new(pool.clone());
+    let prefix = uuid::Uuid::new_v4();
+    let pending_id = format!("{prefix}-pending");
+    let stale_id = format!("{prefix}-stale");
+    let rolled_back_id = uuid::Uuid::new_v4().to_string();
+    let rolled_back_at = Utc.with_ymd_and_hms(1972, 1, 3, 0, 0, 0).unwrap();
+    // The second write must recreate the partition rolled back by the first write.
+    for _ in 0..2 {
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query(
+            "INSERT INTO usage (id, request_id, provider_name, model, created_at)
+             VALUES ($1, $1, 'Stage A', 'test', $2)",
+        )
+        .bind(&rolled_back_id)
+        .bind(rolled_back_at)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        super::storage::sync_usage_storage(
+            &mut tx,
+            &pool,
+            &[(rolled_back_id.as_str(), rolled_back_at)],
+            super::storage::SyncUsageStorageScope::FactsOnly,
+        )
+        .await
+        .unwrap();
+        tx.rollback().await.unwrap();
+    }
+    // Sunday/Monday UTC boundary, deliberately outside the precreated window.
+    let sunday = 978_307_199;
+    let monday = sunday + 1;
+    let event = |id: &str, time, terminal| {
+        fast_clear_usage_record(
+            id,
+            "Stage A",
+            time,
+            terminal,
+            UsageBodyCaptureState::None,
+            None,
+        )
+    };
+    let audit_version = |request_id: String| {
+        let pool = &pool;
+        async move {
+            sqlx::query_as::<_, (String, chrono::DateTime<Utc>)>(
+                "SELECT ctid::text, updated_at FROM usage_audit_payloads WHERE request_id = $1",
+            )
+            .bind(request_id)
+            .fetch_optional(pool)
+            .await
+            .unwrap()
+        }
+    };
+
+    usage
+        .upsert_pending_many(vec![
+            event(&pending_id, monday, false),
+            event(&stale_id, sunday, false),
+        ])
+        .await
+        .unwrap();
+    let pending_facts: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM usage_facts WHERE request_id = ANY($1) AND status = 'pending'",
+    )
+    .bind([pending_id.as_str(), stale_id.as_str()].as_slice())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(pending_facts, 2);
+    assert!(audit_version(pending_id.clone()).await.is_none());
+    assert!(audit_version(stale_id.clone()).await.is_none());
+
+    usage
+        .upsert_first_byte(first_byte_usage_record(
+            &pending_id,
+            "Stage A",
+            monday,
+            None,
+        ))
+        .await
+        .unwrap();
+    usage
+        .upsert_first_byte_many(vec![first_byte_usage_record(
+            &stale_id, "Stage A", sunday, None,
+        )])
+        .await
+        .unwrap();
+    let streaming: Vec<(String, String, Option<i32>)> = sqlx::query_as(
+        "SELECT tableoid::regclass::text, status, first_byte_time_ms
+         FROM usage_facts WHERE request_id = ANY($1) ORDER BY created_at",
+    )
+    .bind([&stale_id, &pending_id].map(String::as_str).as_slice())
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(streaming.len(), 2);
+    assert!(streaming[0].0.ends_with("20001225"));
+    assert!(streaming[1].0.ends_with("20010101"));
+    assert!(streaming
+        .iter()
+        .all(|row| row.1 == "streaming" && row.2 == Some(12)));
+    assert!(audit_version(pending_id.clone()).await.is_none());
+    assert!(audit_version(stale_id.clone()).await.is_none());
+
+    let mut terminal = event(&pending_id, monday + 1, true);
+    terminal.request_metadata = Some(json!({
+        "client_session_affinity": {"client_family": "codex"},
+        "websocket_mode": true,
+        "request_path": "/v1/responses",
+        "usage_available": true,
+        "trace_id": "stage-a",
+        "billing_snapshot": {"schema_version": "legacy"},
+        "settlement_snapshot": {"schema_version": "v1"},
+        "billing_dimensions": {"input_tokens": 7, "output_tokens": 3}
+    }));
+    usage.upsert(terminal).await.unwrap();
+    assert!(audit_version(pending_id.clone()).await.is_some());
+    // Model a pre-Stage A legacy value. New usage events sanitize free-form errors.
+    sqlx::query("UPDATE usage SET error_message = $2 WHERE request_id = $1")
+        .bind(&pending_id)
+        .bind("\u{754c}".repeat(700))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let result = settlement
+        .settle_usage(UsageSettlementInput {
+            request_id: pending_id.clone(),
+            user_id: None,
+            api_key_id: None,
+            api_key_is_standalone: false,
+            provider_id: None,
+            status: "completed".into(),
+            billing_status: "pending".into(),
+            total_cost_usd: 0.0,
+            actual_total_cost_usd: 0.0,
+            finalized_at_unix_secs: Some(monday + 2),
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.billing_status, "settled");
+    let projected = sqlx::query(
+        "SELECT f.billing_status, f.client_family, f.websocket_mode, f.usage_available,
+                f.total_tokens, length(f.error_message) AS error_len,
+                length(u.error_message) AS legacy_error_len,
+                a.request_metadata_ext, a.settlement_snapshot, a.billing_dimensions
+         FROM usage_facts f
+         JOIN usage_audit_payloads a USING (created_at, request_id)
+         JOIN usage u ON u.request_id = f.request_id
+         WHERE f.request_id = $1 AND f.created_at = u.created_at",
+    )
+    .bind(&pending_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(projected.get::<String, _>("billing_status"), "settled");
+    assert_eq!(projected.get::<String, _>("client_family"), "codex");
+    assert!(projected.get::<bool, _>("websocket_mode"));
+    assert!(projected.get::<bool, _>("usage_available"));
+    assert_eq!(projected.get::<i64, _>("total_tokens"), 10);
+    assert_eq!(projected.get::<i32, _>("error_len"), 512);
+    assert_eq!(projected.get::<i32, _>("legacy_error_len"), 700);
+    let metadata: serde_json::Value = projected.get("request_metadata_ext");
+    assert_eq!(metadata["trace_id"], "stage-a");
+    for key in [
+        "settlement_snapshot",
+        "billing_snapshot",
+        "billing_dimensions",
+    ] {
+        assert!(metadata.get(key).is_none());
+    }
+    assert_eq!(
+        projected.get::<serde_json::Value, _>("settlement_snapshot")["schema_version"],
+        "v1"
+    );
+    assert_eq!(
+        projected.get::<serde_json::Value, _>("billing_dimensions")["input_tokens"],
+        7
+    );
+    let audit_before = audit_version(pending_id.clone()).await.unwrap();
+    sqlx::query(include_str!("queries/sync_usage_storage.sql"))
+        .bind([pending_id.as_str()].as_slice())
+        .bind(true)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        audit_version(pending_id.clone()).await.unwrap(),
+        audit_before
+    );
+
+    usage
+        .cleanup_stale_pending_requests(monday, monday + 3, 1, 64)
+        .await
+        .unwrap();
+    let stale: (String, String) =
+        sqlx::query_as("SELECT status, billing_status FROM usage_facts WHERE request_id = $1")
+            .bind(&stale_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(stale, ("failed".into(), "void".into()));
+    assert!(audit_version(stale_id).await.is_some());
+}
+
 fn fast_clear_usage_record(
     request_id: &str,
     provider_name: &str,
@@ -4270,6 +4487,7 @@ fn first_byte_provider_counter_transitions_cover_key_changes_and_same_key_noops(
         super::InsertedPendingUsage {
             request_id: request_id.to_string(),
             provider_api_key_id: key_id.map(ToOwned::to_owned),
+            created_at: Utc.timestamp_opt(created_at_unix_secs as i64, 0).unwrap(),
             created_at_unix_secs,
         }
     };

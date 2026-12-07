@@ -1582,6 +1582,18 @@ fn pending_migrations_from_applied_skips_versions_already_applied() {
             20261124000100,
             20261125000000,
             20261203000000,
+            20261207000000,
+            20261207000001,
+            20261207000002,
+            20261207000003,
+            20261207000006,
+            20261207000007,
+            20261207000008,
+            20261207000009,
+            20261207000011,
+            20261207000012,
+            20261207000014,
+            20261207000015,
         ]
     );
 }
@@ -1648,6 +1660,9 @@ async fn postgres_migrations_create_core_config_tables_when_url_is_set() {
         "proxy_nodes",
         "usage",
         "usage_settlement_snapshots",
+        "usage_facts",
+        "usage_audit_payloads",
+        "usage_storage_migration_state",
         "wallets",
         "wallet_transactions",
         "wallet_daily_usage_ledgers",
@@ -1670,6 +1685,64 @@ WHERE table_schema = 'public'
         .await
         .expect("postgres information_schema query should succeed");
         assert_eq!(exists, 1, "missing postgres table {table_name}");
+    }
+
+    for (parent, prefix) in [
+        ("usage_facts", "usage_facts_"),
+        ("usage_audit_payloads", "usage_audit_payloads_"),
+    ] {
+        let weeks_covered: i64 = query_scalar(
+            r#"
+SELECT count(*)
+FROM generate_series(
+    date_trunc('week', now() AT TIME ZONE 'UTC'),
+    date_trunc('week', now() AT TIME ZONE 'UTC') + interval '21 days',
+    interval '7 days'
+) AS weeks(week_start)
+JOIN pg_inherits
+  ON inhparent = to_regclass('public.' || $1)
+ AND inhrelid = to_regclass('public.' || $2 || to_char(week_start, 'YYYYMMDD'))
+"#,
+        )
+        .bind(parent)
+        .bind(prefix)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(weeks_covered, 4, "{parent} should have four UTC weeks");
+    }
+    for migration in POSTGRES_MIGRATOR
+        .iter()
+        .filter(|migration| (20261207000001..=20261207000015).contains(&migration.version))
+    {
+        let index = migration
+            .sql
+            .trim()
+            .trim_start_matches("-- no-transaction")
+            .trim()
+            .strip_prefix("DROP INDEX CONCURRENTLY IF EXISTS ")
+            .unwrap()
+            .trim_end_matches(';');
+        let remains: bool = query_scalar("SELECT to_regclass($1) IS NOT NULL")
+            .bind(index)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(!remains, "{index} should have been dropped");
+    }
+    for index in [
+        "public.usage_pkey",
+        "public.idx_usage_provider_key",
+        "public.ix_usage_provider_api_key_id",
+        "public.ix_usage_wallet_id",
+        "public.ix_usage_settlement_snapshots_wallet_id",
+    ] {
+        let remains: bool = query_scalar("SELECT to_regclass($1) IS NOT NULL")
+            .bind(index)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(remains, "{index} should remain");
     }
 
     let total_adjusted_exists: i64 = query_scalar(
@@ -1901,6 +1974,9 @@ async fn prepare_database_for_startup_bootstraps_clean_database() {
     assert!(table_exists(&pool, "usage")
         .await
         .expect("usage lookup should succeed"));
+    assert!(table_exists(&pool, "idx_usage_provider_key")
+        .await
+        .expect("usage provider-key index lookup should succeed"));
     assert!(column_exists(&pool, "api_keys", "total_tokens")
         .await
         .expect("api_keys.total_tokens lookup should succeed"));

@@ -364,6 +364,7 @@ RETURNING
   NULL::varchar AS settlement_billing_pricing_source,
   NULL::varchar AS settlement_billing_rule_id,
   NULL::varchar AS settlement_billing_rule_version,
+  created_at,
   CAST(EXTRACT(EPOCH FROM created_at) AS BIGINT) AS created_at_unix_ms,
   GREATEST(
     COALESCE(NULLIF(updated_at_unix_secs, 0), 0),

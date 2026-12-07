@@ -615,11 +615,27 @@ WHERE provider_id IS NOT NULL
             purge_postgres_non_admin_users(tx, summary).await?;
         }
         AdminSystemPurgeTarget::Usage => {
+            if pg_table_exists(tx, "usage").await? {
+                // Hold off usage writes until both the source and its projections are cleared.
+                sqlx::query("LOCK TABLE public.usage IN EXCLUSIVE MODE")
+                    .execute(&mut **tx)
+                    .await
+                    .map_postgres_err()?;
+            }
             pg_delete_table(tx, "request_candidates", summary).await?;
             for table in ADMIN_USAGE_CHILD_TABLES {
                 pg_delete_table(tx, table, summary).await?;
             }
             pg_delete_table(tx, "usage", summary).await?;
+            // Projection rows represent the same usage and must not change the purge counts.
+            for table in ["usage_facts", "usage_audit_payloads"] {
+                if pg_table_exists(tx, table).await? {
+                    sqlx::query(&format!("DELETE FROM public.{table}"))
+                        .execute(&mut **tx)
+                        .await
+                        .map_postgres_err()?;
+                }
+            }
             pg_execute_if_table(
                 tx,
                 "api_keys",
@@ -1453,6 +1469,56 @@ pub(super) fn map_admin_system_stats(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    #[ignore = "requires a disposable PostgreSQL database in AETHER_TEST_POSTGRES_URL"]
+    async fn live_usage_purge_clears_projections_without_counting_them() {
+        use super::*;
+
+        let url = std::env::var("AETHER_TEST_POSTGRES_URL").unwrap();
+        let pool = sqlx::PgPool::connect(&url).await.unwrap();
+        crate::lifecycle::migrate::run_migrations(&pool)
+            .await
+            .unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query(
+            "INSERT INTO public.usage (id, request_id, provider_name, model)
+             VALUES ('purge-test', 'purge-test', 'test', 'test')",
+        )
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query(include_str!(
+            "../../../../adapters/postgres/src/usage/queries/sync_usage_storage.sql"
+        ))
+        .bind(&["purge-test"])
+        .bind(true)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO public.usage_audit_payloads (created_at, request_id, updated_at)
+             VALUES (now(), 'orphan-purge-test', now())",
+        )
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+
+        let mut summary = AdminSystemPurgeSummary::default();
+        purge_postgres_admin_system_data(&mut tx, AdminSystemPurgeTarget::Usage, &mut summary)
+            .await
+            .unwrap();
+        assert_eq!(summary.affected.get("usage"), Some(&1));
+        assert_eq!(summary.total(), 1);
+        for table in ["usage", "usage_facts", "usage_audit_payloads"] {
+            let rows: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM public.{table}"))
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+            assert_eq!(rows, 0, "{table} should be empty");
+        }
+        tx.rollback().await.unwrap();
+    }
+
     /// Guards the admin system snapshot round-trip: the `stats_user_daily` and
     /// `stats_daily_api_key` payloads must carry `actual_total_cost`, and a snapshot written before
     /// the field existed must rebuild the billed amount from the usage facts instead of storing 0.

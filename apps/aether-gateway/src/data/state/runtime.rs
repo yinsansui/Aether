@@ -178,6 +178,13 @@ impl GatewayDataState {
         }
     }
 
+    pub(crate) async fn precreate_usage_partitions(&self) -> Result<(), DataLayerError> {
+        match &self.backends {
+            Some(backends) => backends.precreate_usage_partitions().await,
+            None => Ok(()),
+        }
+    }
+
     pub(crate) async fn run_database_migrations(
         &self,
     ) -> Result<bool, sqlx::migrate::MigrateError> {

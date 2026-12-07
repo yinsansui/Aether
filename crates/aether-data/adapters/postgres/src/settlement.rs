@@ -1,5 +1,6 @@
 use async_trait::async_trait;
-use sqlx::{PgPool, Row};
+use chrono::{DateTime, Utc};
+use sqlx::{PgConnection, PgPool, Row};
 
 use aether_data_contracts::repository::settlement::{
     finite_wallet_available_usd, plan_finite_wallet_debit, settlement_billable_cost_usd,
@@ -13,11 +14,13 @@ use aether_data_contracts::repository::settlement::{
 use aether_data_contracts::DataLayerError;
 
 use crate::error::SqlxResultExt;
+use crate::usage::storage::{ensure_current_usage_week, sync_usage_storage, SyncUsageStorageScope};
 use crate::PostgresTransactionRunner;
 
 const FIND_USAGE_FOR_SETTLEMENT_SQL: &str = r#"
 SELECT
   usage_record.request_id,
+  usage_record.created_at,
   COALESCE(usage_settlement_snapshots.wallet_id, usage_record.wallet_id) AS wallet_id,
   COALESCE(usage_settlement_snapshots.billing_status, usage_record.billing_status) AS billing_status,
   COALESCE(
@@ -328,13 +331,13 @@ fn settlement_from_row(
     })
 }
 
-async fn sync_usage_settlement_snapshot<'e, E>(
-    executor: E,
+async fn sync_usage_settlement_snapshot(
+    connection: &mut PgConnection,
+    pool: &PgPool,
     settlement: &StoredUsageSettlement,
-) -> Result<(), DataLayerError>
-where
-    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
-{
+    created_at: DateTime<Utc>,
+    finalized_at: i64,
+) -> Result<(), DataLayerError> {
     sqlx::query(UPSERT_USAGE_SETTLEMENT_SNAPSHOT_SQL)
         .bind(&settlement.request_id)
         .bind(&settlement.billing_status)
@@ -347,10 +350,23 @@ where
         .bind(settlement.wallet_gift_balance_after)
         .bind(settlement.provider_monthly_used_usd)
         .bind(settlement.finalized_at_unix_secs.map(|value| value as f64))
-        .execute(executor)
+        .execute(&mut *connection)
         .await
         .map_postgres_err()?;
-    Ok(())
+    sqlx::query(FINALIZE_USAGE_BILLING_SQL)
+        .bind(&settlement.request_id)
+        .bind(&settlement.billing_status)
+        .bind(finalized_at)
+        .execute(&mut *connection)
+        .await
+        .map_postgres_err()?;
+    sync_usage_storage(
+        connection,
+        pool,
+        &[(settlement.request_id.as_str(), created_at)],
+        SyncUsageStorageScope::Full,
+    )
+    .await
 }
 
 async fn enqueue_provider_monthly_usage_delta<'e, E>(
@@ -1095,6 +1111,8 @@ WHERE retain_until <= TO_TIMESTAMP($1::double precision)
         input: UsageSettlementInput,
     ) -> Result<Option<StoredUsageSettlement>, DataLayerError> {
         input.validate()?;
+        let pool = self.tx_runner.pool().clone();
+        ensure_current_usage_week(&pool).await?;
         self.tx_runner
             .run_read_write(|tx| {
                 Box::pin(async move {
@@ -1116,6 +1134,7 @@ WHERE retain_until <= TO_TIMESTAMP($1::double precision)
                     ) {
                         return settlement_from_row(&usage_row).map(Some);
                     }
+                    let created_at = usage_row.try_get("created_at").map_postgres_err()?;
 
                     let mut final_billing_status =
                         settlement_billing_status_for_usage_status(&input.status).to_string();
@@ -1294,14 +1313,14 @@ LIMIT 1
                             billable_cost_usd
                         };
                         if final_billing_status != "settled" {
-                            sync_usage_settlement_snapshot(&mut **tx, &settlement).await?;
-                            sqlx::query(FINALIZE_USAGE_BILLING_SQL)
-                                .bind(&input.request_id)
-                                .bind(&final_billing_status)
-                                .bind(finalized_at)
-                                .execute(&mut **tx)
-                                .await
-                                .map_postgres_err()?;
+                            sync_usage_settlement_snapshot(
+                                tx,
+                                &pool,
+                                &settlement,
+                                created_at,
+                                finalized_at,
+                            )
+                            .await?;
                             return Ok(Some(settlement));
                         }
 
@@ -1371,14 +1390,14 @@ WHERE id = $1
                         }
 
                         if final_billing_status != "settled" {
-                            sync_usage_settlement_snapshot(&mut **tx, &settlement).await?;
-                            sqlx::query(FINALIZE_USAGE_BILLING_SQL)
-                                .bind(&input.request_id)
-                                .bind(&final_billing_status)
-                                .bind(finalized_at)
-                                .execute(&mut **tx)
-                                .await
-                                .map_postgres_err()?;
+                            sync_usage_settlement_snapshot(
+                                tx,
+                                &pool,
+                                &settlement,
+                                created_at,
+                                finalized_at,
+                            )
+                            .await?;
                             return Ok(Some(settlement));
                         }
 
@@ -1397,14 +1416,14 @@ WHERE id = $1
                         }
                     }
 
-                    sync_usage_settlement_snapshot(&mut **tx, &settlement).await?;
-                    sqlx::query(FINALIZE_USAGE_BILLING_SQL)
-                        .bind(&input.request_id)
-                        .bind(&final_billing_status)
-                        .bind(finalized_at)
-                        .execute(&mut **tx)
-                        .await
-                        .map_postgres_err()?;
+                    sync_usage_settlement_snapshot(
+                        tx,
+                        &pool,
+                        &settlement,
+                        created_at,
+                        finalized_at,
+                    )
+                    .await?;
 
                     Ok(Some(settlement))
                 })

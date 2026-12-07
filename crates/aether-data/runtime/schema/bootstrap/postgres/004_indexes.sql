@@ -502,14 +502,6 @@ CREATE INDEX IF NOT EXISTS idx_stats_user_daily_user_date ON public.stats_user_d
 
 
 --
--- Name: idx_usage_api_family; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX IF NOT EXISTS idx_usage_api_family ON public.usage USING btree (api_family);
-
-
-
---
 -- Name: idx_usage_apikey_created; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -569,42 +561,10 @@ WHERE (
 
 
 --
--- Name: idx_usage_billing_finalized_wallet; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX IF NOT EXISTS idx_usage_billing_finalized_wallet ON public.usage USING btree (billing_status, finalized_at, wallet_id);
-
-
-
---
--- Name: idx_usage_billing_status; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX IF NOT EXISTS idx_usage_billing_status ON public.usage USING btree (billing_status);
-
-
-
---
--- Name: idx_usage_endpoint_kind; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX IF NOT EXISTS idx_usage_endpoint_kind ON public.usage USING btree (endpoint_kind);
-
-
-
---
 -- Name: idx_usage_error_category; Type: INDEX; Schema: public; Owner: -
 --
 
 CREATE INDEX IF NOT EXISTS idx_usage_error_category ON public.usage USING btree (error_category);
-
-
-
---
--- Name: idx_usage_family_kind; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX IF NOT EXISTS idx_usage_family_kind ON public.usage USING btree (api_family, endpoint_kind);
 
 
 
@@ -653,14 +613,6 @@ CREATE INDEX IF NOT EXISTS idx_usage_status_user_created ON public.usage USING b
 --
 
 CREATE INDEX IF NOT EXISTS idx_usage_user_created ON public.usage USING btree (user_id, created_at);
-
-
-
---
--- Name: idx_usage_wallet_finalized; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX IF NOT EXISTS idx_usage_wallet_finalized ON public.usage USING btree (wallet_id, finalized_at);
 
 
 
@@ -1353,26 +1305,10 @@ CREATE INDEX IF NOT EXISTS ix_usage_created_at ON public.usage USING btree (crea
 
 
 --
--- Name: ix_usage_id; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX IF NOT EXISTS ix_usage_id ON public.usage USING btree (id);
-
-
-
---
 -- Name: ix_usage_provider_api_key_id; Type: INDEX; Schema: public; Owner: -
 --
 
 CREATE INDEX IF NOT EXISTS ix_usage_provider_api_key_id ON public.usage USING btree (provider_api_key_id);
-
-
-
---
--- Name: ix_usage_provider_endpoint_id; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX IF NOT EXISTS ix_usage_provider_endpoint_id ON public.usage USING btree (provider_endpoint_id);
 
 
 

@@ -106,10 +106,6 @@ CREATE TABLE IF NOT EXISTS public.usage_settlement_snapshots (
 CREATE INDEX IF NOT EXISTS ix_usage_settlement_snapshots_wallet_id
     ON public.usage_settlement_snapshots USING btree (wallet_id);
 
-CREATE INDEX IF NOT EXISTS ix_usage_settlement_snapshots_billing_status
-    ON public.usage_settlement_snapshots USING btree (billing_status);
-
-
 ALTER TABLE IF EXISTS public.usage_settlement_snapshots
     ADD COLUMN IF NOT EXISTS billing_snapshot_schema_version character varying(20),
     ADD COLUMN IF NOT EXISTS billing_snapshot_status character varying(20),
@@ -138,12 +134,6 @@ ALTER TABLE IF EXISTS public.usage_settlement_snapshots
     ADD COLUMN IF NOT EXISTS billing_pricing_source character varying(50),
     ADD COLUMN IF NOT EXISTS billing_rule_id character varying(100),
     ADD COLUMN IF NOT EXISTS billing_rule_version character varying(50);
-
-CREATE INDEX IF NOT EXISTS ix_usage_settlement_snapshots_schema_version
-    ON public.usage_settlement_snapshots USING btree (settlement_snapshot_schema_version);
-
-CREATE INDEX IF NOT EXISTS ix_usage_settlement_snapshots_pricing_source
-    ON public.usage_settlement_snapshots USING btree (billing_pricing_source);
 
 CREATE TABLE IF NOT EXISTS public.usage_cost_reservations (
     request_id character varying(128) NOT NULL,

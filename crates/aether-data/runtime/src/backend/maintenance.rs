@@ -42,6 +42,14 @@ pub(super) fn maintenance_identifier(value: &str) -> Result<&str, DataLayerError
 }
 
 impl DataBackends {
+    pub async fn precreate_usage_partitions(&self) -> Result<(), DataLayerError> {
+        #[cfg(feature = "postgres")]
+        if let Some(backend) = self.postgres() {
+            crate::driver::postgres::precreate_usage_partitions(backend.pool()).await?;
+        }
+        Ok(())
+    }
+
     pub fn has_database_maintenance_backend(&self) -> bool {
         self.sql_backend().is_some()
     }

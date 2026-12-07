@@ -434,6 +434,39 @@ mod tests {
     }
 
     #[test]
+    fn usage_index_pruning_migrations_drop_one_index_per_command() {
+        let migrations: Vec<_> = POSTGRES_MIGRATOR
+            .iter()
+            .filter(|migration| (20261207000001..=20261207000015).contains(&migration.version))
+            .collect();
+        assert_eq!(
+            migrations
+                .iter()
+                .map(|migration| migration.version)
+                .collect::<Vec<_>>(),
+            [
+                20261207000001,
+                20261207000002,
+                20261207000003,
+                20261207000006,
+                20261207000007,
+                20261207000008,
+                20261207000009,
+                20261207000011,
+                20261207000012,
+                20261207000014,
+                20261207000015,
+            ]
+        );
+        for migration in migrations {
+            assert!(migration.no_tx);
+            let sql = migration.sql.trim_start_matches("-- no-transaction").trim();
+            assert!(sql.starts_with("DROP INDEX CONCURRENTLY IF EXISTS public."));
+            assert_eq!(sql.matches(';').count(), 1);
+        }
+    }
+
+    #[test]
     fn tunnel_generation_backfill_does_not_require_pgcrypto() {
         let migration = POSTGRES_MIGRATOR
             .iter()

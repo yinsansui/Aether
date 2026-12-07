@@ -17,14 +17,30 @@ use crate::{error::postgres_error, DataLayerError, PostgresPool};
 const DELETE_OLD_USAGE_RECORDS_SQL: &str = r#"
 WITH doomed AS (
     SELECT id
-    FROM usage
+    FROM public.usage
     WHERE created_at < $1
     ORDER BY created_at ASC, id ASC
     LIMIT $2
 )
-DELETE FROM usage AS usage_rows
+DELETE FROM public.usage AS usage_rows
 USING doomed
 WHERE usage_rows.id = doomed.id
+RETURNING usage_rows.created_at, usage_rows.request_id
+"#;
+const DELETE_OLD_USAGE_PROJECTIONS_SQL: &str = r#"
+WITH doomed AS (
+    SELECT created_at, request_id
+    FROM unnest($1::timestamptz[], $2::text[]) AS keys(created_at, request_id)
+), deleted_facts AS (
+    DELETE FROM public.usage_facts AS facts
+    USING doomed
+    WHERE (facts.created_at, facts.request_id) = (doomed.created_at, doomed.request_id)
+      AND facts.created_at >= $3 AND facts.created_at <= $4
+)
+DELETE FROM public.usage_audit_payloads AS payloads
+USING doomed
+WHERE (payloads.created_at, payloads.request_id) = (doomed.created_at, doomed.request_id)
+  AND payloads.created_at >= $3 AND payloads.created_at <= $4
 "#;
 const SELECT_USAGE_LEGACY_BODY_REF_METADATA_BATCH_SQL: &str = r#"
 SELECT id, request_id, request_metadata
@@ -983,14 +999,29 @@ async fn delete_old_usage_records(
 ) -> Result<usize, DataLayerError> {
     let mut total_deleted = 0usize;
     loop {
-        let deleted = sqlx::query(DELETE_OLD_USAGE_RECORDS_SQL)
+        let mut tx = pool.begin().await.map_err(postgres_error)?;
+        let deleted: Vec<(DateTime<Utc>, String)> = sqlx::query_as(DELETE_OLD_USAGE_RECORDS_SQL)
             .bind(cutoff_time)
             .bind(i64::try_from(batch_size).unwrap_or(i64::MAX))
-            .execute(pool)
+            .fetch_all(&mut *tx)
             .await
-            .map_err(postgres_error)?
-            .rows_affected();
-        let deleted = usize::try_from(deleted).unwrap_or(usize::MAX);
+            .map_err(postgres_error)?;
+        let (created_at, request_ids): (Vec<_>, Vec<_>) = deleted.into_iter().unzip();
+        if let (Some(min_created_at), Some(max_created_at)) =
+            (created_at.iter().min(), created_at.iter().max())
+        {
+            // A fresh statement snapshot sees projections committed by writers the delete waited for.
+            sqlx::query(DELETE_OLD_USAGE_PROJECTIONS_SQL)
+                .bind(&created_at)
+                .bind(&request_ids)
+                .bind(min_created_at)
+                .bind(max_created_at)
+                .execute(&mut *tx)
+                .await
+                .map_err(postgres_error)?;
+        }
+        tx.commit().await.map_err(postgres_error)?;
+        let deleted = created_at.len();
         total_deleted += deleted;
         if deleted < batch_size {
             break;
@@ -1516,6 +1547,99 @@ mod tests {
         assert!(!selection.contains("usage_body_blobs"));
         assert!(!selection.contains("usage_http_audits"));
         assert!(super::SELECT_USAGE_BODY_COMPRESSION_ROW_SQL.contains("FOR UPDATE"));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an isolated PostgreSQL database in AETHER_TEST_DATABASE_URL"]
+    async fn live_record_retention_deletes_matching_usage_projections() {
+        let pool = sqlx::PgPool::connect(&std::env::var("AETHER_TEST_DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+        crate::run_migrations(&pool).await.unwrap();
+
+        let now = chrono::Utc::now();
+        let old = now - chrono::Duration::days(30);
+        let ids: Vec<_> = (0..3).map(|_| uuid::Uuid::new_v4().to_string()).collect();
+        for (id, created_at) in ids.iter().zip([old, old, now]) {
+            sqlx::query(
+                "INSERT INTO public.usage (id, request_id, provider_name, model, created_at)
+                 VALUES ($1, $1, 'test', 'test', $2)",
+            )
+            .bind(id)
+            .bind(created_at)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        sqlx::query("SELECT public.ensure_usage_partition_for_timestamp($1)")
+            .bind(old)
+            .execute(&pool)
+            .await
+            .unwrap();
+        // Seed both projections directly so the test can run with dual-write disabled.
+        sqlx::query(include_str!("queries/sync_usage_storage.sql"))
+            .bind(&ids)
+            .bind(true)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO public.usage_audit_payloads (created_at, request_id, updated_at)
+             VALUES ($1, $2, $1)",
+        )
+        .bind(now)
+        .bind(&ids[0])
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let summary = super::SqlxUsageReadRepository::new(pool.clone())
+            .cleanup_usage(
+                &super::UsageCleanupWindow {
+                    detail_cutoff: now,
+                    compressed_cutoff: now,
+                    header_cutoff: now,
+                    log_cutoff: now - chrono::Duration::days(1),
+                },
+                1,
+                false,
+                super::UsageCleanupTargets {
+                    detail_body: false,
+                    compressed_body: false,
+                    headers: false,
+                    records: true,
+                    expired_keys: false,
+                },
+                super::UsageCleanupExecutionMode::Policy,
+            )
+            .await
+            .unwrap();
+        assert_eq!(summary.records_deleted, 2);
+
+        for table in ["usage", "usage_facts", "usage_audit_payloads"] {
+            let query = format!("SELECT request_id FROM public.{table} WHERE request_id = ANY($1)");
+            let remaining: Vec<String> = sqlx::query_scalar(&query)
+                .bind(&ids)
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+            assert!(remaining.contains(&ids[2]), "{table} lost the recent row");
+            assert_eq!(
+                remaining.len(),
+                if table == "usage_audit_payloads" {
+                    2
+                } else {
+                    1
+                },
+                "{table}: {remaining:?}"
+            );
+            if table == "usage_audit_payloads" {
+                assert!(
+                    remaining.contains(&ids[0]),
+                    "same request at another timestamp"
+                );
+            }
+        }
     }
 
     #[tokio::test]

@@ -221,6 +221,15 @@ async fn postgres_policy_null_migration_repairs_legacy_upgrade_before_auth_reads
             .await
             .expect("previous PostgreSQL migrations should apply");
     }
+    // The current auth reader projects display_name even when checking legacy policies.
+    let display_name_migration = POSTGRES_MIGRATOR
+        .iter()
+        .find(|migration| migration.version == 20261008090000)
+        .expect("user display-name migration should be embedded");
+    connection
+        .apply(display_name_migration)
+        .await
+        .expect("legacy fixture should support the current auth reader");
     drop(connection);
 
     let pool = PgPool::connect(server.database_url())

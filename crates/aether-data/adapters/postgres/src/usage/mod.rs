@@ -58,6 +58,8 @@ use aether_data_contracts::repository::usage::{
 use aether_data_contracts::DataLayerError;
 
 pub mod cleanup;
+pub(crate) mod storage;
+use storage::SyncUsageStorageScope;
 
 // Legacy inline body columns on public.usage are deprecated. Keep the threshold at zero so
 // newly captured bodies always spill to usage_body_blobs and resolve through usage_http_audits.
@@ -1486,6 +1488,7 @@ const FIND_USAGE_PROVIDER_CONTRIBUTIONS_SQL: &str = r#"
 SELECT
   u.request_id,
   u.provider_api_key_id,
+  u.created_at,
   CAST(EXTRACT(EPOCH FROM u.created_at) AS BIGINT) AS created_at_unix_secs
 FROM "usage" AS u
 WHERE u.request_id = ANY($1)
@@ -2065,6 +2068,7 @@ INSERT INTO "usage" (
 const SELECT_STALE_PENDING_USAGE_BATCH_SQL: &str = r#"
 SELECT
   usage.request_id,
+  usage.created_at,
   COALESCE(usage_settlement_snapshots.billing_status, usage.billing_status) AS billing_status
 FROM usage
 LEFT JOIN usage_settlement_snapshots
@@ -2215,6 +2219,7 @@ struct PreparedPendingUsage {
 struct InsertedPendingUsage {
     request_id: String,
     provider_api_key_id: Option<String>,
+    created_at: DateTime<Utc>,
     created_at_unix_secs: u64,
 }
 
@@ -8612,7 +8617,18 @@ ORDER BY api_key_id ASC
         &self,
         usage: UpsertUsageRecord,
     ) -> Result<StoredRequestUsageAudit, DataLayerError> {
+        self.upsert_with_storage_scope(usage, SyncUsageStorageScope::Full)
+            .await
+    }
+
+    async fn upsert_with_storage_scope(
+        &self,
+        usage: UpsertUsageRecord,
+        scope: SyncUsageStorageScope,
+    ) -> Result<StoredRequestUsageAudit, DataLayerError> {
         usage.validate()?;
+        let pool = self.pool.clone();
+        storage::ensure_current_usage_week(&pool).await?;
         // `usage` is the sanitized accounting projection; prepare the auxiliary capture and
         // snapshots from the original event so typed `none` markers can clear prior facts.
         let capture_usage = usage.clone();
@@ -8725,7 +8741,7 @@ ORDER BY api_key_id ASC
                         );
                         request_metadata_json = json_bind_text(request_metadata_value.as_ref())?;
                     }
-                    let _row = sqlx::query(UPSERT_SQL)
+                    let row = sqlx::query(UPSERT_SQL)
                         .bind(Uuid::new_v4().to_string())
                         .bind(&usage.request_id)
                         .bind(&usage.user_id)
@@ -8811,6 +8827,7 @@ ORDER BY api_key_id ASC
                         .fetch_one(&mut **tx)
                         .await
                         .map_postgres_err()?;
+                    let created_at = row.try_get("created_at").map_postgres_err()?;
                     if capture_update_allowed {
                         sync_usage_body_blob_storage(
                             &mut **tx,
@@ -9087,6 +9104,13 @@ ORDER BY api_key_id ASC
                         }
                     }
 
+                    storage::sync_usage_storage(
+                        tx,
+                        &pool,
+                        &[(usage.request_id.as_str(), created_at)],
+                        scope,
+                    )
+                    .await?;
                     Ok(stored)
                 }) as BoxFuture<'_, Result<StoredRequestUsageAudit, DataLayerError>>
             })
@@ -9129,8 +9153,9 @@ ORDER BY api_key_id ASC
             }
         }
 
-        let mut inserted_request_ids = BTreeSet::<String>::new();
+        let mut inserted_requests = BTreeMap::new();
         if !batch_rows.is_empty() {
+            storage::ensure_current_usage_week(&self.pool).await?;
             let mut tx = self.pool.begin().await.map_postgres_err()?;
             let request_ids = batch_rows
                 .iter()
@@ -9161,8 +9186,23 @@ ORDER BY api_key_id ASC
                     .await?;
                 Self::insert_pending_usage_counter_deltas_batch(&mut tx, &inserted).await?;
 
-                inserted_request_ids.extend(inserted.into_iter().map(|row| row.request_id));
+                inserted_requests.extend(
+                    inserted
+                        .into_iter()
+                        .map(|row| (row.request_id, row.created_at)),
+                );
             }
+            let inserted_rows = inserted_requests
+                .iter()
+                .map(|(id, &created_at)| (id.as_str(), created_at))
+                .collect::<Vec<_>>();
+            storage::sync_usage_storage(
+                &mut tx,
+                &self.pool,
+                &inserted_rows,
+                SyncUsageStorageScope::FactsOnly,
+            )
+            .await?;
             tx.commit().await.map_postgres_err()?;
         }
 
@@ -9170,13 +9210,14 @@ ORDER BY api_key_id ASC
         // settled and therefore needs every guard in the canonical upsert transaction. Retrying
         // those rare rows here avoids maintaining a second conflict-merge implementation.
         for (sequence, row) in batch_rows {
-            if !inserted_request_ids.contains(&row.usage.request_id) {
+            if !inserted_requests.contains_key(&row.usage.request_id) {
                 fallback_rows.push((sequence, row.usage));
             }
         }
         fallback_rows.sort_by_key(|(sequence, _)| *sequence);
         for (_, usage) in fallback_rows {
-            self.upsert(usage).await?;
+            self.upsert_with_storage_scope(usage, SyncUsageStorageScope::FactsOnly)
+                .await?;
         }
 
         Ok(())
@@ -9297,6 +9338,7 @@ ON CONFLICT (request_id) DO NOTHING
 RETURNING
   request_id,
   provider_api_key_id,
+  created_at,
   CAST(EXTRACT(EPOCH FROM created_at) AS BIGINT) AS created_at_unix_secs
 "#,
         );
@@ -9307,20 +9349,7 @@ RETURNING
             .await
             .map_postgres_err()?;
         rows.into_iter()
-            .map(|row| {
-                let created_at_unix_secs = row
-                    .try_get::<i64, _>("created_at_unix_secs")
-                    .map_postgres_err()?;
-                Ok(InsertedPendingUsage {
-                    request_id: row.try_get("request_id").map_postgres_err()?,
-                    provider_api_key_id: row.try_get("provider_api_key_id").map_postgres_err()?,
-                    created_at_unix_secs: u64::try_from(created_at_unix_secs).map_err(|_| {
-                        DataLayerError::UnexpectedValue(format!(
-                            "pending usage created_at is negative: {created_at_unix_secs}"
-                        ))
-                    })?,
-                })
-            })
+            .map(|row| map_inserted_pending_usage(row, "pending usage"))
             .collect()
     }
 
@@ -9741,6 +9770,7 @@ removed_last_used_at_unix_secs, usage_created_at_unix_secs
             ))
         })?;
 
+        storage::ensure_current_usage_week(&self.pool).await?;
         let mut tx = self.pool.begin().await.map_postgres_err()?;
         let request_ids = vec![usage.request_id.clone()];
         let mut before =
@@ -9782,6 +9812,13 @@ removed_last_used_at_unix_secs, usage_created_at_unix_secs
                 &after,
             )
             .await?;
+            storage::sync_usage_storage(
+                &mut tx,
+                &self.pool,
+                &[(after.request_id.as_str(), after.created_at)],
+                SyncUsageStorageScope::FactsOnly,
+            )
+            .await?;
         }
         tx.commit().await.map_postgres_err()?;
         Ok(())
@@ -9801,6 +9838,7 @@ removed_last_used_at_unix_secs, usage_created_at_unix_secs
         let (batch_rows, mut fallback_rows) = partition_first_byte_usages(usages)?;
 
         if !batch_rows.is_empty() {
+            storage::ensure_current_usage_week(&self.pool).await?;
             let request_ids = batch_rows
                 .iter()
                 .map(|row| row.usage.request_id.clone())
@@ -9828,6 +9866,17 @@ removed_last_used_at_unix_secs, usage_created_at_unix_secs
             let counter_deltas =
                 prepare_first_byte_provider_contribution_transitions(&before, &updated)?;
             insert_usage_counter_deltas_batch_in_tx(&mut tx, &counter_deltas).await?;
+            let updated_rows = updated
+                .iter()
+                .map(|row| (row.request_id.as_str(), row.created_at))
+                .collect::<Vec<_>>();
+            storage::sync_usage_storage(
+                &mut tx,
+                &self.pool,
+                &updated_rows,
+                SyncUsageStorageScope::FactsOnly,
+            )
+            .await?;
             tx.commit().await.map_postgres_err()?;
         }
 
@@ -9967,6 +10016,7 @@ DO UPDATE SET
 RETURNING
   request_id,
   provider_api_key_id,
+  created_at,
   CAST(EXTRACT(EPOCH FROM created_at) AS BIGINT) AS created_at_unix_secs
 "#,
         );
@@ -10291,6 +10341,7 @@ RETURNING
                     Ok(StalePendingUsageRow {
                         request_id: row.try_get("request_id").map_postgres_err()?,
                         billing_status: row.try_get("billing_status").map_postgres_err()?,
+                        created_at: row.try_get("created_at").map_postgres_err()?,
                     })
                 })
                 .collect::<Result<Vec<_>, DataLayerError>>()?;
@@ -10327,7 +10378,7 @@ RETURNING
                 (completed, failed_map)
             };
 
-            for row in stale_rows {
+            for row in &stale_rows {
                 if completed_request_ids.contains(&row.request_id) {
                     sqlx::query(UPDATE_RECOVERED_STALE_USAGE_SQL)
                         .bind(&row.request_id)
@@ -10375,6 +10426,17 @@ RETURNING
                 summary.failed += 1;
             }
 
+            let updated_rows = stale_rows
+                .iter()
+                .map(|row| (row.request_id.as_str(), row.created_at))
+                .collect::<Vec<_>>();
+            storage::sync_usage_storage(
+                &mut tx,
+                &self.pool,
+                &updated_rows,
+                SyncUsageStorageScope::Full,
+            )
+            .await?;
             tx.commit().await.map_postgres_err()?;
         }
 
@@ -10895,6 +10957,7 @@ impl UsageWriteRepository for SqlxUsageReadRepository {
 struct StalePendingUsageRow {
     request_id: String,
     billing_status: String,
+    created_at: DateTime<Utc>,
 }
 
 struct FailedCandidateCleanupInfo {
@@ -10966,22 +11029,8 @@ async fn lock_and_find_usage_provider_contributions_in_tx(
         .map_postgres_err()?;
     let mut contributions = BTreeMap::new();
     for row in rows {
-        let request_id = row.try_get::<String, _>("request_id").map_postgres_err()?;
-        let created_at_unix_secs = row
-            .try_get::<i64, _>("created_at_unix_secs")
-            .map_postgres_err()?;
-        contributions.insert(
-            request_id.clone(),
-            InsertedPendingUsage {
-                request_id,
-                provider_api_key_id: row.try_get("provider_api_key_id").map_postgres_err()?,
-                created_at_unix_secs: u64::try_from(created_at_unix_secs).map_err(|_| {
-                    DataLayerError::UnexpectedValue(format!(
-                        "first-byte existing usage created_at is negative: {created_at_unix_secs}"
-                    ))
-                })?,
-            },
-        );
+        let usage = map_inserted_pending_usage(row, "first-byte existing usage")?;
+        contributions.insert(usage.request_id.clone(), usage);
     }
     Ok(contributions)
 }
@@ -11125,6 +11174,7 @@ fn map_inserted_pending_usage(
     Ok(InsertedPendingUsage {
         request_id: row.try_get("request_id").map_postgres_err()?,
         provider_api_key_id: row.try_get("provider_api_key_id").map_postgres_err()?,
+        created_at: row.try_get("created_at").map_postgres_err()?,
         created_at_unix_secs: u64::try_from(created_at_unix_secs).map_err(|_| {
             DataLayerError::UnexpectedValue(format!(
                 "{context} created_at is negative: {created_at_unix_secs}"
