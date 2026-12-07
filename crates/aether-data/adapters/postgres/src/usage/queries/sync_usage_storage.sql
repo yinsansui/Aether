@@ -1,4 +1,4 @@
--- Use the merged legacy row under its write lock. Token precedence follows
+-- Use the merged legacy row under its row lock. Token precedence follows
 -- usage_billing_facts while monetary values retain their numeric precision.
 WITH projection AS MATERIALIZED (
     SELECT
@@ -115,7 +115,16 @@ WITH projection AS MATERIALIZED (
         statement_timestamp() AS updated_at
     FROM public.usage AS u
     LEFT JOIN public.usage_settlement_snapshots AS s ON s.request_id = u.request_id
-    CROSS JOIN LATERAL (SELECT u.request_metadata::jsonb AS meta) AS metadata
+    CROSS JOIN LATERAL (
+        SELECT CASE
+            WHEN u.request_metadata IS NULL THEN NULL::jsonb
+            WHEN strpos(u.request_metadata::text, $nul$\u0000$nul$) = 0
+                THEN u.request_metadata::jsonb
+            -- Preserve pairs of escaped backslashes and remove only active NUL escapes.
+            ELSE regexp_replace(u.request_metadata::text,
+                                $re$(?<!\\)((?:\\\\)*)\\u0000$re$, $re$\1$re$, 'g')::jsonb
+        END AS meta
+    ) AS metadata
     CROSS JOIN LATERAL (
         SELECT
             split_part(lower(COALESCE(u.endpoint_api_format, u.api_format, '')), ':', 1) AS family,
@@ -160,7 +169,7 @@ WITH projection AS MATERIALIZED (
     WHERE u.request_id = ANY($1::text[])
 ),
 facts_written AS (
-    INSERT INTO public.usage_facts (
+    INSERT INTO public.usage_facts AS facts (
         id, request_id, user_id, api_key_id, provider_id, provider_name, provider_endpoint_id,
         provider_api_key_id, model, target_model, request_type, api_format, api_family,
         endpoint_kind, endpoint_api_format, provider_api_family, provider_endpoint_kind,
@@ -208,6 +217,51 @@ facts_written AS (
         actual_total_cost_usd, cache_creation_cost_usd, cache_read_cost_usd, finalized_at,
         created_at_unix_ms, updated_at_unix_secs
     ) = (
+        EXCLUDED.id, EXCLUDED.user_id, EXCLUDED.api_key_id, EXCLUDED.provider_id,
+        EXCLUDED.provider_name, EXCLUDED.provider_endpoint_id, EXCLUDED.provider_api_key_id,
+        EXCLUDED.model, EXCLUDED.target_model, EXCLUDED.request_type, EXCLUDED.api_format,
+        EXCLUDED.api_family, EXCLUDED.endpoint_kind, EXCLUDED.endpoint_api_format,
+        EXCLUDED.provider_api_family, EXCLUDED.provider_endpoint_kind, EXCLUDED.client_family,
+        EXCLUDED.websocket_mode, EXCLUDED.websocket_transport, EXCLUDED.client_ip,
+        EXCLUDED.request_path, EXCLUDED.requested_reasoning_effort,
+        EXCLUDED.provider_reasoning_effort, EXCLUDED.provider_service_tier,
+        EXCLUDED.provider_actual_service_tier, EXCLUDED.client_requested_stream,
+        EXCLUDED.upstream_is_stream, EXCLUDED.is_stream, EXCLUDED.has_format_conversion,
+        EXCLUDED.usage_available, EXCLUDED.usage_pricing_available, EXCLUDED.status,
+        EXCLUDED.status_code, EXCLUDED.error_category, EXCLUDED.error_message,
+        EXCLUDED.response_time_ms, EXCLUDED.first_byte_time_ms, EXCLUDED.billing_status,
+        EXCLUDED.wallet_id, EXCLUDED.input_tokens, EXCLUDED.effective_input_tokens,
+        EXCLUDED.output_tokens, EXCLUDED.cache_creation_input_tokens,
+        EXCLUDED.cache_creation_input_tokens_5m, EXCLUDED.cache_creation_input_tokens_1h,
+        EXCLUDED.cache_read_input_tokens, EXCLUDED.total_tokens, EXCLUDED.total_input_context,
+        EXCLUDED.input_price_per_1m, EXCLUDED.output_price_per_1m, EXCLUDED.total_cost_usd,
+        EXCLUDED.actual_total_cost_usd, EXCLUDED.cache_creation_cost_usd,
+        EXCLUDED.cache_read_cost_usd, EXCLUDED.finalized_at, EXCLUDED.created_at_unix_ms,
+        EXCLUDED.updated_at_unix_secs
+    )
+    WHERE (
+        facts.id, facts.user_id, facts.api_key_id, facts.provider_id,
+        facts.provider_name, facts.provider_endpoint_id, facts.provider_api_key_id,
+        facts.model, facts.target_model, facts.request_type, facts.api_format,
+        facts.api_family, facts.endpoint_kind, facts.endpoint_api_format,
+        facts.provider_api_family, facts.provider_endpoint_kind, facts.client_family,
+        facts.websocket_mode, facts.websocket_transport, facts.client_ip,
+        facts.request_path, facts.requested_reasoning_effort,
+        facts.provider_reasoning_effort, facts.provider_service_tier,
+        facts.provider_actual_service_tier, facts.client_requested_stream,
+        facts.upstream_is_stream, facts.is_stream, facts.has_format_conversion,
+        facts.usage_available, facts.usage_pricing_available, facts.status,
+        facts.status_code, facts.error_category, facts.error_message,
+        facts.response_time_ms, facts.first_byte_time_ms, facts.billing_status,
+        facts.wallet_id, facts.input_tokens, facts.effective_input_tokens,
+        facts.output_tokens, facts.cache_creation_input_tokens,
+        facts.cache_creation_input_tokens_5m, facts.cache_creation_input_tokens_1h,
+        facts.cache_read_input_tokens, facts.total_tokens, facts.total_input_context,
+        facts.input_price_per_1m, facts.output_price_per_1m, facts.total_cost_usd,
+        facts.actual_total_cost_usd, facts.cache_creation_cost_usd,
+        facts.cache_read_cost_usd, facts.finalized_at, facts.created_at_unix_ms,
+        facts.updated_at_unix_secs
+    ) IS DISTINCT FROM (
         EXCLUDED.id, EXCLUDED.user_id, EXCLUDED.api_key_id, EXCLUDED.provider_id,
         EXCLUDED.provider_name, EXCLUDED.provider_endpoint_id, EXCLUDED.provider_api_key_id,
         EXCLUDED.model, EXCLUDED.target_model, EXCLUDED.request_type, EXCLUDED.api_format,

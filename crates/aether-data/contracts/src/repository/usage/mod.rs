@@ -46,3 +46,25 @@ pub use types::{
     USAGE_PRICING_AVAILABLE_METADATA_KEY, WEBSOCKET_MODE_METADATA_KEY,
     WEBSOCKET_TRANSPORT_METADATA_KEY,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsageStorageBackfillBatchResult {
+    Applied {
+        rows: usize,
+        completed: bool,
+    },
+    Completed,
+    Paused,
+    /// Another batch holds the lock or the migration state changed mid-batch.
+    Retry,
+    Disabled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsageStorageMigrationState {
+    pub migration_key: String,
+    pub status: String,
+    pub oldest_migrated_created_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub oldest_migrated_id: Option<String>,
+    pub updated_at: chrono::DateTime<chrono::Utc>,
+}

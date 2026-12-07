@@ -31,6 +31,412 @@ fn normalize_newlines(value: &str) -> String {
 }
 
 #[tokio::test]
+#[ignore = "requires an empty, isolated PostgreSQL database in AETHER_TEST_DATABASE_URL"]
+async fn live_stage_b_usage_storage_backfill_resumes_and_preserves_projections() {
+    use super::storage::{
+        run_usage_storage_backfill_batch, sync_usage_storage, usage_storage_migration_state,
+        SyncUsageStorageScope, USAGE_STORAGE_MIGRATION_KEY,
+    };
+    use aether_data_contracts::repository::usage::UsageStorageBackfillBatchResult::{
+        Applied, Completed, Paused, Retry,
+    };
+
+    let pool = sqlx::PgPool::connect(&std::env::var("AETHER_TEST_DATABASE_URL").unwrap())
+        .await
+        .unwrap();
+    crate::run_migrations(&pool).await.unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM usage")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        0,
+        "Stage B tests require a dedicated empty database"
+    );
+    assert_eq!(usage_storage_migration_state(&pool).await.unwrap(), None);
+    // The cleanup index would reject the historical JSON before backfill can read it.
+    sqlx::query("DROP INDEX public.idx_usage_legacy_body_ref_cleanup_created_at")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let newest = Utc.with_ymd_and_hms(2000, 1, 17, 0, 0, 0).unwrap();
+    let middle = newest - chrono::Duration::weeks(1);
+    let oldest = newest - chrono::Duration::weeks(2);
+    let fixtures = [
+        ("b-01", "request-5", newest),
+        ("b-02", "request-4", newest),
+        ("b-03", "request-3", newest),
+        ("b-04", "request-2", middle),
+        ("b-05", "request-1", oldest),
+    ];
+    for (id, request, created_at) in fixtures.into_iter().rev() {
+        let metadata = if id == "b-05" {
+            r#"{"trace_id":"stage-b","settlement_snapshot":{"source":"legacy"},
+                 "client_family":"literal\\u0000","msg":"a\\u0000b\u0000\u0000c\\\u0000d",
+                 "ok":"\\\\u0000","k\u0000\u0000":"v\u0000","literal\\u0000":"\\u0000"}"#
+        } else {
+            r#"{"trace_id":"stage-b","settlement_snapshot":{"source":"legacy"}}"#
+        };
+        sqlx::query(
+            r#"INSERT INTO usage (
+                id, request_id, created_at, provider_name, model, input_tokens, output_tokens,
+                total_cost_usd, request_metadata
+            ) VALUES ($1, $2, $3, 'Stage B', 'legacy', 20, 3, 0.12345678, $4::text::json)"#,
+        )
+        .bind(id)
+        .bind(request)
+        .bind(created_at)
+        .bind(metadata)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let mut tx = pool.begin().await.unwrap();
+    sync_usage_storage(
+        &mut tx,
+        &pool,
+        &[("request-5", newest)],
+        SyncUsageStorageScope::Full,
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    let versions_sql = "SELECT request_id, f.xmin::text, f.ctid::text, a.xmin::text, a.ctid::text
+         FROM usage_facts f JOIN usage_audit_payloads a USING (created_at, request_id)
+         ORDER BY f.created_at DESC, f.id";
+    let versions = || async {
+        sqlx::query_as::<_, (String, String, String, String, String)>(versions_sql)
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+    };
+    let pre_synced = versions().await.pop().unwrap();
+    let assert_state = |status, created_at, id| {
+        let pool = &pool;
+        async move {
+            let state = usage_storage_migration_state(pool).await.unwrap().unwrap();
+            assert_eq!(state.migration_key, USAGE_STORAGE_MIGRATION_KEY);
+            assert_eq!(state.status, status);
+            assert_eq!(state.oldest_migrated_created_at, Some(created_at));
+            assert_eq!(state.oldest_migrated_id.as_deref(), Some(id));
+        }
+    };
+    let set_status = |status| {
+        let pool = &pool;
+        async move {
+            sqlx::query(
+                "UPDATE usage_storage_migration_state SET status = $1 WHERE migration_key = $2",
+            )
+            .bind(status)
+            .bind(USAGE_STORAGE_MIGRATION_KEY)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+    };
+
+    assert_eq!(
+        run_usage_storage_backfill_batch(&pool, 2).await.unwrap(),
+        Applied {
+            rows: 2,
+            completed: false
+        },
+    );
+    assert_state("running", newest, "b-02").await;
+    let first_page = versions().await;
+    assert_eq!(first_page.len(), 2);
+    assert_eq!(first_page[0], pre_synced);
+    set_status("paused").await;
+    assert_eq!(
+        run_usage_storage_backfill_batch(&pool, 2).await.unwrap(),
+        Paused
+    );
+    assert_state("paused", newest, "b-02").await;
+    assert_eq!(versions().await, first_page);
+
+    // A new pool resumes solely from PostgreSQL state, with no worker-local cursor.
+    let resumed = sqlx::PgPool::connect_with(pool.connect_options().as_ref().clone())
+        .await
+        .unwrap();
+    set_status("running").await;
+    let mut writer = pool.begin().await.unwrap();
+    let writer_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *writer)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE usage SET model = 'writer-committed' WHERE id = 'b-03'")
+        .execute(&mut *writer)
+        .await
+        .unwrap();
+    sqlx::query(
+        r#"INSERT INTO usage_settlement_snapshots (
+            request_id, billing_status, billing_effective_input_tokens, billing_output_tokens,
+            billing_total_cost_usd, settlement_snapshot, billing_dimensions
+        ) VALUES ('request-3', 'settled', 42, 7, 1.23456789,
+                  '{"source":"snapshot"}', '{"input_tokens":42}')"#,
+    )
+    .execute(&mut *writer)
+    .await
+    .unwrap();
+    let second_batch = tokio::spawn({
+        let pool = resumed.clone();
+        async move { run_usage_storage_backfill_batch(&pool, 2).await.unwrap() }
+    });
+    wait_for_backfill_to_block_on_writer(&pool, writer_pid).await;
+    let middle_week_exists: bool = sqlx::query_scalar(
+        "SELECT to_regclass('public.usage_facts_20000110') IS NOT NULL
+            AND to_regclass('public.usage_audit_payloads_20000110') IS NOT NULL",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(
+        middle_week_exists,
+        "partitions must commit before the row lock"
+    );
+    assert_eq!(
+        run_usage_storage_backfill_batch(&pool, 2).await.unwrap(),
+        Retry
+    );
+    writer.commit().await.unwrap();
+    assert_eq!(
+        second_batch.await.unwrap(),
+        Applied {
+            rows: 2,
+            completed: false
+        }
+    );
+    assert_state("running", middle, "b-04").await;
+    let snapshot_row: (
+        String,
+        String,
+        i64,
+        i64,
+        String,
+        serde_json::Value,
+        serde_json::Value,
+    ) = sqlx::query_as(
+        "SELECT model, billing_status, effective_input_tokens, total_tokens,
+                    total_cost_usd::text, settlement_snapshot, billing_dimensions
+             FROM usage_facts JOIN usage_audit_payloads USING (created_at, request_id)
+             WHERE request_id = 'request-3'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        snapshot_row,
+        (
+            "writer-committed".into(),
+            "settled".into(),
+            42,
+            49,
+            "1.23456789".into(),
+            json!({"source":"snapshot"}),
+            json!({"input_tokens":42}),
+        )
+    );
+
+    let mut writer = pool.begin().await.unwrap();
+    let writer_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *writer)
+        .await
+        .unwrap();
+    sqlx::query("SELECT id FROM usage WHERE id = 'b-05' FOR UPDATE")
+        .execute(&mut *writer)
+        .await
+        .unwrap();
+    let error = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        run_usage_storage_backfill_batch(&resumed, 2),
+    )
+    .await
+    .expect("backfill should return while the writer still holds the row lock")
+    .unwrap_err();
+    assert!(error.to_string().contains("SQLSTATE 55P03"), "{error}");
+    assert_state("running", middle, "b-04").await;
+    assert_eq!(versions().await.len(), 4);
+
+    let last_batch = tokio::spawn({
+        let pool = resumed.clone();
+        async move { run_usage_storage_backfill_batch(&pool, 2).await.unwrap() }
+    });
+    wait_for_backfill_to_block_on_writer(&pool, writer_pid).await;
+    set_status("paused").await;
+    writer.commit().await.unwrap();
+    assert_eq!(last_batch.await.unwrap(), Paused);
+    assert_state("paused", middle, "b-04").await;
+    assert_eq!(versions().await.len(), 4);
+
+    set_status("running").await;
+    assert_eq!(
+        run_usage_storage_backfill_batch(&resumed, 2).await.unwrap(),
+        Applied {
+            rows: 1,
+            completed: true
+        },
+    );
+    assert_state("completed", oldest, "b-05").await;
+    assert_eq!(
+        run_usage_storage_backfill_batch(&pool, 2).await.unwrap(),
+        Completed
+    );
+
+    let stored = versions().await;
+    assert_eq!(
+        stored.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(),
+        fixtures.map(|(_, request, _)| request)
+    );
+    assert_eq!(stored[0], pre_synced);
+    // Compare every field with a fresh Stage A projection, excluding its write timestamp.
+    let projections_sql = "SELECT to_jsonb(f), to_jsonb(a) - 'updated_at'
+         FROM usage_facts f JOIN usage_audit_payloads a USING (created_at, request_id)
+         ORDER BY f.created_at DESC, f.id";
+    let projections = sqlx::query_as::<_, (serde_json::Value, serde_json::Value)>(projections_sql)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        projections[4].1["settlement_snapshot"],
+        json!({"source":"legacy"})
+    );
+    assert_eq!(projections[4].0["client_family"], json!(r"literal\u0000"));
+    assert_eq!(
+        projections[4].1["request_metadata_ext"],
+        json!({
+            "trace_id": "stage-b",
+            "client_family": r"literal\u0000",
+            "msg": r"a\u0000bc\d",
+            "ok": r"\\u0000",
+            "k": "v",
+            r"literal\u0000": r"\u0000",
+        })
+    );
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::raw_sql("DELETE FROM usage_facts; DELETE FROM usage_audit_payloads")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sync_usage_storage(
+        &mut tx,
+        &pool,
+        &fixtures.map(|(_, request, created_at)| (request, created_at)),
+        SyncUsageStorageScope::Full,
+    )
+    .await
+    .unwrap();
+    let live = sqlx::query_as::<_, (serde_json::Value, serde_json::Value)>(projections_sql)
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(projections, live);
+    tx.rollback().await.unwrap();
+
+    sqlx::query("DELETE FROM usage_storage_migration_state WHERE migration_key = $1")
+        .bind(USAGE_STORAGE_MIGRATION_KEY)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        run_usage_storage_backfill_batch(&pool, 5).await.unwrap(),
+        Applied {
+            rows: 5,
+            completed: false
+        },
+    );
+    assert_eq!(
+        run_usage_storage_backfill_batch(&pool, 5).await.unwrap(),
+        Applied {
+            rows: 0,
+            completed: true
+        },
+    );
+    assert_state("completed", oldest, "b-05").await;
+    assert_eq!(versions().await, stored);
+}
+
+async fn wait_for_backfill_to_block_on_writer(pool: &sqlx::PgPool, writer_pid: i32) {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let blocked: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                 WHERE $1 = ANY(pg_blocking_pids(pid)) AND query LIKE '%FOR SHARE OF u%')",
+            )
+            .bind(writer_pid)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            if blocked {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("backfill should wait for the active usage writer");
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated PostgreSQL database in AETHER_TEST_DATABASE_URL"]
+async fn live_stage_b_usage_storage_backfill_keyset_uses_index_without_sort() {
+    use super::storage::{BACKFILL_FIRST_PAGE_SQL, BACKFILL_NEXT_PAGE_SQL};
+
+    let pool = sqlx::PgPool::connect(&std::env::var("AETHER_TEST_DATABASE_URL").unwrap())
+        .await
+        .unwrap();
+    crate::run_migrations(&pool).await.unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    let start = Utc.with_ymd_and_hms(2020, 1, 1, 0, 0, 0).unwrap();
+    sqlx::query(
+        "INSERT INTO usage (id, request_id, created_at, provider_name, model)
+         SELECT key, key, $1::timestamptz + (n / 4000) * interval '1 second', 'Stage B plan', 'test'
+         FROM generate_series(0, 159999) AS series(n)
+         CROSS JOIN LATERAL (SELECT 'b-plan-' || lpad(n::text, 6, '0') AS key) AS keys",
+    )
+    .bind(start)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query("ANALYZE public.usage")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let cursor = start + chrono::Duration::seconds(20);
+    let explain = |sql| format!("EXPLAIN (ANALYZE, BUFFERS) {sql}");
+    let first_sql = explain(BACKFILL_FIRST_PAGE_SQL);
+    let next_sql = explain(BACKFILL_NEXT_PAGE_SQL);
+    let first: Vec<String> = sqlx::query_scalar(&first_sql)
+        .bind(1000_i64)
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap();
+    let next: Vec<String> = sqlx::query_scalar(&next_sql)
+        .bind(cursor)
+        .bind("b-plan-083800")
+        .bind(1000_i64)
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap();
+    for (label, plan) in [("first", first), ("next", next)] {
+        let plan = plan.join("\n");
+        eprintln!("{label}:\n{plan}");
+        assert!(
+            plan.contains("Index Scan using idx_usage_created_id_desc"),
+            "{plan}"
+        );
+        assert!(
+            !plan.contains("Seq Scan") && !plan.contains("Sort"),
+            "{plan}"
+        );
+        if label == "next" {
+            assert!(plan.contains("Index Cond: (created_at <="), "{plan}");
+        }
+    }
+    tx.rollback().await.unwrap();
+}
+
+#[tokio::test]
 #[ignore = "requires an isolated PostgreSQL database in AETHER_TEST_DATABASE_URL"]
 async fn live_stage_a_usage_storage_projects_the_lifecycle() {
     use aether_data_contracts::repository::settlement::{

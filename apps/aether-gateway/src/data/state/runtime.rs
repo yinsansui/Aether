@@ -185,6 +185,16 @@ impl GatewayDataState {
         }
     }
 
+    pub(crate) async fn run_usage_storage_backfill_batch(
+        &self,
+        batch_size: usize,
+    ) -> Result<aether_data::maintenance::UsageStorageBackfillBatchResult, DataLayerError> {
+        match &self.backends {
+            Some(backends) => backends.run_usage_storage_backfill_batch(batch_size).await,
+            None => Ok(aether_data::maintenance::UsageStorageBackfillBatchResult::Disabled),
+        }
+    }
+
     pub(crate) async fn run_database_migrations(
         &self,
     ) -> Result<bool, sqlx::migrate::MigrateError> {

@@ -72,6 +72,7 @@ use crate::maintenance::spawn_stats_aggregation_worker;
 use crate::maintenance::spawn_stats_hourly_aggregation_worker;
 use crate::maintenance::spawn_usage_cleanup_worker;
 use crate::maintenance::spawn_usage_counter_flush_worker;
+use crate::maintenance::spawn_usage_storage_backfill_worker;
 use crate::maintenance::spawn_wallet_daily_usage_aggregation_worker;
 
 const SYSTEM_CONFIG_CACHE_TTL: Duration = Duration::from_secs(30);
@@ -2190,6 +2191,10 @@ impl AppState {
         supervise_worker(
             crate::task_runtime::TASK_KEY_USAGE_CLEANUP,
             spawn_usage_cleanup_worker(background_state.clone()),
+        );
+        supervise_worker(
+            crate::task_runtime::TASK_KEY_USAGE_STORAGE_BACKFILL,
+            spawn_usage_storage_backfill_worker(background_state.clone()),
         );
         supervise_worker(
             crate::task_runtime::TASK_KEY_POOL_MONITOR,

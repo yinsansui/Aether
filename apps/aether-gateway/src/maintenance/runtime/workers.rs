@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use aether_data::{maintenance::UsageStorageBackfillBatchResult, DataBackends};
 use chrono::Utc;
 use tracing::{debug, warn};
 
@@ -32,6 +33,8 @@ const STATS_HOURLY_CATCH_UP_BURST_LIMIT: usize = 72;
 const STATS_AGGREGATION_STARTUP_GRACE: Duration = Duration::from_secs(15);
 const STATS_CATCH_UP_BUCKET_PAUSE: Duration = Duration::from_secs(10);
 const MAINTENANCE_PRESSURE_RETRY_INTERVAL: Duration = Duration::from_secs(30);
+const USAGE_STORAGE_BACKFILL_STARTUP_GRACE: Duration = Duration::from_secs(20);
+const USAGE_STORAGE_BACKFILL_IDLE_INTERVAL: Duration = Duration::from_secs(60);
 static STATS_AGGREGATION_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
 fn log_maintenance_worker_failure(
@@ -315,6 +318,94 @@ pub(crate) fn spawn_usage_cleanup_worker(app: AppState) -> Option<tokio::task::J
                 if let Err(err) = run_usage_cleanup_once(&data).await {
                     log_maintenance_worker_failure("usage_cleanup", "tick", &err);
                 }
+            }
+        },
+    ))
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct UsageStorageBackfillWorkerConfig {
+    pub(super) batch_size: usize,
+    pub(super) interval: Duration,
+}
+
+impl UsageStorageBackfillWorkerConfig {
+    pub(super) fn from_values(batch_size: Option<&str>, interval_ms: Option<&str>) -> Self {
+        Self {
+            batch_size: batch_size
+                .and_then(|value| value.trim().parse::<usize>().ok())
+                .unwrap_or(200)
+                .clamp(50, 5000),
+            interval: Duration::from_millis(
+                interval_ms
+                    .and_then(|value| value.trim().parse::<u64>().ok())
+                    .unwrap_or(1000)
+                    .clamp(50, 60_000),
+            ),
+        }
+    }
+}
+
+pub(crate) fn spawn_usage_storage_backfill_worker(
+    app: AppState,
+) -> Option<tokio::task::JoinHandle<()>> {
+    if !app.data.has_usage_writer() && !app.data.has_settlement_writer() {
+        return None;
+    }
+    if !DataBackends::usage_storage_backfill_enabled() {
+        return None;
+    }
+
+    let config = UsageStorageBackfillWorkerConfig::from_values(
+        std::env::var("AETHER_USAGE_STORAGE_BACKFILL_BATCH_SIZE")
+            .ok()
+            .as_deref(),
+        std::env::var("AETHER_USAGE_STORAGE_BACKFILL_INTERVAL_MS")
+            .ok()
+            .as_deref(),
+    );
+    Some(crate::task_runtime::spawn_singleton_worker(
+        app,
+        crate::task_runtime::TASK_KEY_USAGE_STORAGE_BACKFILL,
+        move |app| async move {
+            use UsageStorageBackfillBatchResult::{Applied, Completed, Disabled, Paused, Retry};
+
+            let data = app.data;
+            let mut deferred_since = None;
+            tokio::time::sleep(USAGE_STORAGE_BACKFILL_STARTUP_GRACE).await;
+            loop {
+                if should_defer_for_database_pressure(
+                    &data,
+                    "usage_storage_backfill",
+                    &mut deferred_since,
+                ) {
+                    tokio::time::sleep(MAINTENANCE_PRESSURE_RETRY_INTERVAL).await;
+                    continue;
+                }
+                let delay = match data
+                    .run_usage_storage_backfill_batch(config.batch_size)
+                    .await
+                {
+                    Ok(
+                        Applied {
+                            completed: false, ..
+                        }
+                        | Retry,
+                    ) => config.interval,
+                    Ok(
+                        Applied {
+                            completed: true, ..
+                        }
+                        | Completed
+                        | Paused
+                        | Disabled,
+                    ) => USAGE_STORAGE_BACKFILL_IDLE_INTERVAL,
+                    Err(error) => {
+                        log_maintenance_worker_failure("usage_storage_backfill", "batch", &error);
+                        MAINTENANCE_PRESSURE_RETRY_INTERVAL
+                    }
+                };
+                tokio::time::sleep(delay).await;
             }
         },
     ))

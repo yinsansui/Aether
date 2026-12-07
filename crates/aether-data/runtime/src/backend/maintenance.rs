@@ -6,7 +6,8 @@ use crate::maintenance::{
     DatabaseMaintenanceSummary, DatabasePoolSummary, DatabasePostgresActivityGroup,
     DatabasePostgresObservabilitySnapshot, StatsDailyAggregationInput,
     StatsDailyAggregationSummary, StatsHourlyAggregationInput, StatsHourlyAggregationSummary,
-    WalletDailyUsageAggregationInput, WalletDailyUsageAggregationResult,
+    UsageStorageBackfillBatchResult, UsageStorageMigrationState, WalletDailyUsageAggregationInput,
+    WalletDailyUsageAggregationResult,
 };
 use crate::repository::system::{
     AdminSystemPurgeSummary, AdminSystemPurgeTarget, AdminSystemStats,
@@ -42,6 +43,43 @@ pub(super) fn maintenance_identifier(value: &str) -> Result<&str, DataLayerError
 }
 
 impl DataBackends {
+    pub fn usage_storage_backfill_enabled() -> bool {
+        #[cfg(feature = "postgres")]
+        {
+            crate::driver::postgres::usage_storage_backfill_enabled()
+        }
+        #[cfg(not(feature = "postgres"))]
+        {
+            false
+        }
+    }
+
+    pub async fn run_usage_storage_backfill_batch(
+        &self,
+        batch_size: usize,
+    ) -> Result<UsageStorageBackfillBatchResult, DataLayerError> {
+        #[cfg(feature = "postgres")]
+        if let Some(backend) = self.postgres() {
+            return crate::driver::postgres::run_usage_storage_backfill_batch(
+                backend.pool(),
+                batch_size,
+            )
+            .await;
+        }
+        let _ = batch_size;
+        Ok(UsageStorageBackfillBatchResult::Disabled)
+    }
+
+    pub async fn usage_storage_migration_state(
+        &self,
+    ) -> Result<Option<UsageStorageMigrationState>, DataLayerError> {
+        #[cfg(feature = "postgres")]
+        if let Some(backend) = self.postgres() {
+            return crate::driver::postgres::usage_storage_migration_state(backend.pool()).await;
+        }
+        Ok(None)
+    }
+
     pub async fn precreate_usage_partitions(&self) -> Result<(), DataLayerError> {
         #[cfg(feature = "postgres")]
         if let Some(backend) = self.postgres() {
@@ -583,5 +621,26 @@ impl<'a> SqlBackendRef<'a> {
             #[cfg(not(feature = "postgres"))]
             Self::Disabled(_) => unreachable!("a SQL backend cannot exist without a driver"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DataBackends, UsageStorageBackfillBatchResult};
+
+    #[tokio::test]
+    async fn usage_storage_backfill_is_disabled_without_a_postgres_backend() {
+        let backends = DataBackends::default();
+        assert_eq!(
+            backends
+                .run_usage_storage_backfill_batch(1000)
+                .await
+                .unwrap(),
+            UsageStorageBackfillBatchResult::Disabled,
+        );
+        assert_eq!(
+            backends.usage_storage_migration_state().await.unwrap(),
+            None
+        );
     }
 }

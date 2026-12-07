@@ -34,11 +34,12 @@ use super::{
     spawn_provider_checkin_worker, spawn_proxy_node_stale_cleanup_worker,
     spawn_proxy_upgrade_rollout_worker, spawn_stats_aggregation_worker,
     spawn_stats_hourly_aggregation_worker, spawn_usage_cleanup_worker,
-    spawn_wallet_daily_usage_aggregation_worker, start_proxy_upgrade_rollout,
-    stats_aggregation_target_day, stats_hourly_aggregation_target_hour, summarize_database_pool,
-    usage_cleanup_settings, usage_cleanup_window, usage_cleanup_window_for_mode,
-    usage_cleanup_window_with_override, wallet_daily_usage_aggregation_target, AppState,
-    DbMaintenanceRunSummary, FailedPendingUsageRow, GatewayDataState, ManualUsageCleanupMode,
+    spawn_usage_storage_backfill_worker, spawn_wallet_daily_usage_aggregation_worker,
+    start_proxy_upgrade_rollout, stats_aggregation_target_day,
+    stats_hourly_aggregation_target_hour, summarize_database_pool, usage_cleanup_settings,
+    usage_cleanup_window, usage_cleanup_window_for_mode, usage_cleanup_window_with_override,
+    wallet_daily_usage_aggregation_target, AppState, DbMaintenanceRunSummary,
+    FailedPendingUsageRow, GatewayDataState, ManualUsageCleanupMode,
     ProxyNodeMetricsCleanupSettings, ProxyUpgradeRolloutProbeConfig, StalePendingUsageRow,
     UsageCleanupSettings, USAGE_CLEANUP_HOUR, USAGE_CLEANUP_MINUTE,
     WALLET_DAILY_USAGE_AGGREGATION_HOUR, WALLET_DAILY_USAGE_AGGREGATION_MINUTE,
@@ -646,6 +647,44 @@ async fn spawn_usage_cleanup_worker_starts_for_settlement_writer_only() {
     let handle = spawn_usage_cleanup_worker(state)
         .expect("settlement ledger cleanup should have a worker without a usage writer");
     handle.abort();
+}
+
+#[tokio::test]
+async fn usage_storage_backfill_worker_requires_enabled_backfill_and_a_writer() {
+    let state = AppState::new()
+        .expect("gateway state should build")
+        .with_data_state_for_tests(GatewayDataState::disabled());
+    assert!(spawn_usage_storage_backfill_worker(state.clone()).is_none());
+
+    let state = state.with_data_state_for_tests(
+        GatewayDataState::disabled()
+            .with_settlement_writer_for_tests(Arc::new(InMemorySettlementRepository::default())),
+    );
+    let handle = spawn_usage_storage_backfill_worker(state);
+    assert_eq!(
+        handle.is_some(),
+        aether_data::DataBackends::usage_storage_backfill_enabled()
+    );
+    if let Some(handle) = handle {
+        handle.abort();
+    }
+}
+
+#[test]
+fn usage_storage_backfill_worker_settings_default_and_clamp() {
+    use super::workers::UsageStorageBackfillWorkerConfig;
+
+    let defaults = UsageStorageBackfillWorkerConfig::from_values(None, Some("invalid"));
+    assert_eq!(defaults.batch_size, 200);
+    assert_eq!(defaults.interval.as_millis(), 1000);
+
+    let lows = UsageStorageBackfillWorkerConfig::from_values(Some("1"), Some("0"));
+    assert_eq!(lows.batch_size, 50);
+    assert_eq!(lows.interval.as_millis(), 50);
+
+    let highs = UsageStorageBackfillWorkerConfig::from_values(Some("5001"), Some("60001"));
+    assert_eq!(highs.batch_size, 5000);
+    assert_eq!(highs.interval.as_millis(), 60_000);
 }
 
 #[tokio::test]
