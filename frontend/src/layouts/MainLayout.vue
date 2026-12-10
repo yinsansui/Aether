@@ -203,7 +203,7 @@
             <!-- Right Actions -->
             <div class="flex shrink-0 items-center gap-0.5 sm:gap-3">
               <VersionButton
-                v-if="isAdmin"
+                v-if="SHOW_VERSION_UPDATE_UI && isAdmin"
                 :status="versionStatus"
                 :loading="loadingVersionStatus"
                 :updating="applyingSystemUpdate"
@@ -392,7 +392,7 @@
             class="flex items-center"
           />
           <VersionButton
-            v-if="isAdmin"
+            v-if="SHOW_VERSION_UPDATE_UI && isAdmin"
             :status="versionStatus"
             :loading="loadingVersionStatus"
             :updating="applyingSystemUpdate"
@@ -467,7 +467,7 @@
 
     <!-- 更新提示弹窗 -->
     <UpdateDialog
-      v-if="updateInfo"
+      v-if="SHOW_VERSION_UPDATE_UI && updateInfo"
       v-model="showUpdateDialog"
       :current-version="updateInfo.current_version"
       :latest-version="updateInfo.latest_version || ''"
@@ -563,6 +563,7 @@ const requiredAnnouncementOpen = computed({
 const currentRequiredAnnouncement = computed(() => requiredAnnouncements.value[0] ?? null)
 
 // 更新检查相关
+const SHOW_VERSION_UPDATE_UI = false
 const showUpdateDialog = ref(false)
 const updateInfo = ref<CheckUpdateResponse | null>(null)
 const versionStatus = ref<CheckUpdateResponse | null>(null)
@@ -788,7 +789,7 @@ function shouldShowUpdatePrompt(latestVersion: string): boolean {
 }
 
 async function loadVersionStatus(force = false) {
-  if (!isAdmin.value) return null
+  if (!SHOW_VERSION_UPDATE_UI || !isAdmin.value) return null
   if (!force && applyCachedVersionStatus()) {
     return versionStatus.value
   }
@@ -1078,7 +1079,7 @@ function showDebugVersionStatus(hasUpdate = true) {
 // 检查更新
 async function checkForUpdate() {
   // 只有管理员才检查更新
-  if (!authStore.canOperateAdmin) return
+  if (!SHOW_VERSION_UPDATE_UI || !authStore.canOperateAdmin) return
 
   // 同一会话内只检查一次
   const sessionKey = 'aether_update_checked'
@@ -1163,7 +1164,9 @@ async function acknowledgeRequiredAnnouncement() {
 onMounted(() => {
   document.addEventListener('visibilitychange', handleVisibilityChange)
   syncAuthNotice()
-  applyCachedVersionStatus()
+  if (SHOW_VERSION_UPDATE_UI) {
+    applyCachedVersionStatus()
+  }
 
   // 管理员预加载模块状态（路由守卫会按需加载，这里提前加载以避免菜单闪烁）
   if (authStore.canAccessAdmin && !moduleStore.loaded && !moduleStore.loading) {
@@ -1173,11 +1176,13 @@ onMounted(() => {
   }
   void loadRequiredAnnouncements()
 
-  // 延迟检查更新，避免 GitHub Releases 检查和首屏业务数据争抢资源。
-  updateCheckTimer = window.setTimeout(() => {
-    updateCheckTimer = null
-    void checkForUpdate()
-  }, 2000)
+  if (SHOW_VERSION_UPDATE_UI) {
+    // 延迟检查更新，避免 GitHub Releases 检查和首屏业务数据争抢资源。
+    updateCheckTimer = window.setTimeout(() => {
+      updateCheckTimer = null
+      void checkForUpdate()
+    }, 2000)
+  }
 
   if (import.meta.env.DEV) {
     window.__aetherShowUpdateDialog = showDebugUpdateDialog

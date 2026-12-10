@@ -194,10 +194,29 @@ fn should_reuse_releases_cache(force: bool, has_error: bool, age: Duration) -> b
     !force && !has_error && age < RELEASE_CACHE_TTL
 }
 
+fn update_check_enabled_from_env(value: Option<&str>) -> bool {
+    matches!(
+        value
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("1" | "true" | "yes" | "on")
+    )
+}
+
+#[cfg(not(test))]
+fn update_check_enabled() -> bool {
+    update_check_enabled_from_env(std::env::var("AETHER_ENABLE_UPDATE_CHECK").ok().as_deref())
+}
+
 #[cfg(not(test))]
 pub(crate) async fn fetch_latest_admin_system_release(
     force: bool,
 ) -> (Option<AdminSystemUpdateRelease>, Option<String>) {
+    if !update_check_enabled() {
+        return (None, None);
+    }
     ensure_releases_cached(force).await;
     if let Ok(guard) = releases_cache().lock() {
         if let Some(cached) = guard.as_ref() {
@@ -211,6 +230,9 @@ pub(crate) async fn fetch_latest_admin_system_release(
 pub(crate) async fn fetch_admin_system_releases(
     force: bool,
 ) -> (Vec<AdminSystemUpdateRelease>, Option<String>) {
+    if !update_check_enabled() {
+        return (Vec::new(), None);
+    }
     ensure_releases_cached(force).await;
     if let Ok(guard) = releases_cache().lock() {
         if let Some(cached) = guard.as_ref() {
@@ -811,5 +833,17 @@ mod tests {
         );
         assert_eq!(payload["releases"][1]["updatable"], true);
         assert_eq!(payload["releases"][1]["update_blocker"], "当前版本");
+    }
+
+    #[test]
+    fn update_check_is_disabled_by_default_unless_explicitly_enabled() {
+        assert!(!update_check_enabled_from_env(None));
+        assert!(!update_check_enabled_from_env(Some("")));
+        assert!(!update_check_enabled_from_env(Some("false")));
+        assert!(!update_check_enabled_from_env(Some("0")));
+        assert!(update_check_enabled_from_env(Some("true")));
+        assert!(update_check_enabled_from_env(Some("1")));
+        assert!(update_check_enabled_from_env(Some("YES")));
+        assert!(update_check_enabled_from_env(Some(" on ")));
     }
 }
