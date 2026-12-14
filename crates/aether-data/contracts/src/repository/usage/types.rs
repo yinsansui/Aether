@@ -279,6 +279,11 @@ pub struct StoredRequestUsageAudit {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_family: Option<String>,
     pub input_tokens: u64,
+    // Facts already separate billable input from cache. Legacy rows need normalization.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_input_context: Option<u64>,
     pub output_tokens: u64,
     pub total_tokens: u64,
     pub cache_creation_input_tokens: u64,
@@ -457,6 +462,8 @@ impl StoredRequestUsageAudit {
             is_stream,
             client_family: None,
             input_tokens: parse_u64(input_tokens, "usage.input_tokens")?,
+            effective_input_tokens: None,
+            total_input_context: None,
             output_tokens: parse_u64(output_tokens, "usage.output_tokens")?,
             total_tokens: parse_u64(total_tokens, "usage.total_tokens")?,
             cache_creation_input_tokens: 0,
@@ -622,6 +629,12 @@ impl StoredRequestUsageAudit {
 
     pub fn settlement_rate_multiplier(&self) -> Option<f64> {
         self.request_metadata_number("rate_multiplier")
+    }
+
+    pub fn settlement_time_pricing(&self) -> Option<&Value> {
+        self.request_metadata
+            .as_ref()?
+            .pointer("/settlement_snapshot/pricing_snapshot/time_pricing")
     }
 
     pub fn settlement_is_free_tier(&self) -> Option<bool> {

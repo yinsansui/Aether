@@ -188,6 +188,9 @@ fn users_me_usage_cache_creation_tokens(item: &StoredRequestUsageAudit) -> u64 {
 }
 
 fn users_me_usage_total_input_context(item: &StoredRequestUsageAudit) -> u64 {
+    if let Some(context) = item.total_input_context {
+        return context;
+    }
     let api_format = item
         .endpoint_api_format
         .as_deref()
@@ -205,6 +208,9 @@ fn users_me_usage_total_input_context(item: &StoredRequestUsageAudit) -> u64 {
 }
 
 fn users_me_usage_effective_input_tokens(item: &StoredRequestUsageAudit) -> u64 {
+    if let Some(input) = item.effective_input_tokens {
+        return input;
+    }
     let api_format = item
         .endpoint_api_format
         .as_deref()
@@ -613,6 +619,7 @@ fn build_users_me_usage_record_payload(
     // Actual charged amount is user-visible by design: it is what the wallet debits.
     payload["actual_cost"] = json!(round_to(item.actual_total_cost_usd, 6));
     payload["rate_multiplier"] = json!(rate_multiplier);
+    payload["time_pricing"] = json!(item.settlement_time_pricing());
     payload
 }
 
@@ -634,6 +641,8 @@ fn build_users_me_usage_active_payload(item: &StoredRequestUsageAudit) -> serde_
         "cost": round_to(item.total_cost_usd, 6),
         "actual_cost": round_to(item.actual_total_cost_usd, 6),
         "rate_multiplier": item.settlement_rate_multiplier(),
+        "total_tokens": item.total_tokens,
+        "time_pricing": item.settlement_time_pricing(),
         "response_time_ms": item.response_time_ms,
         "first_byte_time_ms": item.first_byte_time_ms,
         "updated_at": unix_secs_to_rfc3339(item.updated_at_unix_secs),
@@ -1366,11 +1375,11 @@ pub(super) async fn handle_users_me_usage_detail_get(
     else {
         return http::StatusCode::NOT_FOUND.into_response();
     };
-    match crate::handlers::admin::observability::build_usage_detail_response(
-        &crate::handlers::admin::request::AdminAppState::new(state),
+    match crate::admin_api::build_user_usage_detail_response(
+        &crate::admin_api::AdminAppState::new(state),
         id,
         request_context.request_query_string.as_deref(),
-        Some(&auth.user.id),
+        &auth.user.id,
     )
     .await
     {
@@ -1984,6 +1993,28 @@ mod tests {
         let payload = users_me_usage_terminal_candidate_state_override(&[failed, streaming]);
 
         assert!(payload.is_none());
+    }
+
+    #[test]
+    fn user_usage_preserves_settled_input_with_large_cache_hits() {
+        let item = StoredRequestUsageAudit {
+            endpoint_api_format: Some("openai:responses".to_string()),
+            input_tokens: 476,
+            effective_input_tokens: Some(476),
+            total_input_context: Some(106972),
+            cache_read_input_tokens: 106496,
+            output_tokens: 58,
+            total_tokens: 107030,
+            ..sample_usage("completed")
+        };
+        let record = build_users_me_usage_record_payload(&item, &BTreeMap::new(), false);
+        assert_eq!(record["effective_input_tokens"], 476);
+        assert_eq!(record["total_tokens"], 107030);
+        assert_eq!(super::users_me_usage_total_input_context(&item), 106972);
+        assert_eq!(
+            build_users_me_usage_active_payload(&item)["effective_input_tokens"],
+            476
+        );
     }
 
     #[test]

@@ -1764,6 +1764,32 @@ const REBUILD_PROVIDER_API_KEY_CODEX_WINDOW_USAGE_STATS_SQL: &str =
     include_str!("queries/rebuild_provider_api_key_codex_window_usage_stats_sql.sql");
 
 const LIST_USAGE_AUDITS_PREFIX: &str = include_str!("queries/list_usage_audits_prefix.sql");
+// Keep partitioned audit lookups outside the filtered, ordered fact page.
+fn usage_page_query(prefix: &'static str) -> QueryBuilder<'static, Postgres> {
+    let mut builder = QueryBuilder::new("WITH page AS (\n");
+    builder.push(prefix);
+    builder
+}
+
+async fn fetch_usage_page(
+    pool: &PgPool,
+    mut builder: QueryBuilder<'_, Postgres>,
+    newest_first: bool,
+) -> Result<Vec<StoredRequestUsageAudit>, DataLayerError> {
+    builder.push(include_str!("queries/usage_page_details.sql"));
+    builder.push(if newest_first {
+        " ORDER BY page.created_at DESC, page.id ASC"
+    } else {
+        " ORDER BY page.created_at ASC, page.request_id ASC"
+    });
+    let mut rows = builder.build().fetch(pool);
+    let mut items = Vec::new();
+    while let Some(row) = rows.try_next().await.map_postgres_err()? {
+        items.push(map_usage_row(&row, false)?);
+    }
+    Ok(items)
+}
+
 const MONITORING_USAGE_ERRORS_WHERE: &str = r#"
 WHERE "usage".created_at >= TO_TIMESTAMP($1::double precision)
   AND "usage".created_at < TO_TIMESTAMP($2::double precision)
@@ -3116,7 +3142,7 @@ ORDER BY request_count DESC, "usage".provider_name ASC
         &self,
         query: &UsageAuditListQuery,
     ) -> Result<Vec<StoredRequestUsageAudit>, DataLayerError> {
-        let mut builder = QueryBuilder::<Postgres>::new(LIST_USAGE_AUDITS_PREFIX);
+        let mut builder = usage_page_query(LIST_USAGE_AUDITS_PREFIX);
         let mut has_where = false;
 
         if let Some(created_from_unix_secs) = query.created_from_unix_secs {
@@ -3216,20 +3242,14 @@ OR (\"usage\".error_message IS NOT NULL AND BTRIM(\"usage\".error_message) <> ''
         if let Some(offset) = query.offset {
             builder.push(" OFFSET ").push_bind(offset as i64);
         }
-        let query = builder.build();
-        let mut rows = query.fetch(&self.pool);
-        let mut items = Vec::new();
-        while let Some(row) = rows.try_next().await.map_postgres_err()? {
-            items.push(map_usage_row(&row, false)?);
-        }
-        Ok(items)
+        fetch_usage_page(&self.pool, builder, query.newest_first).await
     }
 
     pub async fn list_usage_audits_by_keyword_search(
         &self,
         query: &UsageAuditKeywordSearchQuery,
     ) -> Result<Vec<StoredRequestUsageAudit>, DataLayerError> {
-        let mut builder = QueryBuilder::<Postgres>::new(LIST_USAGE_AUDITS_PREFIX);
+        let mut builder = usage_page_query(LIST_USAGE_AUDITS_PREFIX);
         let mut has_where = false;
 
         if let Some(created_from_unix_secs) = query.created_from_unix_secs {
@@ -3410,12 +3430,7 @@ OR (\"usage\".error_message IS NOT NULL AND BTRIM(\"usage\".error_message) <> ''
             builder.push(" OFFSET ").push_bind(offset as i64);
         }
 
-        let mut rows = builder.build().fetch(&self.pool);
-        let mut items = Vec::new();
-        while let Some(row) = rows.try_next().await.map_postgres_err()? {
-            items.push(map_usage_row(&row, false)?);
-        }
-        Ok(items)
+        fetch_usage_page(&self.pool, builder, query.newest_first).await
     }
 
     pub async fn count_usage_audits(
@@ -8347,7 +8362,7 @@ ORDER BY date ASC
         user_id: Option<&str>,
         limit: usize,
     ) -> Result<Vec<StoredRequestUsageAudit>, DataLayerError> {
-        let mut builder = QueryBuilder::<Postgres>::new(LIST_RECENT_USAGE_AUDITS_PREFIX);
+        let mut builder = usage_page_query(LIST_RECENT_USAGE_AUDITS_PREFIX);
         if let Some(user_id) = user_id {
             builder
                 .push(" WHERE \"usage\".user_id = ")
@@ -8358,13 +8373,7 @@ ORDER BY date ASC
             .push_bind(i64::try_from(limit).map_err(|_| {
                 DataLayerError::InvalidInput(format!("invalid recent usage limit: {limit}"))
             })?);
-        let query = builder.build();
-        let mut rows = query.fetch(&self.pool);
-        let mut items = Vec::new();
-        while let Some(row) = rows.try_next().await.map_postgres_err()? {
-            items.push(map_usage_row(&row, false)?);
-        }
-        Ok(items)
+        fetch_usage_page(&self.pool, builder, true).await
     }
 
     pub async fn summarize_total_tokens_by_api_key_ids(
@@ -12133,6 +12142,28 @@ fn map_usage_row(
         .map(|value| to_u64(value, "usage.cache_read_input_tokens"))
         .transpose()?
         .unwrap_or_default();
+    usage.effective_input_tokens = row_try_get_optional::<i64>(row, "effective_input_tokens")?
+        .map(|value| value.max(0) as u64);
+    usage.total_input_context =
+        row_try_get_optional::<i64>(row, "total_input_context")?.map(|value| value.max(0) as u64);
+    // The audit API exposes cache-inclusive input for these upstream formats.
+    if let Some(context) = usage.total_input_context {
+        let family = usage
+            .endpoint_api_format
+            .as_deref()
+            .or(usage.api_format.as_deref())
+            .unwrap_or_default()
+            .split(':')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        if matches!(family.as_str(), "openai" | "gemini" | "google")
+            && (usage.cache_read_input_tokens > 0 || usage.cache_creation_input_tokens > 0)
+        {
+            usage.input_tokens = context;
+        }
+    }
     usage.cache_creation_cost_usd = row
         .try_get::<f64, _>("cache_creation_cost_usd")
         .map_postgres_err()?;
@@ -12172,6 +12203,12 @@ fn map_usage_row(
         resolve_compressed_bodies,
     )?;
     let mut request_metadata: Option<Value> = row.try_get("request_metadata").map_postgres_err()?;
+    if let Some(Value::Object(timings)) = row_try_get_optional(row, "list_timings")? {
+        let metadata = request_metadata.get_or_insert_with(|| Value::Object(Map::new()));
+        if let Some(metadata) = metadata.as_object_mut() {
+            metadata.extend(timings);
+        }
+    }
     if let Some(snapshot) = row_try_get_optional::<Value>(row, "legacy_billing_snapshot")? {
         let metadata = request_metadata.get_or_insert_with(|| Value::Object(Map::new()));
         if let Some(metadata) = metadata.as_object_mut() {

@@ -23,8 +23,9 @@ pub(crate) use self::model::{
     set_admin_external_models_source_url_for_tests, ADMIN_EXTERNAL_MODELS_CONFIG_MUTATION_LOCK_KEY,
 };
 pub(crate) use self::observability::{
-    admin_stats_bad_request_response, maybe_build_local_admin_usage_response, parse_bounded_u32,
-    round_to, AdminStatsTimeRange, AdminStatsUsageFilter,
+    admin_stats_bad_request_response, build_usage_detail_response,
+    maybe_build_local_admin_usage_response, parse_bounded_u32, round_to, AdminStatsTimeRange,
+    AdminStatsUsageFilter,
 };
 pub(crate) use self::provider::oauth::duplicates::find_duplicate_provider_oauth_key;
 pub(crate) use self::provider::oauth::errors::build_internal_control_error_response;

@@ -21,6 +21,8 @@ SELECT
   "usage".has_format_conversion,
   "usage".is_stream,
   "usage".input_tokens::integer AS input_tokens,
+  "usage".effective_input_tokens,
+  "usage".total_input_context,
   "usage".output_tokens::integer AS output_tokens,
   "usage".total_tokens::integer AS total_tokens,
   "usage".cache_creation_input_tokens::integer AS cache_creation_input_tokens,

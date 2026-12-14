@@ -1320,6 +1320,9 @@ fn admin_usage_active_request_json(
         "request_type": item.request_type,
         "input_tokens": item.input_tokens,
         "effective_input_tokens": admin_usage_effective_input_tokens(item),
+        "total_tokens": admin_usage_total_tokens(item),
+        "rate_multiplier": item.settlement_rate_multiplier(),
+        "time_pricing": item.settlement_time_pricing(),
         "output_tokens": item.output_tokens,
         "cache_creation_input_tokens": cache_creation_input_tokens,
         "cache_creation_ephemeral_5m_input_tokens": item.cache_creation_ephemeral_5m_input_tokens,
@@ -1522,7 +1525,7 @@ pub fn admin_usage_record_json(
         .expect("admin usage record payload should be an object");
     object.insert(
         "time_pricing".to_string(),
-        json!(admin_usage_time_pricing(item)),
+        json!(item.settlement_time_pricing()),
     );
     object.insert(
         "end_to_end_time_ms".to_string(),
@@ -1605,14 +1608,10 @@ pub fn admin_usage_record_json(
     payload
 }
 
-fn admin_usage_time_pricing(item: &StoredRequestUsageAudit) -> Option<Value> {
-    item.request_metadata
-        .as_ref()
-        .and_then(|metadata| metadata.pointer("/settlement_snapshot/pricing_snapshot/time_pricing"))
-        .cloned()
-}
-
 pub fn admin_usage_total_tokens(item: &StoredRequestUsageAudit) -> u64 {
+    if item.total_input_context.is_some() {
+        return item.total_tokens;
+    }
     admin_usage_effective_input_tokens(item)
         .saturating_add(item.output_tokens)
         .saturating_add(admin_usage_cache_creation_tokens(item))
@@ -1631,6 +1630,9 @@ pub fn admin_usage_cache_creation_tokens(item: &StoredRequestUsageAudit) -> u64 
 }
 
 pub fn admin_usage_total_input_context(item: &StoredRequestUsageAudit) -> u64 {
+    if let Some(context) = item.total_input_context {
+        return context;
+    }
     let api_format = item
         .endpoint_api_format
         .as_deref()
@@ -1648,6 +1650,9 @@ pub fn admin_usage_total_input_context(item: &StoredRequestUsageAudit) -> u64 {
 }
 
 pub fn admin_usage_effective_input_tokens(item: &StoredRequestUsageAudit) -> u64 {
+    if let Some(input) = item.effective_input_tokens {
+        return input;
+    }
     let api_format = item
         .endpoint_api_format
         .as_deref()
@@ -2996,6 +3001,9 @@ mod tests {
             assert_eq!(record["time_pricing"]["timezone"], "Asia/Shanghai");
             assert_eq!(record["time_pricing"]["window_id"], expected_window);
             assert_eq!(record["time_pricing"]["price_multiplier"], multiplier);
+            let active = admin_usage_active_request_json(&item, None, None, None);
+            assert_eq!(active["time_pricing"], record["time_pricing"]);
+            assert_eq!(active["total_tokens"], record["total_tokens"]);
         }
     }
 
@@ -4047,6 +4055,35 @@ mod tests {
         assert_eq!(payload["cache_creation_ephemeral_5m_input_tokens"], 12);
         assert_eq!(payload["cache_creation_ephemeral_1h_input_tokens"], 8);
         assert_eq!(payload["total_tokens"], 40);
+    }
+
+    #[test]
+    fn admin_usage_prefers_materialized_token_counts_including_zero() {
+        for effective in [476, 0] {
+            let item = StoredRequestUsageAudit {
+                input_tokens: 476,
+                effective_input_tokens: Some(effective),
+                total_input_context: Some(106496 + effective),
+                total_tokens: 106554 + effective,
+                cache_read_input_tokens: 106496,
+                output_tokens: 58,
+                ..sample_usage("completed", Some(200), None)
+            };
+            let payload = admin_usage_record_json(
+                &item,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                false,
+                false,
+                None,
+            );
+            assert_eq!(payload["effective_input_tokens"], effective);
+            assert_eq!(payload["total_tokens"], 106554 + effective);
+            assert_eq!(
+                super::admin_usage_total_input_context(&item),
+                106496 + effective
+            );
+        }
     }
 
     #[test]

@@ -66,6 +66,16 @@ pub(crate) async fn maybe_build_local_admin_usage_response(
     .await
 }
 
+pub(crate) async fn build_user_usage_detail_response(
+    state: &AdminAppState<'_>,
+    usage_id: &str,
+    query: Option<&str>,
+    owner_id: &str,
+) -> Result<Response<Body>, GatewayError> {
+    crate::handlers::admin::build_usage_detail_response(state, usage_id, query, Some(owner_id))
+        .await
+}
+
 pub(crate) fn admin_stats_bad_request_response(detail: String) -> Response<Body> {
     admin_stats_bad_request_response_impl(detail)
 }

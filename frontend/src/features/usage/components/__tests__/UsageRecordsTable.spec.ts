@@ -230,6 +230,29 @@ describe('UsageRecordsTable', () => {
     expect(root.textContent).toContain('非高峰')
   })
 
+  it('shows settled tokens, the channel multiplier and end-to-end retry timings', () => {
+    const root = mountUsageRecordsTable([buildRecord({
+      api_format: 'openai:responses',
+      input_tokens: 106972,
+      effective_input_tokens: 476,
+      cache_read_input_tokens: 106496,
+      output_tokens: 58,
+      total_tokens: 107030,
+      provider_key_name: 'test-channel',
+      rate_multiplier: 0.166667,
+      has_retry: true,
+      first_byte_time_ms: 4802,
+      response_time_ms: 9622,
+      end_to_end_first_byte_time_ms: 35232,
+      end_to_end_time_ms: 40053,
+    })])
+
+    expect(root.textContent).toContain('476 / 58')
+    expect(root.textContent).toContain('(0.166667x)')
+    expect(root.textContent).toContain('35.23s / 40.05s')
+    expect(root.querySelector('[data-usage-attempt-marker="retry"]')).not.toBeNull()
+  })
+
   it('shows output TPS after the request completes', () => {
     const root = mountUsageRecordsTable([buildRecord()])
 

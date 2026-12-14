@@ -3101,6 +3101,8 @@ impl UsageWriteRepository for InMemoryUsageReadRepository {
             has_format_conversion: usage.has_format_conversion.unwrap_or(false),
             is_stream: usage.is_stream.unwrap_or(false),
             input_tokens: usage.input_tokens.unwrap_or_default(),
+            effective_input_tokens: None,
+            total_input_context: None,
             output_tokens: usage.output_tokens.unwrap_or_default(),
             total_tokens,
             cache_creation_input_tokens: usage.cache_creation_input_tokens.unwrap_or_else(|| {

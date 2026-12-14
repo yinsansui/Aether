@@ -557,6 +557,7 @@ async function pollActiveRequests() {
         // 进行中状态也需要持续更新（provider/key/TTFB 可能在 streaming 后才落库）
         record.input_tokens = update.input_tokens
         record.effective_input_tokens = update.effective_input_tokens ?? record.effective_input_tokens
+        record.total_tokens = update.total_tokens ?? record.total_tokens
         record.output_tokens = update.output_tokens
         record.cache_creation_input_tokens = update.cache_creation_input_tokens ?? undefined
         record.cache_creation_ephemeral_5m_input_tokens =
@@ -566,7 +567,10 @@ async function pollActiveRequests() {
         record.cache_read_input_tokens = update.cache_read_input_tokens ?? undefined
         record.cost = update.cost
         record.actual_cost = update.actual_cost ?? undefined
-        record.rate_multiplier = update.rate_multiplier ?? undefined
+        record.rate_multiplier = update.rate_multiplier ?? record.rate_multiplier
+        record.time_pricing = update.time_pricing ?? record.time_pricing
+        record.end_to_end_time_ms = update.end_to_end_time_ms ?? record.end_to_end_time_ms
+        record.end_to_end_first_byte_time_ms = update.end_to_end_first_byte_time_ms ?? record.end_to_end_first_byte_time_ms
         const responseTiming = mergeUsageRecordResponseTiming(
           {
             response_time_ms: record.response_time_ms,

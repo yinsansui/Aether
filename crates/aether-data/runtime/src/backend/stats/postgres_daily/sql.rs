@@ -173,11 +173,15 @@ SELECT
             AS DOUBLE PRECISION
     ) AS actual_total_cost,
     CAST(
-        COALESCE(SUM(input_cost_usd) FILTER (WHERE status NOT IN ('pending', 'streaming') AND provider_name NOT IN ('unknown', 'pending')), 0)
+        COALESCE(SUM(CASE WHEN jsonb_typeof(costs->'input_cost') = 'number'
+            THEN (costs->>'input_cost')::numeric ELSE input_cost_usd END)
+            FILTER (WHERE status NOT IN ('pending', 'streaming') AND provider_name NOT IN ('unknown', 'pending')), 0)
             AS DOUBLE PRECISION
     ) AS input_cost,
     CAST(
-        COALESCE(SUM(output_cost_usd) FILTER (WHERE status NOT IN ('pending', 'streaming') AND provider_name NOT IN ('unknown', 'pending')), 0)
+        COALESCE(SUM(CASE WHEN jsonb_typeof(costs->'output_cost') = 'number'
+            THEN (costs->>'output_cost')::numeric ELSE output_cost_usd END)
+            FILTER (WHERE status NOT IN ('pending', 'streaming') AND provider_name NOT IN ('unknown', 'pending')), 0)
             AS DOUBLE PRECISION
     ) AS output_cost,
     CAST(
@@ -220,6 +224,12 @@ SELECT
         COUNT(DISTINCT provider_name) FILTER (WHERE status NOT IN ('pending', 'streaming') AND provider_name NOT IN ('unknown', 'pending')) AS BIGINT
     ) AS unique_providers
 FROM usage_billing_facts AS usage
+-- The billing view only has placeholders for the two cost components.
+LEFT JOIN (
+    SELECT a.created_at, a.request_id, a.settlement_snapshot->'cost_breakdown' AS costs
+    FROM public.usage_audit_payloads AS a
+    WHERE a.created_at >= $1 AND a.created_at < $2
+) AS audit USING (created_at, request_id)
 WHERE created_at >= $1
   AND created_at < $2
 "#;
@@ -2443,6 +2453,17 @@ mod tests {
         assert_eq!(sql.matches("AND created_at < $2").count(), 1);
         assert!(!sql.contains("MATERIALIZED"));
         assert!(!sql.contains("bucket_usage"));
+    }
+
+    #[test]
+    fn daily_costs_use_the_matching_partitioned_settlement_breakdown() {
+        let sql = SELECT_STATS_DAILY_AGGREGATE_SQL;
+        assert!(sql.contains("a.settlement_snapshot->'cost_breakdown'"));
+        assert!(sql.contains("a.created_at >= $1 AND a.created_at < $2"));
+        assert!(sql.contains("USING (created_at, request_id)"));
+        for key in ["input_cost", "output_cost"] {
+            assert!(sql.contains(&format!("(costs->>'{key}')::numeric")));
+        }
     }
 
     #[test]

@@ -1499,6 +1499,7 @@ const displayInputTokens = computed(() => {
   return getEffectiveInputTokens({
     effective_input_tokens: detail.value.effective_input_tokens,
     input_tokens: detail.value.input_tokens ?? detail.value.tokens?.input,
+    cache_creation_input_tokens: totalCacheCreationTokens.value,
     cache_read_input_tokens: detail.value.cache_read_input_tokens,
     api_format: detail.value.api_format,
     endpoint_api_format: detail.value.endpoint_api_format,
@@ -2420,7 +2421,7 @@ const _totalInputContext = computed(() => {
   }
 
   // 否则手动计算
-  const input = detail.value.tokens?.input || detail.value.input_tokens || 0
+  const input = displayInputTokens.value
   const cacheCreation = totalCacheCreationTokens.value
   const cacheRead = detail.value.cache_read_input_tokens || 0
   return input + cacheCreation + cacheRead

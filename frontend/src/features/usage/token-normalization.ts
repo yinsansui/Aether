@@ -35,19 +35,16 @@ export function getCacheReadTokens(usage: UsageTokenLike): number {
 }
 
 export function getEffectiveInputTokens(usage: UsageTokenLike): number {
-  const explicit = toNonNegativeNumber(usage.effective_input_tokens)
-  if (explicit > 0) {
+  const explicit = usage.effective_input_tokens
+  if (typeof explicit === 'number' && Number.isFinite(explicit) && explicit >= 0) {
     return explicit
   }
 
   const inputTokens = toNonNegativeNumber(usage.input_tokens)
   const cacheReadTokens = toNonNegativeNumber(usage.cache_read_input_tokens)
-  if (inputTokens === 0 || cacheReadTokens === 0) {
-    return inputTokens
-  }
-
   switch (apiFamily(usage.endpoint_api_format || usage.api_format)) {
     case 'openai':
+      return Math.max(inputTokens - cacheReadTokens - getCacheCreationTokens(usage), 0)
     case 'gemini':
     case 'google':
       return Math.max(inputTokens - cacheReadTokens, 0)

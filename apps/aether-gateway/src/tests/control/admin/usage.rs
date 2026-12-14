@@ -1789,6 +1789,26 @@ async fn gateway_usage_record_attempt_flags_follow_request_candidate_timeline() 
     assert_eq!(record_by_id("usage-real-fallback")["has_retry"], false);
     assert_eq!(record_by_id("usage-real-retry")["has_fallback"], false);
     assert_eq!(record_by_id("usage-real-retry")["has_retry"], true);
+    for id in [
+        "usage-real-retry",
+        "usage-real-fallback",
+        "usage-non-fallback-secondary",
+    ] {
+        let detail: serde_json::Value = admin_request(reqwest::Client::new().get(format!(
+            "{gateway_url}/api/admin/usage/{id}?include_bodies=false"
+        )))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+        for flag in ["has_retry", "has_fallback"] {
+            assert_eq!(detail[flag], record_by_id(id)[flag], "{id} {flag}");
+        }
+    }
 
     let fallback_response = admin_request(reqwest::Client::new().get(format!(
         "{gateway_url}/api/admin/usage/records?start_date=2024-03-21&end_date=2024-03-22&tz_offset_minutes=0&status=has_fallback&limit=10&offset=0"

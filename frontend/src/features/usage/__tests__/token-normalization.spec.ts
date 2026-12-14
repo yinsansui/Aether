@@ -3,6 +3,14 @@ import { describe, expect, it } from 'vitest'
 import { getCacheCreationTokens, getCacheReadTokens, getEffectiveInputTokens } from '../token-normalization'
 
 describe('usage token normalization', () => {
+  it('uses settled input even when the entire input was cached', () => {
+    const usage = { api_format: 'openai:responses', input_tokens: 476, cache_read_input_tokens: 106496 }
+    expect(getEffectiveInputTokens({ ...usage, effective_input_tokens: 476 })).toBe(476)
+    expect(getEffectiveInputTokens({ ...usage, input_tokens: 106972, effective_input_tokens: 0 })).toBe(0)
+    expect(getEffectiveInputTokens({ ...usage, input_tokens: 106972 })).toBe(476)
+    expect(getEffectiveInputTokens({ ...usage, input_tokens: 106972, cache_creation_input_tokens: 476 })).toBe(0)
+  })
+
   it('prefers explicit cache creation totals when present', () => {
     expect(getCacheCreationTokens({
       cache_creation_input_tokens: 18,

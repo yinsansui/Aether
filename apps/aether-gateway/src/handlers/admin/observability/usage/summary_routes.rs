@@ -82,9 +82,9 @@ fn apply_admin_usage_status_filter(query: &mut UsageAuditListQuery, status: Opti
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-struct AdminUsageAttemptFlags {
-    has_fallback: bool,
-    has_retry: bool,
+pub(super) struct AdminUsageAttemptFlags {
+    pub(super) has_fallback: bool,
+    pub(super) has_retry: bool,
 }
 
 fn admin_usage_attempt_status_filter(status: Option<&str>) -> Option<&'static str> {
@@ -133,7 +133,7 @@ fn admin_usage_final_candidate_index(
     })
 }
 
-fn admin_usage_attempt_flags_from_candidates(
+pub(super) fn admin_usage_attempt_flags_from_candidates(
     item: &StoredRequestUsageAudit,
     candidates: &[StoredRequestCandidate],
 ) -> AdminUsageAttemptFlags {

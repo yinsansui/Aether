@@ -1894,6 +1894,8 @@ async fn upsert_preserves_existing_legacy_display_columns_when_new_write_omits_t
         is_stream: false,
         client_family: None,
         input_tokens: 10,
+        effective_input_tokens: None,
+        total_input_context: None,
         output_tokens: 20,
         total_tokens: 30,
         cache_creation_input_tokens: 0,

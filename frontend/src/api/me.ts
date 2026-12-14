@@ -1,6 +1,7 @@
 import apiClient from './client'
 import { dashboardApi, type RequestBodyField } from './dashboard'
 import type { ImageProgress } from './requestTrace'
+import type { UsageRecord as UsageListRecord } from './usageRecords'
 import type { ActivityHeatmap } from '@/types/activity'
 import type { TieredPricingConfig } from './endpoints/types'
 import { cachedRequest, buildCacheKey } from '@/utils/cache'
@@ -69,6 +70,7 @@ export interface UsageRecordDetail {
   cost: number  // 官方费率
   actual_cost?: number  // 倍率消耗（仅管理员可见）
   rate_multiplier?: number  // 成本倍率（仅管理员可见）
+  time_pricing?: UsageListRecord['time_pricing']
   response_time_ms?: number | null
   first_byte_time_ms?: number | null
   end_to_end_time_ms?: number | null
@@ -381,6 +383,8 @@ export const meApi = {
       cost: number
       actual_cost?: number | null
       rate_multiplier?: number | null
+      time_pricing?: UsageListRecord['time_pricing']
+      total_tokens?: number | null
       response_time_ms: number | null
       first_byte_time_ms: number | null
       end_to_end_time_ms?: number | null
@@ -427,6 +431,8 @@ export const meApi = {
       cost: number
       actual_cost?: number | null
       rate_multiplier?: number | null
+      time_pricing?: UsageListRecord['time_pricing']
+      total_tokens?: number | null
       response_time_ms: number | null
       first_byte_time_ms: number | null
       end_to_end_time_ms?: number | null

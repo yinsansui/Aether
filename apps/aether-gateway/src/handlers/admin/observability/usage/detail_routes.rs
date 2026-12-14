@@ -8,7 +8,8 @@ use super::replay::{
     build_admin_usage_detail_payload, build_admin_usage_replay_response,
 };
 use super::summary_routes::{
-    admin_usage_terminal_candidate_state_override, apply_admin_usage_state_override,
+    admin_usage_attempt_flags_from_candidates, admin_usage_terminal_candidate_state_override,
+    apply_admin_usage_state_override,
 };
 use crate::handlers::admin::request::{AdminAppState, AdminRequestContext};
 use crate::handlers::admin::shared::{attach_admin_audit_response, query_param_bool};
@@ -466,9 +467,8 @@ pub(crate) async fn build_usage_detail_response(
         .error_message
         .as_deref()
         .and_then(aether_data_contracts::repository::usage::sanitize_usage_error_message);
-    if matches!(detail_item.status.as_str(), "pending" | "streaming")
-        && state.has_request_candidate_data_reader()
-    {
+    let mut attempt_flags = None;
+    if state.has_request_candidate_data_reader() {
         let mut candidates = state
             .app()
             .read_request_candidates_by_request_id(&detail_item.request_id)
@@ -476,8 +476,18 @@ pub(crate) async fn build_usage_detail_response(
         if let Some(owner) = owner_id {
             candidates.retain(|candidate| candidate.user_id.as_deref() == Some(owner));
         }
-        if let Some(override_payload) = admin_usage_terminal_candidate_state_override(&candidates) {
-            apply_admin_usage_state_override(&mut detail_item, &override_payload);
+        if matches!(detail_item.status.as_str(), "pending" | "streaming") {
+            if let Some(override_payload) =
+                admin_usage_terminal_candidate_state_override(&candidates)
+            {
+                apply_admin_usage_state_override(&mut detail_item, &override_payload);
+            }
+        }
+        if !candidates.is_empty() {
+            attempt_flags = Some(admin_usage_attempt_flags_from_candidates(
+                &detail_item,
+                &candidates,
+            ));
         }
     }
     let mut body_load_errors = serde_json::Map::new();
@@ -545,6 +555,10 @@ pub(crate) async fn build_usage_detail_response(
         },
         &default_headers,
     );
+    if let Some(flags) = attempt_flags {
+        payload["has_retry"] = json!(flags.has_retry);
+        payload["has_fallback"] = json!(flags.has_fallback);
+    }
     if let Some(field) = body_field {
         payload[field.as_storage_field()] = match field {
             UsageBodyField::RequestBody => request_body,

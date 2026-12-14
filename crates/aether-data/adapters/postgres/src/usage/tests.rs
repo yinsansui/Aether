@@ -186,7 +186,14 @@ INSERT INTO usage_settlement_snapshots (
     price_per_request, cache_creation_price_per_1m, cache_read_price_per_1m,
     settlement_snapshot, billing_dimensions, wallet_balance_before, wallet_balance_after, rate_multiplier
 ) VALUES ('c-request-1', 'settled', 60, 50, 0.25, 0.125, 4, 0.02, 0.03, 0.04,
-          '{"schema_version":"v3"}', '{"dimensions":{"input_tokens":60}}', 50, 49.875, 0.5);
+          '{"schema_version":"v3","pricing_snapshot":{"time_pricing":{"price_multiplier":1.5}}}',
+          '{"dimensions":{"input_tokens":60}}', 50, 49.875, 0.5);
+UPDATE usage SET input_tokens = 106972, cache_read_input_tokens = 106496, output_tokens = 58
+WHERE request_id = 'c-request-2';
+INSERT INTO usage_settlement_snapshots (
+    request_id, billing_status, billing_input_tokens, billing_effective_input_tokens,
+    billing_cache_read_tokens, billing_output_tokens, input_price_per_1m
+) VALUES ('c-request-2', 'settled', 476, 476, 106496, 58, 0.051515);
 SELECT public.ensure_usage_partition_for_timestamp('2001-01-09 12:00:00+00');
 "#,
     )
@@ -248,6 +255,30 @@ ANALYZE usage_audit_payloads;
     assert_eq!(repository.count_usage_audits(&filter).await.unwrap(), 12);
     let listed = repository.list_usage_audits(&filter).await.unwrap();
     assert_eq!(listed.len(), 12);
+    let priced = listed.iter().find(|row| row.id == "c-id-1").unwrap();
+    assert_eq!(priced.settlement_rate_multiplier(), Some(0.5));
+    assert_eq!(priced.settlement_cache_creation_price_per_1m(), Some(0.03));
+    assert_eq!(priced.settlement_cache_read_price_per_1m(), Some(0.04));
+    assert_eq!(
+        priced.request_metadata.as_ref().unwrap()["settlement_snapshot"]["pricing_snapshot"]
+            ["time_pricing"]["price_multiplier"],
+        1.5
+    );
+    let cached = listed.iter().find(|row| row.id == "c-id-2").unwrap();
+    assert_eq!(cached.settlement_input_price_per_1m(), Some(0.051515));
+    let detail = repository.find_by_id("c-id-2").await.unwrap().unwrap();
+    let by_request = repository
+        .find_by_request_id("c-request-2")
+        .await
+        .unwrap()
+        .unwrap();
+    let batch = repository.list_by_ids(&["c-id-2".into()]).await.unwrap();
+    for row in [cached, &detail, &by_request, &batch[0]] {
+        assert_eq!(row.input_tokens, 106972);
+        assert_eq!(row.effective_input_tokens, Some(476));
+        assert_eq!(row.total_input_context, Some(106972));
+        assert_eq!(row.total_tokens, 107030);
+    }
     assert_eq!(listed[0].username.as_deref(), Some("Stage C User"));
     assert_eq!(listed[0].api_key_name.as_deref(), Some("Stage C Key"));
     assert_eq!(
@@ -260,6 +291,10 @@ ANALYZE usage_audit_payloads;
             "websocket_transport": "websocket",
             "usage_available": true,
             "usage_pricing_available": false,
+            "end_to_end_time_ms": 123,
+            "end_to_end_first_byte_time_ms": 45,
+            "rate_multiplier": 1.0,
+            "price_per_request": 0.02,
         }))
     );
     assert_eq!(listed[0].created_at_unix_ms, from_secs + 12 * 3600 + 10);

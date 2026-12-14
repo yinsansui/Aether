@@ -30,6 +30,8 @@ export interface UsageRecord {
   cache_read_input_tokens?: number
   total_tokens: number
   cost?: number
+  rate_multiplier?: number | null
+  time_pricing?: UsageListRecord['time_pricing']
   response_time?: number
   response_time_ms?: number | null
   first_byte_time_ms?: number | null
@@ -593,6 +595,8 @@ export const usageApi = {
       cost: number
       actual_cost?: number | null
       rate_multiplier?: number | null
+      time_pricing?: UsageListRecord['time_pricing']
+      total_tokens?: number | null
       response_time_ms: number | null
       first_byte_time_ms: number | null
       end_to_end_time_ms?: number | null
@@ -660,6 +664,8 @@ export const usageApi = {
       cost: number
       actual_cost?: number | null
       rate_multiplier?: number | null
+      time_pricing?: UsageListRecord['time_pricing']
+      total_tokens?: number | null
       response_time_ms: number | null
       first_byte_time_ms: number | null
       end_to_end_time_ms?: number | null
