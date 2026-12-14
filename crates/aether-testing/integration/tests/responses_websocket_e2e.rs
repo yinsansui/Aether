@@ -62,6 +62,7 @@ const PROVIDER_MODEL_ID: &str = "provider-model-responses-ws-e2e";
 const API_KEY_ID: &str = "api-key-responses-ws-e2e";
 const PUBLIC_MODEL: &str = "gpt-responses-ws-e2e";
 const UPSTREAM_MODEL: &str = "gpt-responses-ws-upstream";
+const NON_GPT_MODEL: &str = "claude-opus-5-5";
 
 /// 2100-01-01，保证 oauth 凭证在测试期间不会被判为过期。
 const FAR_FUTURE_UNIX_SECS: u64 = 4_102_444_800;
@@ -89,13 +90,69 @@ async fn http_only_provider_declines_codex_turn_before_upgrade() -> Result<(), B
         .await?;
     pool.close().await;
 
-    let result = tokio_tungstenite::connect_async(harness.codex_turn_request()?).await;
+    let result = tokio_tungstenite::connect_async(harness.codex_turn_request(PUBLIC_MODEL)?).await;
     let Err(tokio_tungstenite::tungstenite::Error::Http(response)) = result else {
         return Err("expected an HTTP rejection before the WebSocket upgrade".into());
     };
     assert_eq!(response.status(), http::StatusCode::UPGRADE_REQUIRED);
     assert_eq!(harness.upstream.connections(), 0);
     assert!(harness.usage_audits().await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn non_gpt_create_closes_the_socket_and_declines_the_retry_handshake() -> Result<(), BoxError>
+{
+    let harness = Harness::start(UpstreamBehavior::CompleteEveryTurn).await?;
+    let mut gpt_turns = 0;
+    for (model, switch, continue_turn) in [
+        (NON_GPT_MODEL, false, false),
+        ("deepseek-flash", true, false),
+        (NON_GPT_MODEL, true, true),
+    ] {
+        let mut event = json!({"model": model, "input": "HTTP only"});
+        let mut client = if switch {
+            let mut client = harness
+                .connect_request(harness.codex_turn_request(PUBLIC_MODEL)?)
+                .await?;
+            client
+                .send(response_create(json!({"input": "first"})))
+                .await?;
+            let completed = receive_event(&mut client, "response.completed").await?;
+            if continue_turn {
+                event["previous_response_id"] = completed["response"]["id"].clone();
+            }
+            gpt_turns += 1;
+            client
+        } else {
+            // No model hint at upgrade time. The first frame identifies the model.
+            harness.connect().await?
+        };
+        client.send(response_create(event)).await?;
+        let event = receive_error_or_close(&mut client)
+            .await?
+            .ok_or("missing error")?;
+        assert_eq!(event["status"], 503);
+        assert_eq!(event["error"]["code"], "responses_provider_unavailable");
+        let close = tokio::time::timeout(RECEIVE_TIMEOUT, client.next()).await?;
+        let Some(Ok(Message::Close(Some(frame)))) = close else {
+            return Err(format!("expected a retryable close, got {close:?}").into());
+        };
+        assert_eq!(u16::from(frame.code), 1013);
+
+        let retry = harness.codex_turn_request(model)?;
+        let Err(tokio_tungstenite::tungstenite::Error::Http(response)) =
+            tokio_tungstenite::connect_async(retry).await
+        else {
+            return Err("expected an HTTP rejection on retry".into());
+        };
+        assert_eq!(response.status(), http::StatusCode::UPGRADE_REQUIRED);
+        assert_eq!(harness.upstream.observed_events().await.len(), gpt_turns);
+        let audits = harness
+            .usage_audits_where(gpt_turns, "billed GPT turns", is_billed)
+            .await?;
+        assert_eq!(audits.len(), gpt_turns);
+    }
     Ok(())
 }
 
@@ -106,7 +163,7 @@ async fn continuation_reuses_one_upstream_connection_and_bills_both_turns() -> R
 {
     let harness = Harness::start(UpstreamBehavior::CompleteEveryTurn).await?;
     let mut client = harness
-        .connect_request(harness.codex_turn_request()?)
+        .connect_request(harness.codex_turn_request(PUBLIC_MODEL)?)
         .await?;
 
     client
@@ -120,6 +177,7 @@ async fn continuation_reuses_one_upstream_connection_and_bills_both_turns() -> R
 
     client
         .send(response_create(json!({
+            "model": PUBLIC_MODEL.to_ascii_uppercase(),
             "previous_response_id": "resp-e2e-1",
             "input": "second turn"
         })))
@@ -167,13 +225,14 @@ async fn continuation_reuses_one_upstream_connection_and_bills_both_turns() -> R
         .usage_audits_where(2, "billed turns", is_billed)
         .await?;
     assert_eq!(audits.len(), 2, "each response.create bills separately");
+    assert_eq!(audits[0].model, PUBLIC_MODEL);
+    assert_eq!(audits[1].model, PUBLIC_MODEL.to_ascii_uppercase());
     for audit in &audits {
         assert!(
             audit.is_websocket(),
             "turns are recorded as WebSocket usage, metadata: {:?}",
             audit.request_metadata
         );
-        assert_eq!(audit.model, PUBLIC_MODEL);
         assert_eq!(audit.input_tokens, INPUT_TOKENS);
         assert_eq!(audit.output_tokens, OUTPUT_TOKENS);
         assert_eq!(audit.total_tokens, INPUT_TOKENS + OUTPUT_TOKENS);
@@ -1046,9 +1105,9 @@ impl Harness {
         Ok(request)
     }
 
-    fn codex_turn_request(&self) -> Result<http::Request<()>, BoxError> {
+    fn codex_turn_request(&self, model: &str) -> Result<http::Request<()>, BoxError> {
         let mut request = self.authorized_request()?;
-        let metadata = json!({"request_kind": "turn", "model": PUBLIC_MODEL});
+        let metadata = json!({"request_kind": "turn", "model": model});
         request.headers_mut().insert(
             "x-codex-turn-metadata",
             http::HeaderValue::from_str(&metadata.to_string())?,
@@ -1576,26 +1635,28 @@ async fn prepare_and_seed_database(
     }
 
     seed_provider_catalog(&backends, upstream_base_url, fixture).await?;
-    seed_models(&backends).await?;
+    seed_model(
+        &backends,
+        GLOBAL_MODEL_ID,
+        PROVIDER_MODEL_ID,
+        PUBLIC_MODEL,
+        UPSTREAM_MODEL,
+    )
+    .await?;
+    seed_model(
+        &backends,
+        "global-claude",
+        "provider-claude",
+        NON_GPT_MODEL,
+        NON_GPT_MODEL,
+    )
+    .await?;
     let user_id = seed_user(&backends).await?;
     seed_client_api_key(&backends, &user_id).await?;
     if redaction.is_enabled() {
         seed_chat_pii_redaction(&backends).await?;
     }
 
-    let candidates = backends
-        .read()
-        .minimal_candidate_selection()
-        .ok_or("candidate selection reader unavailable")?
-        .list_for_exact_api_format_and_requested_model("openai:responses", PUBLIC_MODEL)
-        .await?;
-    if !candidates.iter().any(|candidate| {
-        candidate.provider_id == PROVIDER_ID
-            && candidate.endpoint_id == ENDPOINT_ID
-            && candidate.key_id == PROVIDER_KEY_ID
-    }) {
-        return Err("seeded Responses WebSocket candidate is not visible".into());
-    }
     drop(backends);
     Ok(())
 }
@@ -1708,7 +1769,7 @@ fn catalog_key(
         auth_config,
         None,
         Some(json!({"openai:responses": 1})),
-        Some(json!([PUBLIC_MODEL, UPSTREAM_MODEL])),
+        Some(json!([PUBLIC_MODEL, UPSTREAM_MODEL, NON_GPT_MODEL])),
         None,
         None,
         None,
@@ -1719,31 +1780,37 @@ fn catalog_key(
     ))
 }
 
-async fn seed_models(backends: &DataBackends) -> Result<(), BoxError> {
+async fn seed_model(
+    backends: &DataBackends,
+    global_id: &str,
+    provider_model_id: &str,
+    public_model: &str,
+    upstream_model: &str,
+) -> Result<(), BoxError> {
     let writer = backends
         .write()
         .global_models()
         .ok_or("global model writer unavailable")?;
     writer
         .create_admin_global_model(&CreateAdminGlobalModelRecord::new(
-            GLOBAL_MODEL_ID.to_string(),
-            PUBLIC_MODEL.to_string(),
-            PUBLIC_MODEL.to_string(),
+            global_id.to_string(),
+            public_model.to_string(),
+            public_model.to_string(),
             true,
             Some(0.0),
             None,
             Some(json!({"streaming": true, "chat": true})),
-            Some(json!({"model_mappings": [UPSTREAM_MODEL]})),
+            Some(json!({"model_mappings": [upstream_model]})),
         )?)
         .await?;
     writer
         .create_admin_provider_model(&UpsertAdminProviderModelRecord::new(
-            PROVIDER_MODEL_ID.to_string(),
+            provider_model_id.to_string(),
             PROVIDER_ID.to_string(),
-            GLOBAL_MODEL_ID.to_string(),
-            UPSTREAM_MODEL.to_string(),
+            global_id.to_string(),
+            upstream_model.to_string(),
             Some(json!([{
-                "name": UPSTREAM_MODEL,
+                "name": upstream_model,
                 "priority": 0,
                 "api_formats": ["openai:responses"],
                 "endpoint_ids": [ENDPOINT_ID]
@@ -1760,6 +1827,21 @@ async fn seed_models(backends: &DataBackends) -> Result<(), BoxError> {
             Some(json!({"responses_websocket_e2e": true})),
         )?)
         .await?;
+    let candidates = backends
+        .read()
+        .minimal_candidate_selection()
+        .ok_or("candidate selection reader unavailable")?
+        .list_for_exact_api_format_and_requested_model("openai:responses", public_model)
+        .await?;
+    if !candidates.iter().any(|candidate| {
+        candidate.provider_id == PROVIDER_ID
+            && candidate.endpoint_id == ENDPOINT_ID
+            && candidate.key_id == PROVIDER_KEY_ID
+    }) {
+        return Err(
+            format!("seeded Responses WebSocket candidate missing for {public_model}").into(),
+        );
+    }
     Ok(())
 }
 
@@ -1774,7 +1856,7 @@ async fn seed_user(backends: &DataBackends) -> Result<String, BoxError> {
             "user".to_string(),
             Some(vec![PROVIDER_ID.to_string()]),
             Some(vec!["openai:responses".to_string()]),
-            Some(vec![PUBLIC_MODEL.to_string()]),
+            Some(vec![PUBLIC_MODEL.to_string(), NON_GPT_MODEL.to_string()]),
             None,
         )
         .await?
@@ -1802,7 +1884,7 @@ async fn seed_client_api_key(backends: &DataBackends, user_id: &str) -> Result<(
             name: Some("Responses WebSocket E2E".to_string()),
             allowed_providers: Some(vec![PROVIDER_ID.to_string()]),
             allowed_api_formats: Some(vec!["openai:responses".to_string()]),
-            allowed_models: Some(vec![PUBLIC_MODEL.to_string()]),
+            allowed_models: Some(vec![PUBLIC_MODEL.to_string(), NON_GPT_MODEL.to_string()]),
             ip_rules: None,
             rate_limit: Some(0),
             concurrent_limit: None,

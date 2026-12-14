@@ -68,7 +68,16 @@ pub(crate) async fn responses_websocket(
         AuthenticatedAiWebSocketUpgradePreparation::Rejected(response) => return Ok(response),
     };
     let context = prepared.context();
-    if let Some(model) = codex_turn_model(&context.headers) {
+    let hint = codex_handshake_model(&context.headers);
+    let query_requires_http = context.uri.query().is_some_and(|query| {
+        url::form_urlencoded::parse(query.as_bytes())
+            .any(|(key, model)| key == "model" && !model.trim().is_empty() && !is_gpt_model(&model))
+    });
+    if query_requires_http || hint.as_ref().is_some_and(|(model, _)| !is_gpt_model(model)) {
+        return prepared.rejection_response(StatusCode::UPGRADE_REQUIRED, USE_HTTP_STREAMING);
+    }
+    // Prewarm can name a different model. Only probe GPT providers for a real turn.
+    if let Some((model, true)) = hint {
         let parts = request::build_planning_parts(context);
         let check = ResponsesWebSocketDecision::only_http_providers(
             prepared.state(),
@@ -81,10 +90,8 @@ pub(crate) async fn responses_websocket(
         // must leave the actual response.create in charge of routing.
         match tokio::time::timeout(Duration::from_millis(200), check).await {
             Ok(Ok(true)) => {
-                return prepared.rejection_response(
-                    StatusCode::UPGRADE_REQUIRED,
-                    "WebSocket is unavailable for this model. Use HTTP streaming.",
-                );
+                return prepared
+                    .rejection_response(StatusCode::UPGRADE_REQUIRED, USE_HTTP_STREAMING);
             }
             Ok(Ok(false)) => {}
             Ok(Err(error)) => tracing::debug!(
@@ -106,21 +113,28 @@ pub(crate) async fn responses_websocket(
     ))
 }
 
-fn codex_turn_model(headers: &HeaderMap) -> Option<String> {
+const USE_HTTP_STREAMING: &str = "WebSocket is unavailable for this model. Use HTTP streaming.";
+
+fn is_gpt_model(model: &str) -> bool {
+    model
+        .trim()
+        .get(.."gpt-".len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("gpt-"))
+}
+
+fn codex_handshake_model(headers: &HeaderMap) -> Option<(String, bool)> {
     let mut values = headers.get_all("x-codex-turn-metadata").iter();
     let value = values.next()?;
     if values.next().is_some() {
         return None;
     }
     let metadata: serde_json::Value = serde_json::from_slice(value.as_bytes()).ok()?;
-    // A 426 sticks to the thread. Prewarm can name a different model from
-    // the first turn, so wait for a real turn handshake before opting out.
-    if metadata.get("request_kind")?.as_str()? != "turn" {
-        return None;
-    }
-    request::validated_response_create_model(metadata.get("model")?)
-        .ok()
-        .map(str::to_owned)
+    let model = request::validated_response_create_model(metadata.get("model")?).ok()?;
+    let is_turn = metadata
+        .get("request_kind")
+        .and_then(serde_json::Value::as_str)
+        == Some("turn");
+    Some((model.to_owned(), is_turn))
 }
 
 const RESPONSES_WEBSOCKET_INGRESS_SPEC: WebSocketIngressSpec = WebSocketIngressSpec {

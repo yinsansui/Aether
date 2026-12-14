@@ -252,6 +252,11 @@ pub(super) async fn forward_client_message(
                     }
                 };
 
+            if !super::is_gpt_model(&requested_model) {
+                super::session::reject_http_only_model(client_socket).await;
+                return RelayDisposition::Close;
+            }
+
             // Build the per-turn planning shape before any policy check, then
             // derive one strong live control snapshot that every stage below
             // shares. The connection's Upgrade-time decision is only the

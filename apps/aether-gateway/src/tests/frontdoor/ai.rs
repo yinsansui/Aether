@@ -51,16 +51,17 @@ use wreq::ws::message::Message as WreqWsMessage;
 fn responses_websocket_preflight_respects_model_and_provider_access() {
     super::run_frontdoor_async_test("responses-ws-preflight", async {
         let rows: Vec<_> = [
-            ("http-only", "openai:chat", "flash"),
-            ("unset", "openai:responses", "flash"),
-            ("http-only", "openai:chat", "chat-only"),
-            ("http-only", "openai:responses", "shared"),
-            ("native", "openai:responses", "shared"),
-            ("native", "openai:responses", "fast"),
-            ("native", "openai:chat", "native-chat-only"),
-            ("native", "openai:chat", "flash"),
-            ("unset", "openai:responses", "default-off"),
-            ("missing", "openai:responses", "missing-provider"),
+            ("http-only", "openai:chat", "gpt-flash"),
+            ("unset", "openai:responses", "gpt-flash"),
+            ("http-only", "openai:chat", "gpt-chat-only"),
+            ("http-only", "openai:responses", "gpt-shared"),
+            ("native", "openai:responses", "gpt-shared"),
+            ("native", "openai:responses", "gpt-fast"),
+            ("native", "openai:responses", "claude-opus-5-5"),
+            ("native", "openai:chat", "gpt-native-chat-only"),
+            ("native", "openai:chat", "gpt-flash"),
+            ("unset", "openai:responses", "gpt-default-off"),
+            ("missing", "openai:responses", "gpt-missing-provider"),
         ]
         .into_iter()
         .map(|(id, format, model)| sample_models_candidate_row(id, id, format, model, 10))
@@ -102,18 +103,37 @@ fn responses_websocket_preflight_respects_model_and_provider_access() {
         let ws = StatusCode::SWITCHING_PROTOCOLS;
         let fallback = StatusCode::UPGRADE_REQUIRED;
         for (key, model, kind, expected) in [
-            ("sk-both", "flash", "turn", fallback),
-            ("sk-both", "chat-only", "turn", fallback),
-            ("sk-both", "native-chat-only", "turn", fallback),
-            ("sk-both", "shared", "turn", ws),
-            ("sk-limited", "shared", "turn", fallback),
-            ("sk-limited", "fast", "turn", ws),
-            ("sk-both", "fast", "turn", ws),
-            ("sk-both", "flash", "prewarm", ws),
-            ("sk-both", "missing-provider", "turn", ws),
-            ("sk-both", "default-off", "turn", fallback),
-            ("sk-both", "unknown", "turn", ws),
-            ("sk-invalid", "flash", "turn", StatusCode::UNAUTHORIZED),
+            ("sk-both", "gpt-6.3-astra", "turn", ws),
+            ("sk-both", "GPT-6.3-ASTRA", "turn", ws),
+            ("sk-both", "GpT-6.3-astra", "prewarm", ws),
+            ("sk-both", "gpt-6.3-astra", "prewarm", ws),
+            ("sk-both", "claude-opus-5-5", "turn", fallback),
+            ("sk-both", "CLAUDE-OPUS-5-5", "turn", fallback),
+            ("sk-both", "claude-opus-5-5", "prewarm", fallback),
+            ("sk-both", "claude-sonnet", "turn", fallback),
+            ("sk-both", "deepseek-flash", "turn", fallback),
+            ("sk-both", "deepseek-flash", "prewarm", fallback),
+            ("sk-both", "glm-5", "turn", fallback),
+            ("sk-both", "grok-4", "turn", fallback),
+            ("sk-both", "other-gpt-4", "turn", fallback),
+            ("sk-both", "unknown", "turn", fallback),
+            ("sk-both", "gpt-flash", "turn", fallback),
+            ("sk-both", "gpt-chat-only", "turn", fallback),
+            ("sk-both", "gpt-native-chat-only", "turn", fallback),
+            ("sk-both", "gpt-shared", "turn", ws),
+            ("sk-limited", "gpt-shared", "turn", fallback),
+            ("sk-limited", "gpt-fast", "turn", ws),
+            ("sk-both", "gpt-fast", "turn", ws),
+            ("sk-both", "gpt-flash", "prewarm", ws),
+            ("sk-both", "gpt-missing-provider", "turn", ws),
+            ("sk-both", "gpt-default-off", "turn", fallback),
+            ("sk-both", "gpt-unknown", "turn", ws),
+            (
+                "sk-invalid",
+                "claude-opus-5-5",
+                "turn",
+                StatusCode::UNAUTHORIZED,
+            ),
         ] {
             let response = client
                 .websocket(url.as_str())
@@ -127,10 +147,17 @@ fn responses_websocket_preflight_respects_model_and_provider_access() {
                 .unwrap();
             assert_eq!(response.status(), expected, "{key} {model} {kind}");
         }
+        let query = client
+            .websocket(format!("{url}?model=claude-opus-5-5"))
+            .header("authorization", "Bearer sk-both")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(query.status(), fallback);
         for metadata in [
             None,
             Some("{"),
-            Some(r#"{"model":"flash"}"#),
+            Some(r#"{"model":"gpt-flash"}"#),
             Some(r#"{"request_kind":"turn"}"#),
         ] {
             let mut request = client
@@ -169,7 +196,7 @@ fn responses_websocket_preflight_stops_before_unneeded_formats() {
             ),
         ] {
             let rows = Arc::new(CachedToggleMinimalCandidateSelectionReadRepository::new(
-                sample_models_candidate_row("p", "p", format, "probe", 10),
+                sample_models_candidate_row("p", "p", format, "gpt-probe", 10),
             ));
             let auth = InMemoryAuthApiKeySnapshotRepository::seed(vec![(
                 Some(hash_api_key("sk-probe")),
@@ -195,7 +222,7 @@ fn responses_websocket_preflight_stops_before_unneeded_formats() {
                 .header("authorization", "Bearer sk-probe")
                 .header(
                     "x-codex-turn-metadata",
-                    r#"{"model":"probe","request_kind":"turn"}"#,
+                    r#"{"model":"gpt-probe","request_kind":"turn"}"#,
                 )
                 .send()
                 .await

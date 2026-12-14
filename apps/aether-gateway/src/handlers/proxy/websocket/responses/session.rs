@@ -439,6 +439,11 @@ async fn bootstrap_responses_websocket(
         }
     };
 
+    if !super::is_gpt_model(first_event["model"].as_str()?) {
+        reject_http_only_model(client_socket).await;
+        return None;
+    }
+
     let initial_previous_response_id = first_event
         .get("previous_response_id")
         .and_then(Value::as_str)
@@ -778,19 +783,7 @@ async fn bootstrap_responses_websocket(
                 reject_initial_previous_response(client_socket).await;
                 return None;
             }
-            send_gateway_error_with_status(
-                client_socket,
-                503,
-                "responses_provider_unavailable",
-                "No eligible WebSocket-enabled Responses provider is available",
-            )
-            .await;
-            close_client_socket(
-                client_socket,
-                CLOSE_TRY_AGAIN,
-                "responses_provider_unavailable",
-            )
-            .await;
+            reject_http_only_model(client_socket).await;
             return None;
         }
         Err(_) => {
@@ -1065,6 +1058,23 @@ fn initial_continuation_planning_candidate(
         // closed. Neither state is allowed to turn into an unpinned plan.
         (true, None) | (false, Some(_)) => Err("previous_response_not_found"),
     }
+}
+
+// After 101, Codex needs a retryable error and a fresh handshake to see HTTP 426.
+pub(super) async fn reject_http_only_model(client_socket: &mut WebSocket) {
+    send_gateway_error_with_status(
+        client_socket,
+        503,
+        "responses_provider_unavailable",
+        "No eligible WebSocket-enabled Responses provider is available",
+    )
+    .await;
+    close_client_socket(
+        client_socket,
+        CLOSE_TRY_AGAIN,
+        "responses_provider_unavailable",
+    )
+    .await;
 }
 
 async fn reject_initial_previous_response(client_socket: &mut WebSocket) {
