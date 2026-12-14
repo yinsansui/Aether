@@ -126,33 +126,8 @@ impl AuthenticatedAiWebSocketUpgrade {
     }
 }
 
-/// Performs the HTTP-only part of an AI WebSocket request.
-///
 /// The ordinary request permit covers only the HTTP Upgrade window. A
-/// dedicated WebSocket connection permit is held for the socket lifetime so
-/// idle clients cannot consume capacity reserved for normal HTTP requests.
-pub(crate) async fn upgrade_authenticated_ai_websocket<F, Fut>(
-    state: AppState,
-    remote_addr: SocketAddr,
-    ws: WebSocketUpgrade,
-    headers: HeaderMap,
-    uri: Uri,
-    limits: WebSocketSessionLimits,
-    spec: WebSocketIngressSpec,
-    run_session: F,
-) -> Result<Response<Body>, GatewayError>
-where
-    F: FnOnce(WebSocket, AppState, WebSocketRequestContext) -> Fut + Send + 'static,
-    Fut: Future<Output = ()> + Send + 'static,
-{
-    match prepare_authenticated_ai_websocket(state, remote_addr, headers, uri, spec).await? {
-        AuthenticatedAiWebSocketUpgradePreparation::Ready(prepared) => {
-            Ok(prepared.into_response(ws, limits, run_session))
-        }
-        AuthenticatedAiWebSocketUpgradePreparation::Rejected(response) => Ok(response),
-    }
-}
-
+/// dedicated WebSocket connection permit is held for the socket lifetime.
 pub(crate) async fn prepare_authenticated_ai_websocket(
     state: AppState,
     remote_addr: SocketAddr,

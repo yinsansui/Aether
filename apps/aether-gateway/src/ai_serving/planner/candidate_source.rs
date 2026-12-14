@@ -476,6 +476,27 @@ impl<'a> LocalCandidatePreselectionPageCursor<'a> {
         }
     }
 
+    /// Preflight checks existence, not ranking. Read a single format without
+    /// collecting the other formats or draining pages for a routing overlay.
+    pub(crate) async fn next_preflight_page(
+        &mut self,
+        api_format: &str,
+    ) -> Result<
+        Option<
+            AiCandidatePreselectionOutcome<
+                SchedulerMinimalCandidateSelectionCandidate,
+                SkippedLocalExecutionCandidate,
+            >,
+        >,
+        GatewayError,
+    > {
+        if self.api_format_is_exhausted(api_format) {
+            return Ok(None);
+        }
+        let _permit = acquire_candidate_planning_gate(self.state, &self.trace_id).await?;
+        self.next_page_for_api_format(api_format).await
+    }
+
     pub(crate) async fn next_page(
         &mut self,
     ) -> Result<

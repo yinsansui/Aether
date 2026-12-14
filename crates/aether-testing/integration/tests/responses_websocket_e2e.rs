@@ -78,13 +78,36 @@ const RECEIVE_TIMEOUT: Duration = Duration::from_secs(15);
 // Tests
 // ---------------------------------------------------------------------------
 
+#[tokio::test]
+async fn http_only_provider_declines_codex_turn_before_upgrade() -> Result<(), BoxError> {
+    let harness = Harness::start(UpstreamBehavior::CompleteEveryTurn).await?;
+    let pool = sqlx::PgPool::connect(&harness.database.config.url).await?;
+    sqlx::query("UPDATE providers SET config = $1 WHERE id = $2")
+        .bind(json!({"responses_websocket": {"enabled": false}}))
+        .bind(PROVIDER_ID)
+        .execute(&pool)
+        .await?;
+    pool.close().await;
+
+    let result = tokio_tungstenite::connect_async(harness.codex_turn_request()?).await;
+    let Err(tokio_tungstenite::tungstenite::Error::Http(response)) = result else {
+        return Err("expected an HTTP rejection before the WebSocket upgrade".into());
+    };
+    assert_eq!(response.status(), http::StatusCode::UPGRADE_REQUIRED);
+    assert_eq!(harness.upstream.connections(), 0);
+    assert!(harness.usage_audits().await?.is_empty());
+    Ok(())
+}
+
 /// The headline guarantee: a continuation stays on one physical upstream socket,
 /// and both turns are billed independently.
 #[tokio::test]
 async fn continuation_reuses_one_upstream_connection_and_bills_both_turns() -> Result<(), BoxError>
 {
     let harness = Harness::start(UpstreamBehavior::CompleteEveryTurn).await?;
-    let mut client = harness.connect().await?;
+    let mut client = harness
+        .connect_request(harness.codex_turn_request()?)
+        .await?;
 
     client
         .send(response_create(json!({"input": "first turn"})))
@@ -1014,13 +1037,27 @@ impl Harness {
         })
     }
 
-    async fn connect(&self) -> Result<ClientSocket, BoxError> {
+    fn authorized_request(&self) -> Result<http::Request<()>, BoxError> {
         let mut request = self.websocket_url.clone().into_client_request()?;
         request.headers_mut().insert(
             "authorization",
             http::HeaderValue::from_str(&format!("Bearer {CLIENT_API_KEY}"))?,
         );
-        self.connect_request(request).await
+        Ok(request)
+    }
+
+    fn codex_turn_request(&self) -> Result<http::Request<()>, BoxError> {
+        let mut request = self.authorized_request()?;
+        let metadata = json!({"request_kind": "turn", "model": PUBLIC_MODEL});
+        request.headers_mut().insert(
+            "x-codex-turn-metadata",
+            http::HeaderValue::from_str(&metadata.to_string())?,
+        );
+        Ok(request)
+    }
+
+    async fn connect(&self) -> Result<ClientSocket, BoxError> {
+        self.connect_request(self.authorized_request()?).await
     }
 
     async fn connect_request(&self, request: http::Request<()>) -> Result<ClientSocket, BoxError> {

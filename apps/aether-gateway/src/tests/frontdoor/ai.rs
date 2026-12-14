@@ -47,6 +47,174 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::sync::oneshot;
 use wreq::ws::message::Message as WreqWsMessage;
 
+#[test]
+fn responses_websocket_preflight_respects_model_and_provider_access() {
+    super::run_frontdoor_async_test("responses-ws-preflight", async {
+        let rows: Vec<_> = [
+            ("http-only", "openai:chat", "flash"),
+            ("unset", "openai:responses", "flash"),
+            ("http-only", "openai:chat", "chat-only"),
+            ("http-only", "openai:responses", "shared"),
+            ("native", "openai:responses", "shared"),
+            ("native", "openai:responses", "fast"),
+            ("native", "openai:chat", "native-chat-only"),
+            ("native", "openai:chat", "flash"),
+            ("unset", "openai:responses", "default-off"),
+            ("missing", "openai:responses", "missing-provider"),
+        ]
+        .into_iter()
+        .map(|(id, format, model)| sample_models_candidate_row(id, id, format, model, 10))
+        .collect();
+        let mut restricted = unrestricted_models_snapshot("restricted", "user2");
+        restricted.api_key_allowed_providers = Some(vec!["http-only".to_string()]);
+        let auth = InMemoryAuthApiKeySnapshotRepository::seed(vec![
+            (
+                Some(hash_api_key("sk-both")),
+                unrestricted_models_snapshot("both", "user1"),
+            ),
+            (Some(hash_api_key("sk-limited")), restricted),
+        ]);
+        let mut http = sample_provider("http-only", "http-only", 10);
+        http.config = Some(json!({"responses_websocket": {"enabled": false}}));
+        let mut native = sample_provider("native", "native", 10);
+        native.config = Some(json!({"responses_websocket": {"enabled": true}}));
+        let catalog = InMemoryProviderCatalogReadRepository::seed(
+            vec![http, native, sample_provider("unset", "unset", 10)],
+            // The restricted key needs an endpoint to pass provider-family auth.
+            vec![sample_endpoint(
+                "endpoint-http-only",
+                "http-only",
+                "openai:responses",
+                "https://example.com",
+            )],
+            vec![],
+        );
+        let data = GatewayDataState::with_minimal_candidate_selection_and_auth_for_tests(
+            Arc::new(InMemoryMinimalCandidateSelectionReadRepository::seed(rows)),
+            Arc::new(auth),
+        )
+        .attach_provider_catalog_repository_for_tests(Arc::new(catalog))
+        .with_encryption_key_for_tests(DEVELOPMENT_ENCRYPTION_KEY);
+        let state = AppState::new().unwrap().with_data_state_for_tests(data);
+        let (url, server) = start_server(build_router_with_state(state)).await;
+        let url = format!("{}/v1/responses", url.replacen("http://", "ws://", 1));
+        let client = wreq::Client::new();
+        let ws = StatusCode::SWITCHING_PROTOCOLS;
+        let fallback = StatusCode::UPGRADE_REQUIRED;
+        for (key, model, kind, expected) in [
+            ("sk-both", "flash", "turn", fallback),
+            ("sk-both", "chat-only", "turn", fallback),
+            ("sk-both", "native-chat-only", "turn", fallback),
+            ("sk-both", "shared", "turn", ws),
+            ("sk-limited", "shared", "turn", fallback),
+            ("sk-limited", "fast", "turn", ws),
+            ("sk-both", "fast", "turn", ws),
+            ("sk-both", "flash", "prewarm", ws),
+            ("sk-both", "missing-provider", "turn", ws),
+            ("sk-both", "default-off", "turn", fallback),
+            ("sk-both", "unknown", "turn", ws),
+            ("sk-invalid", "flash", "turn", StatusCode::UNAUTHORIZED),
+        ] {
+            let response = client
+                .websocket(url.as_str())
+                .header("authorization", format!("Bearer {key}"))
+                .header(
+                    "x-codex-turn-metadata",
+                    json!({"model":model,"request_kind":kind}).to_string(),
+                )
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected, "{key} {model} {kind}");
+        }
+        for metadata in [
+            None,
+            Some("{"),
+            Some(r#"{"model":"flash"}"#),
+            Some(r#"{"request_kind":"turn"}"#),
+        ] {
+            let mut request = client
+                .websocket(url.as_str())
+                .header("authorization", "Bearer sk-both");
+            if let Some(metadata) = metadata {
+                request = request.header("x-codex-turn-metadata", metadata);
+            }
+            assert_eq!(request.send().await.unwrap().status(), ws);
+        }
+        server.abort();
+    });
+}
+
+#[test]
+fn responses_websocket_preflight_stops_before_unneeded_formats() {
+    super::run_frontdoor_async_test("responses-ws-preflight-reads", async {
+        for (format, enabled, expected, formats) in [
+            (
+                "openai:responses",
+                true,
+                StatusCode::SWITCHING_PROTOCOLS,
+                vec!["openai:responses"],
+            ),
+            (
+                "openai:responses",
+                false,
+                StatusCode::UPGRADE_REQUIRED,
+                vec!["openai:responses"],
+            ),
+            (
+                "openai:chat",
+                true,
+                StatusCode::UPGRADE_REQUIRED,
+                vec!["openai:chat", "openai:responses"],
+            ),
+        ] {
+            let rows = Arc::new(CachedToggleMinimalCandidateSelectionReadRepository::new(
+                sample_models_candidate_row("p", "p", format, "probe", 10),
+            ));
+            let auth = InMemoryAuthApiKeySnapshotRepository::seed(vec![(
+                Some(hash_api_key("sk-probe")),
+                unrestricted_models_snapshot("probe", "user1"),
+            )]);
+            let mut provider = sample_provider("p", "p", 10);
+            provider.config = Some(json!({"responses_websocket": {"enabled": enabled}}));
+            let catalog =
+                InMemoryProviderCatalogReadRepository::seed(vec![provider], vec![], vec![]);
+            let data = GatewayDataState::with_minimal_candidate_selection_and_auth_for_tests(
+                rows.clone(),
+                Arc::new(auth),
+            )
+            .attach_provider_catalog_repository_for_tests(Arc::new(catalog))
+            .with_encryption_key_for_tests(DEVELOPMENT_ENCRYPTION_KEY);
+            let state = AppState::new().unwrap().with_data_state_for_tests(data);
+            let (url, server) = start_server(build_router_with_state(state)).await;
+            let response = wreq::Client::new()
+                .websocket(format!(
+                    "{}/v1/responses",
+                    url.replacen("http://", "ws://", 1)
+                ))
+                .header("authorization", "Bearer sk-probe")
+                .header(
+                    "x-codex-turn-metadata",
+                    r#"{"model":"probe","request_kind":"turn"}"#,
+                )
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected);
+            let mut reads = rows
+                .cached_rows_by_api_format
+                .lock()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>();
+            reads.sort();
+            assert_eq!(reads, formats);
+            server.abort();
+        }
+    });
+}
+
 fn codex_models_snapshot(
     api_key_id: &str,
     user_id: &str,

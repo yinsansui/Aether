@@ -240,6 +240,128 @@ pub(crate) struct ResponsesWebSocketDecision {
     pub(crate) effective_auth_type: String,
 }
 
+impl ResponsesWebSocketDecision {
+    /// Stop at preselection. Materializing attempts here would acquire pool
+    /// leases and record candidates for a turn we have not received yet.
+    pub(crate) async fn only_http_providers(
+        state: &AppState,
+        parts: &http::request::Parts,
+        trace_id: &str,
+        decision: &GatewayControlDecision,
+        model: &str,
+    ) -> Result<bool, GatewayError> {
+        use crate::ai_serving::planner::candidate_source::{
+            LocalCandidatePreselectionKeyMode, LocalCandidatePreselectionPageCursor,
+        };
+
+        let Some(spec) = resolve_stream_spec(crate::ai_serving::OPENAI_RESPONSES_STREAM_PLAN_KIND)
+        else {
+            return Ok(false);
+        };
+        let body = serde_json::json!({"model": model, "stream": true});
+        let Some(input) = resolve_local_openai_responses_decision_input(
+            state,
+            parts,
+            trace_id,
+            decision,
+            &body,
+            spec.decision_kind,
+        )
+        .await?
+        else {
+            return Ok(false);
+        };
+        // A routing rule can inspect the missing body or rewrite the model.
+        // Static per-model provider restrictions are safe at handshake time.
+        if input.routing_context.as_ref().is_some_and(|context| {
+            context
+                .group_config_json
+                .get("rules")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|rules| !rules.is_empty())
+        }) {
+            return Ok(false);
+        }
+        let metadata = local_openai_responses_spec_metadata(spec);
+        let mut cursor = LocalCandidatePreselectionPageCursor::new(
+            crate::ai_serving::PlannerAppState::new(state),
+            &input.model_directive_policy,
+            metadata.api_format,
+            &input.requested_model,
+            None,
+            metadata.require_streaming,
+            input.required_capabilities.as_ref(),
+            &input.auth_snapshot,
+            input.routing_policy.as_ref(),
+            input.client_session_affinity.as_ref(),
+            input.request_auth_channel.as_deref(),
+            true,
+            LocalCandidatePreselectionKeyMode::ProviderEndpointKeyModelAndApiFormat,
+            false,
+            Some(trace_id),
+        )
+        .await;
+        let mut checked = BTreeSet::new();
+        while let Some(page) = cursor.next_preflight_page(metadata.api_format).await? {
+            // Temporary saturation must not permanently disable WS for a thread.
+            if page.skipped_candidates.iter().any(|skipped| {
+                is_responses_websocket_format(&skipped.candidate.endpoint_api_format)
+            }) {
+                return Ok(false);
+            }
+            let ids = page
+                .candidates
+                .into_iter()
+                .filter(|candidate| is_responses_websocket_format(&candidate.endpoint_api_format))
+                .map(|candidate| candidate.provider_id)
+                .filter(|id| checked.insert(id.clone()))
+                .collect::<Vec<_>>();
+            if ids.is_empty() {
+                continue;
+            }
+            let _permit = state.acquire_auth_snapshot_load_gate().await?;
+            let providers = state.read_provider_catalog_providers_by_ids(&ids).await?;
+            if providers.len() != ids.len()
+                || providers.iter().any(|provider| {
+                    !provider.is_active
+                        || provider.provider_type.trim().is_empty()
+                        || responses_websocket_adapter(
+                            &provider.provider_type,
+                            provider.config.as_ref(),
+                        )
+                        .is_some()
+                })
+            {
+                return Ok(false);
+            }
+        }
+        if !checked.is_empty() {
+            return Ok(true);
+        }
+
+        // A provider's WS switch only applies to its Responses endpoints.
+        // A selectable conversion route distinguishes HTTP-only from unknown.
+        for format in crate::ai_serving::request_candidate_api_formats(
+            metadata.api_format,
+            metadata.require_streaming,
+        ) {
+            if is_responses_websocket_format(format) {
+                continue;
+            }
+            while let Some(page) = cursor.next_preflight_page(format).await? {
+                if !page.candidates.is_empty() {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+}
+
+fn is_responses_websocket_format(format: &str) -> bool {
+    crate::ai_serving::normalize_api_format_alias(format) == "openai:responses"
+}
+
 /// The scheduler identity a continuation is allowed to reuse.
 ///
 /// A `previous_response_id` chain cannot move to another provider connection,
@@ -871,9 +993,10 @@ pub(crate) async fn maybe_build_responses_websocket_decision(
             .provider_type
             .as_deref()
             .is_some_and(|value| adapter.supports_provider_type(value))
-            && payload.provider_api_format.as_deref().is_some_and(|value| {
-                crate::ai_serving::normalize_api_format_alias(value) == "openai:responses"
-            })
+            && payload
+                .provider_api_format
+                .as_deref()
+                .is_some_and(is_responses_websocket_format)
         {
             let mapped_model = payload.mapped_model.clone().unwrap_or_default();
             let source_model = body_json
