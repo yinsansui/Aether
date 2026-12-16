@@ -1,9 +1,25 @@
 //! Physical upstream WebSocket binding and transport helpers.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
+use axum::extract::ws::{CloseFrame, Message as AxumWsMessage};
+use bytes::Bytes;
+use futures_util::{Sink, SinkExt, StreamExt, TryFutureExt};
+use http::{header, StatusCode, Version};
 use serde_json::Value;
-use wreq::ws::message::Message as WreqWsMessage;
+use tokio_tungstenite::tungstenite::{
+    handshake::{client::generate_key, derive_accept_key},
+    protocol::{
+        frame::{
+            coding::{Data, OpCode},
+            Frame,
+        },
+        Role, WebSocketConfig,
+    },
+    Message,
+};
+use tokio_tungstenite::WebSocketStream;
 
 use super::adapter::ResponsesWebSocketProtocolAdapter;
 use super::binding::{UpstreamBindingIdentity, UpstreamBindingIdentityError};
@@ -16,11 +32,82 @@ use super::state::{
 use super::turn::UpstreamRequestState;
 use super::turn_state::ResponsesTurnState;
 use crate::ai_serving::{AiExecutionDecision, ResponsesWebSocketBodyNormalization};
-use crate::handlers::proxy::websocket::session::RESPONSES_WEBSOCKET_SESSION_LIMITS;
-use crate::handlers::proxy::websocket::transport::{
-    close_upstream_socket, connect_upstream_websocket, feed_upstream_message,
-    flush_upstream_messages, WebSocketWriteError,
+use crate::handlers::proxy::websocket::session::{
+    RELAY_WRITE_TIMEOUT, RESPONSES_WEBSOCKET_SESSION_LIMITS,
 };
+use crate::handlers::proxy::websocket::transport::{
+    bounded_send, prepare_websocket_handshake, send_teardown_message, websocket_response_headers,
+    UpstreamWebSocketErrorCodes, WebSocketWriteError,
+};
+
+pub(super) type ResponsesUpstream = WebSocketStream<wreq::Upgraded>;
+const UPSTREAM_FRAME_BYTES: usize = 8 << 20;
+
+fn valid_websocket_accept(headers: &http::HeaderMap, key: &str) -> bool {
+    let mut values = headers.get_all(header::SEC_WEBSOCKET_ACCEPT).iter();
+    matches!((values.next(), values.next()), (Some(value), None)
+        if value.as_bytes() == derive_accept_key(key.as_bytes()).as_bytes())
+}
+
+// wreq's typed WebSocket hides raw frames. Keep its HTTP/1.1 transport and
+// upgrade the validated connection into the same client-side tungstenite codec.
+async fn connect_responses_upstream(
+    decision: &AiExecutionDecision,
+    errors: UpstreamWebSocketErrorCodes,
+) -> Result<(ResponsesUpstream, BTreeMap<String, String>), &'static str> {
+    let (client, mut url, headers) = prepare_websocket_handshake(decision, errors)?;
+    let scheme = if url.scheme() == "wss" {
+        "https"
+    } else {
+        "http"
+    };
+    url.set_scheme(scheme)
+        .map_err(|_| errors.upstream_url_invalid)?;
+    let key = generate_key();
+    let response = client
+        .get(url.as_str())
+        .version(Version::HTTP_11)
+        .headers(headers)
+        .header(header::CONNECTION, "upgrade")
+        .header(header::UPGRADE, "websocket")
+        .header(header::SEC_WEBSOCKET_VERSION, "13")
+        .header(header::SEC_WEBSOCKET_KEY, key.as_str())
+        .send()
+        .await
+        .map_err(|_| errors.handshake_failed)?;
+    if response.status() != StatusCode::SWITCHING_PROTOCOLS {
+        return Err(errors.upgrade_rejected);
+    }
+    let headers = response.headers();
+    let connection_upgrade = headers
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|token| token.trim().eq_ignore_ascii_case("upgrade"));
+    if response.version() != Version::HTTP_11
+        || !connection_upgrade
+        || !headers
+            .get(header::UPGRADE)
+            .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"websocket"))
+        || !valid_websocket_accept(headers, &key)
+        || headers.contains_key(header::SEC_WEBSOCKET_PROTOCOL)
+        || headers.contains_key(header::SEC_WEBSOCKET_EXTENSIONS)
+    {
+        return Err(errors.upgrade_failed);
+    }
+    let response_headers = websocket_response_headers(headers);
+    let upgraded = response
+        .upgrade()
+        .await
+        .map_err(|_| errors.upgrade_failed)?;
+    let limits = RESPONSES_WEBSOCKET_SESSION_LIMITS;
+    let config = WebSocketConfig::default()
+        .max_frame_size(Some(limits.max_frame_size))
+        .max_message_size(Some(limits.max_message_size));
+    let socket = WebSocketStream::from_raw_socket(upgraded, Role::Client, Some(config)).await;
+    Ok((socket, response_headers))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ResponsesWebSocketUpstreamSendError {
@@ -113,18 +200,15 @@ where
                 }
             })
         })?;
-    let mut upstream = connect_upstream_websocket(
-        decision,
-        RESPONSES_WEBSOCKET_SESSION_LIMITS,
-        adapter.upstream_errors(),
-    )
-    .await
-    .map_err(ResponsesWebSocketUpstreamBindError::Transport)?;
+    let (mut upstream, upstream_response_headers) =
+        connect_responses_upstream(decision, adapter.upstream_errors())
+            .await
+            .map_err(ResponsesWebSocketUpstreamBindError::Transport)?;
     let first_event = planned_response_create_event(decision, &normalization, initial_event)
         .map_err(ResponsesWebSocketUpstreamBindError::Transport)?;
     send_responses_websocket_upstream_message(
-        &mut upstream.socket,
-        WreqWsMessage::text(first_event),
+        &mut upstream,
+        first_event,
         plan_usage_permit,
         record_upstream_request_state,
     )
@@ -174,7 +258,7 @@ where
         });
 
     Ok(BoundResponsesConnection {
-        upstream: Some(upstream.socket),
+        upstream: Some(upstream),
         adapter,
         client_model,
         provider_model,
@@ -189,7 +273,7 @@ where
         // 同理，这一轮的 mask session 也由调用方登记：绑定看不到脱敏链路。
         redaction_restorer: ResponsesWebSocketRedactionRestorer::default(),
         next_turn_index: 2,
-        upstream_response_headers: upstream.response_headers,
+        upstream_response_headers,
         pending_adapter_drain: None,
         pending_adapter_observation: None,
         exhausted_exclusions: ExhaustedResponsesWebSocketExclusions::default(),
@@ -198,75 +282,100 @@ where
 }
 
 pub(super) async fn send_responses_websocket_upstream_message<F>(
-    upstream: &mut wreq::ws::WebSocket,
-    message: WreqWsMessage,
+    upstream: &mut (impl Sink<Message> + Unpin),
+    message: String,
     plan_usage_permit: Option<&aether_runtime::AdmissionPermit>,
-    record_upstream_request_state: F,
+    mut record_upstream_request_state: F,
 ) -> Result<(), ResponsesWebSocketUpstreamSendError>
 where
     F: FnMut(UpstreamRequestState),
 {
-    let mut record_upstream_request_state = record_upstream_request_state;
     if !responses_websocket_plan_permit_is_healthy(plan_usage_permit) {
         return Err(ResponsesWebSocketUpstreamSendError::PlanUsagePermitLost);
     }
-    feed_upstream_message(upstream, message)
+    let mut frames = upstream_text_frames(message);
+    let first = frames
+        .next()
+        .expect("a text message has at least one frame");
+    let fragmented = matches!(&first, Message::Frame(frame) if !frame.header().is_final);
+    bounded_send(RELAY_WRITE_TIMEOUT, upstream.feed(first).map_err(|_| ()))
         .await
         .map_err(ResponsesWebSocketUpstreamSendError::Transport)?;
-    // No await between successful start_send and the state transition: an
-    // outer supervisor cannot cancel this attempt in the ambiguity window.
-    record_upstream_request_state(UpstreamRequestState::PossiblySent);
-    flush_upstream_messages(upstream)
-        .await
-        .map_err(ResponsesWebSocketUpstreamSendError::Transport)?;
+    if fragmented {
+        record_upstream_request_state(UpstreamRequestState::Fragmenting);
+    } else {
+        record_upstream_request_state(UpstreamRequestState::PossiblySent);
+    }
+    bounded_send(RELAY_WRITE_TIMEOUT, async {
+        for frame in frames {
+            upstream.feed(frame).await.map_err(|_| ())?;
+        }
+        // No await between accepting FIN and recording the irreversible handoff.
+        if fragmented {
+            record_upstream_request_state(UpstreamRequestState::PossiblySent);
+        }
+        upstream.flush().await.map_err(|_| ())
+    })
+    .await
+    .map_err(ResponsesWebSocketUpstreamSendError::Transport)?;
     record_upstream_request_state(UpstreamRequestState::Sent);
     Ok(())
 }
 
-#[cfg(test)]
-async fn complete_responses_websocket_upstream_send<Q, F, R>(
-    queue: Q,
-    flush: F,
-    plan_usage_permit: Option<&aether_runtime::AdmissionPermit>,
-    mut record_upstream_request_state: R,
-) -> Result<(), ResponsesWebSocketUpstreamSendError>
-where
-    Q: std::future::Future<Output = Result<(), WebSocketWriteError>>,
-    F: std::future::Future<Output = Result<(), WebSocketWriteError>>,
-    R: FnMut(UpstreamRequestState),
-{
-    // Concurrency lease health is an admission condition, so check it before
-    // the socket writer is polled. Once polling begins, SinkExt::send may have
-    // completed start_send while still waiting for flush; cancelling it at
-    // that point cannot prove the provider did not receive response.create.
-    if !responses_websocket_plan_permit_is_healthy(plan_usage_permit) {
-        return Err(ResponsesWebSocketUpstreamSendError::PlanUsagePermitLost);
-    }
-    queue
-        .await
-        .map_err(ResponsesWebSocketUpstreamSendError::Transport)?;
-    // No await between successful start_send and the state transition: an
-    // outer supervisor cannot cancel this attempt in the ambiguity window.
-    record_upstream_request_state(UpstreamRequestState::PossiblySent);
-    flush
-        .await
-        .map_err(ResponsesWebSocketUpstreamSendError::Transport)?;
-    record_upstream_request_state(UpstreamRequestState::Sent);
-    Ok(())
+fn upstream_text_frames(text: String) -> impl Iterator<Item = Message> {
+    let text = tokio_tungstenite::tungstenite::Utf8Bytes::from(text);
+    let bytes: Bytes = text.clone().into();
+    let mut next = Some(0);
+    std::iter::from_fn(move || {
+        let start = next.take()?;
+        if text.len() <= UPSTREAM_FRAME_BYTES {
+            return Some(Message::Text(text.clone()));
+        }
+        let end = text.floor_char_boundary(start + UPSTREAM_FRAME_BYTES);
+        let opcode = if start == 0 {
+            Data::Text
+        } else {
+            Data::Continue
+        };
+        let frame = Frame::message(
+            bytes.slice(start..end),
+            OpCode::Data(opcode),
+            end == text.len(),
+        );
+        next = (end < text.len()).then_some(end);
+        Some(Message::Frame(frame))
+    })
 }
 
 pub(super) async fn receive_optional_upstream(
-    upstream: &mut Option<wreq::ws::WebSocket>,
-) -> Option<Result<WreqWsMessage, ()>> {
-    match upstream.as_mut() {
-        Some(upstream) => upstream.recv().await.map(|message| message.map_err(|_| ())),
-        None => std::future::pending().await,
-    }
+    upstream: &mut Option<ResponsesUpstream>,
+) -> Option<Result<AxumWsMessage, ()>> {
+    let Some(upstream) = upstream else {
+        return std::future::pending().await;
+    };
+    let Ok(message) = upstream.next().await? else {
+        return Some(Err(()));
+    };
+    Some(Ok(match message {
+        Message::Text(text) => AxumWsMessage::Text(text.to_string().into()),
+        Message::Binary(data) => AxumWsMessage::Binary(data),
+        Message::Ping(data) => AxumWsMessage::Ping(data),
+        Message::Pong(data) => AxumWsMessage::Pong(data),
+        Message::Close(frame) => AxumWsMessage::Close(frame.map(|frame| CloseFrame {
+            code: frame.code.into(),
+            reason: frame.reason.to_string().into(),
+        })),
+        Message::Frame(_) => return Some(Err(())),
+    }))
+}
+
+pub(super) async fn close_responses_upstream(upstream: &mut ResponsesUpstream) {
+    send_teardown_message(upstream.close(None).map_err(|_| ())).await;
 }
 
 pub(super) async fn close_bound_upstream(bound: &mut BoundResponsesConnection) {
     if let Some(mut upstream) = bound.upstream.take() {
-        close_upstream_socket(&mut upstream, None).await;
+        close_responses_upstream(&mut upstream).await;
     }
 }
 
@@ -297,26 +406,56 @@ pub(super) fn decision_bound_upstream_change_fields(
 
 #[cfg(test)]
 mod tests {
-    use std::future::Future;
-    use std::pin::Pin;
+    use std::future::ready;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
-    use std::task::{Context, Poll};
     use std::time::Duration;
 
     use aether_contracts::ExecutionTimeouts;
+    use futures_util::sink;
 
     use crate::ai_serving::AiExecutionDecision;
 
     use super::{
-        complete_responses_websocket_upstream_send, resolve_upstream_handshake_deadline,
-        ResponsesWebSocketUpstreamBindError, DEFAULT_UPSTREAM_HANDSHAKE_DEADLINE_MS,
+        resolve_upstream_handshake_deadline, send_responses_websocket_upstream_message,
+        ResponsesWebSocketUpstreamBindError, ResponsesWebSocketUpstreamSendError,
+        UpstreamRequestState, WebSocketWriteError, DEFAULT_UPSTREAM_HANDSHAKE_DEADLINE_MS,
+        UPSTREAM_FRAME_BYTES,
     };
-    use crate::handlers::proxy::websocket::responses::turn::UpstreamRequestState;
-    use crate::handlers::proxy::websocket::transport::WebSocketWriteError;
 
-    struct ReadySendThatRequestsSupervisorCancellation {
-        cancellation_requested: Arc<AtomicBool>,
+    #[test]
+    fn duplicate_websocket_accept_is_rejected_even_when_both_values_match() {
+        use http::{header::SEC_WEBSOCKET_ACCEPT, HeaderMap, HeaderValue};
+
+        let key = "dGhlIHNhbXBsZSBub25jZQ==";
+        let accept = HeaderValue::from_static("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+        let mut headers = HeaderMap::new();
+        headers.append(SEC_WEBSOCKET_ACCEPT, accept.clone());
+        assert!(super::valid_websocket_accept(&headers, key));
+        headers.append(SEC_WEBSOCKET_ACCEPT, accept);
+        assert!(!super::valid_websocket_accept(&headers, key));
+    }
+
+    #[test]
+    fn text_fragments_preserve_utf8_at_the_frame_limit() {
+        use super::{upstream_text_frames, Message};
+
+        let mut input = "a".repeat(UPSTREAM_FRAME_BYTES);
+        let mut single = upstream_text_frames(input.clone());
+        assert!(matches!(single.next(), Some(Message::Text(_))));
+        assert!(single.next().is_none());
+
+        input.pop();
+        input.push_str("中文");
+        let mut reassembled = String::new();
+        for frame in upstream_text_frames(input.clone()) {
+            let Message::Frame(frame) = frame else {
+                panic!("expected fragmented text");
+            };
+            assert!(frame.payload().len() <= UPSTREAM_FRAME_BYTES);
+            reassembled.push_str(std::str::from_utf8(frame.payload()).unwrap());
+        }
+        assert!(reassembled == input);
     }
 
     struct MutablePermitHealth(Arc<AtomicBool>);
@@ -327,144 +466,112 @@ mod tests {
         }
     }
 
-    impl Future for ReadySendThatRequestsSupervisorCancellation {
-        type Output = Result<(), WebSocketWriteError>;
+    #[tokio::test]
+    async fn unhealthy_plan_permit_rejects_before_polling_the_upstream_send() {
+        let permit = aether_runtime::AdmissionPermit::from_parts(
+            None,
+            Some(MutablePermitHealth(Arc::new(AtomicBool::new(false)))),
+        )
+        .expect("test permit");
+        let mut writer = sink::unfold((), |(), _| -> std::future::Ready<Result<(), ()>> {
+            panic!("no frame should be queued")
+        });
+        let result = send_responses_websocket_upstream_message(
+            &mut writer,
+            "hello".into(),
+            Some(&permit),
+            |_| panic!("unexpected handoff"),
+        )
+        .await;
+        assert_eq!(
+            result,
+            Err(ResponsesWebSocketUpstreamSendError::PlanUsagePermitLost)
+        );
+    }
 
-        fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
-            // Model the socket writer waking an already-running outer
-            // supervisor in the same poll in which it reports a successful
-            // provider transfer. The supervisor cannot drop this future until
-            // control returns from this poll.
-            self.cancellation_requested.store(true, Ordering::Release);
-            Poll::Ready(Ok(()))
+    #[tokio::test]
+    async fn single_frame_handoff_survives_permit_loss_during_flush() {
+        let healthy = Arc::new(AtomicBool::new(true));
+        let permit = aether_runtime::AdmissionPermit::from_parts(
+            None,
+            Some(MutablePermitHealth(healthy.clone())),
+        )
+        .expect("test permit");
+        let mut states = Vec::new();
+        let mut writer = sink::unfold((), |(), _| ready(Ok::<_, ()>(())));
+        send_responses_websocket_upstream_message(
+            &mut writer,
+            "hello".into(),
+            Some(&permit),
+            |state| {
+                states.push(state);
+                healthy.store(false, Ordering::Release);
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            states,
+            [
+                UpstreamRequestState::PossiblySent,
+                UpstreamRequestState::Sent
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn only_queued_fin_can_defer_a_failed_request_reservation() {
+        use UpstreamRequestState::{Fragmenting, PossiblySent};
+
+        // unfold resolves each write on the next poll_ready, or on flush for FIN.
+        for (fail_at, expected) in [
+            (1, vec![Fragmenting]),
+            (2, vec![Fragmenting]),
+            (3, vec![Fragmenting, PossiblySent]),
+        ] {
+            let mut writer = sink::unfold(1, |index, _| {
+                ready(if index == fail_at {
+                    Err(())
+                } else {
+                    Ok(index + 1)
+                })
+            });
+            let mut states = Vec::new();
+            let result = send_responses_websocket_upstream_message(
+                &mut writer,
+                "a".repeat(2 * UPSTREAM_FRAME_BYTES + 1),
+                None,
+                |state| states.push(state),
+            )
+            .await;
+            assert_eq!(
+                result,
+                Err(ResponsesWebSocketUpstreamSendError::Transport(
+                    WebSocketWriteError::Failed
+                ))
+            );
+            assert_eq!(states, expected);
+            assert_eq!(
+                states.last().unwrap().may_have_reached_provider(),
+                fail_at == 3
+            );
         }
     }
 
     #[tokio::test]
-    async fn successful_send_marks_attempt_before_returning_to_cancelling_supervisor() {
-        let cancellation_requested = Arc::new(AtomicBool::new(false));
-        let upstream_request_sent = Arc::new(AtomicBool::new(false));
-        let state_by_handoff = Arc::clone(&upstream_request_sent);
-
-        let result = complete_responses_websocket_upstream_send(
-            ReadySendThatRequestsSupervisorCancellation {
-                cancellation_requested: Arc::clone(&cancellation_requested),
-            },
-            async { Ok(()) },
-            None,
-            move |state| {
-                if state == UpstreamRequestState::Sent {
-                    state_by_handoff.store(true, Ordering::Release);
-                }
-            },
-        )
-        .await;
-
-        assert_eq!(result, Ok(()));
-        assert!(cancellation_requested.load(Ordering::Acquire));
-        assert!(
-            upstream_request_sent.load(Ordering::Acquire),
-            "a successful provider write must transfer lifecycle ownership before an outer supervisor can cancel the send future"
-        );
-    }
-
-    #[tokio::test]
-    async fn unhealthy_plan_permit_rejects_before_polling_the_upstream_send() {
-        let healthy = Arc::new(AtomicBool::new(false));
-        let permit =
-            aether_runtime::AdmissionPermit::from_parts(None, Some(MutablePermitHealth(healthy)))
-                .expect("test permit");
-        let send_polled = Arc::new(AtomicBool::new(false));
-        let send_polled_by_future = Arc::clone(&send_polled);
-
-        let result = complete_responses_websocket_upstream_send(
-            async move {
-                send_polled_by_future.store(true, Ordering::Release);
-                Ok(())
-            },
-            async { Ok(()) },
-            Some(&permit),
-            |_| {},
-        )
-        .await;
-
-        assert_eq!(
-            result,
-            Err(super::ResponsesWebSocketUpstreamSendError::PlanUsagePermitLost)
-        );
-        assert!(!send_polled.load(Ordering::Acquire));
-    }
-
-    #[tokio::test]
-    async fn plan_permit_loss_after_send_start_does_not_cancel_the_send() {
-        let healthy = Arc::new(AtomicBool::new(true));
-        let permit = aether_runtime::AdmissionPermit::from_parts(
-            None,
-            Some(MutablePermitHealth(Arc::clone(&healthy))),
-        )
-        .expect("test permit");
-        let flush_started = Arc::new(tokio::sync::Notify::new());
-        let allow_flush_to_finish = Arc::new(tokio::sync::Notify::new());
-        let flush_started_by_future = Arc::clone(&flush_started);
-        let allow_flush_to_finish_by_future = Arc::clone(&allow_flush_to_finish);
-        let marked_possibly_sent = Arc::new(AtomicBool::new(false));
-        let marked_possibly_sent_by_callback = Arc::clone(&marked_possibly_sent);
-        let marked_sent = Arc::new(AtomicBool::new(false));
-        let marked_sent_by_callback = Arc::clone(&marked_sent);
-
-        let send = complete_responses_websocket_upstream_send(
-            async { Ok(()) },
-            async move {
-                flush_started_by_future.notify_one();
-                allow_flush_to_finish_by_future.notified().await;
-                Ok(())
-            },
-            Some(&permit),
-            move |state| match state {
-                UpstreamRequestState::PossiblySent => {
-                    marked_possibly_sent_by_callback.store(true, Ordering::Release)
-                }
-                UpstreamRequestState::Sent => {
-                    marked_sent_by_callback.store(true, Ordering::Release)
-                }
-                UpstreamRequestState::NotStarted => {}
-            },
-        );
-        let revoke = async move {
-            flush_started.notified().await;
-            healthy.store(false, Ordering::Release);
-            allow_flush_to_finish.notify_one();
-        };
-        let (result, ()) = tokio::join!(send, revoke);
-
-        assert_eq!(result, Ok(()));
-        assert!(marked_possibly_sent.load(Ordering::Acquire));
-        assert!(marked_sent.load(Ordering::Acquire));
-    }
-
-    #[tokio::test]
-    async fn flush_failure_keeps_the_attempt_possibly_sent() {
-        let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let observed_by_callback = Arc::clone(&observed);
-
-        let result = complete_responses_websocket_upstream_send(
-            async { Ok(()) },
-            async { Err(WebSocketWriteError::TimedOut) },
-            None,
-            move |state| observed_by_callback.lock().expect("states").push(state),
-        )
-        .await;
-
-        assert_eq!(
-            result,
-            Err(super::ResponsesWebSocketUpstreamSendError::Transport(
-                WebSocketWriteError::TimedOut
-            ))
-        );
-        assert_eq!(
-            *observed.lock().expect("states"),
-            vec![UpstreamRequestState::PossiblySent]
-        );
+    async fn cancellation_during_flush_keeps_the_handoff_recorded() {
+        let mut states = Vec::new();
+        let mut writer = sink::unfold((), |(), _| std::future::pending::<Result<(), ()>>());
+        {
+            let send = send_responses_websocket_upstream_message(
+                &mut writer,
+                "hello".into(),
+                None,
+                |state| states.push(state),
+            );
+            assert!(futures_util::poll!(std::pin::pin!(send)).is_pending());
+        }
+        assert_eq!(states, [UpstreamRequestState::PossiblySent]);
     }
 
     fn sample_decision() -> AiExecutionDecision {

@@ -14,8 +14,8 @@ pub(crate) struct WebSocketSessionLimits {
 
 pub(crate) const RESPONSES_WEBSOCKET_SESSION_LIMITS: WebSocketSessionLimits =
     WebSocketSessionLimits {
-        max_frame_size: 16 << 20,
-        max_message_size: 16 << 20,
+        max_frame_size: 64 << 20,
+        max_message_size: 64 << 20,
         initial_message_timeout: Duration::from_secs(60),
         max_connection_duration: Duration::from_secs(60 * 60),
     };

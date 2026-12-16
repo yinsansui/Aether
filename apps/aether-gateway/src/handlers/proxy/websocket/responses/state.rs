@@ -94,7 +94,7 @@ impl ContinuationResponseIds {
 
 /// All mutable state associated with the physical upstream connection.
 pub(super) struct BoundResponsesConnection {
-    pub(super) upstream: Option<wreq::ws::WebSocket>,
+    pub(super) upstream: Option<super::upstream::ResponsesUpstream>,
     pub(super) adapter: &'static dyn ResponsesWebSocketProtocolAdapter,
     pub(super) client_model: String,
     pub(super) provider_model: String,

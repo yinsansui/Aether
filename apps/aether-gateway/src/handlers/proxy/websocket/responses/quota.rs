@@ -2,7 +2,6 @@
 
 use serde_json::Value;
 use uuid::Uuid;
-use wreq::ws::message::Message as WreqWsMessage;
 
 use super::adapter::{
     resolve_responses_websocket_adapter, ResponsesWebSocketDrainDirective,
@@ -19,12 +18,12 @@ use super::request::{
 use super::state::BoundResponsesConnection;
 use super::turn::{prepare_responses_websocket_turn_decision, ResponsesWebSocketTurnOutcome};
 use super::upstream::{
-    bind_responses_upstream, close_bound_upstream, ResponsesWebSocketUpstreamBindError,
+    bind_responses_upstream, close_bound_upstream, close_responses_upstream,
+    ResponsesWebSocketUpstreamBindError,
 };
 use crate::clock::current_unix_secs;
 use crate::handlers::proxy::websocket::ingress::WebSocketRequestContext;
 use crate::handlers::proxy::websocket::session::WEBSOCKET_LOG_TRANSPORT;
-use crate::handlers::proxy::websocket::transport::close_upstream_socket;
 use crate::AppState;
 
 const LOG_TARGET: &str = "aether_gateway::handlers::proxy::responses_ws";
@@ -361,7 +360,7 @@ pub(super) async fn retry_active_turn_after_quota_exhaustion(
         .take()
         .expect("newly bound Responses upstream should be present");
     if let Some(mut previous_upstream) = bound.upstream.replace(replacement_upstream) {
-        close_upstream_socket(&mut previous_upstream, None).await;
+        close_responses_upstream(&mut previous_upstream).await;
     }
     // The replacement socket has no access to response IDs cached only on
     // the exhausted physical connection. Continuation turns are never quota

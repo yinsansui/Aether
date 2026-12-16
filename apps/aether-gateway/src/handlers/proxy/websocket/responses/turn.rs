@@ -268,22 +268,21 @@ pub(super) struct ResponsesProviderAttempt {
     provider_outcome: Option<AttemptProviderOutcome>,
     /// 这一个 attempt 的内容是否完整交付给了客户端。与 provider 终态正交。
     client_delivery: AttemptClientDelivery,
-    /// Tracks the irreversible transport handoff separately from flush
-    /// confirmation. Once start_send succeeds, a later cancellation cannot
-    /// prove the provider did not receive or execute response.create.
+    /// Only the final frame can hand a complete response.create to the provider.
     upstream_request_state: UpstreamRequestState,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum UpstreamRequestState {
     NotStarted,
+    Fragmenting,
     PossiblySent,
     Sent,
 }
 
 impl UpstreamRequestState {
-    const fn may_have_reached_provider(self) -> bool {
-        !matches!(self, Self::NotStarted)
+    pub(super) const fn may_have_reached_provider(self) -> bool {
+        matches!(self, Self::PossiblySent | Self::Sent)
     }
 }
 
@@ -950,35 +949,20 @@ impl ResponsesProviderAttempt {
         self.provider_headers = headers;
     }
 
-    /// Starts the per-turn response deadlines only after the corresponding
-    /// `response.create` has been accepted by the upstream socket writer.
+    /// Count upload time from the first accepted frame, independently of FIN.
     pub(super) fn record_upstream_request_state(&mut self, state: UpstreamRequestState) {
-        match state {
-            UpstreamRequestState::NotStarted => {
-                debug_assert!(
-                    false,
-                    "upstream request state cannot move back to not started"
-                );
-            }
-            UpstreamRequestState::PossiblySent => {
-                debug_assert_eq!(
-                    self.upstream_request_state,
-                    UpstreamRequestState::NotStarted
-                );
-                self.upstream_request_state = state;
+        use UpstreamRequestState::{Fragmenting, NotStarted, PossiblySent, Sent};
+        match (self.upstream_request_state, state) {
+            (NotStarted, Fragmenting | PossiblySent) => {
                 self.started_at = Instant::now();
                 self.provider_request_started_at_unix_ms = current_unix_ms();
                 self.provider_request_order_id = uuid::Uuid::now_v7().to_string();
                 self.first_event_elapsed_ms = None;
             }
-            UpstreamRequestState::Sent => {
-                debug_assert_eq!(
-                    self.upstream_request_state,
-                    UpstreamRequestState::PossiblySent
-                );
-                self.upstream_request_state = state;
-            }
+            (Fragmenting, PossiblySent) | (PossiblySent, Sent) => {}
+            _ => debug_assert!(false, "invalid upstream request transition"),
         }
+        self.upstream_request_state = state;
     }
 
     /// Selects a cancellation-safe fallback for an attempt whose owner task

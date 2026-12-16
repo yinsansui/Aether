@@ -2158,11 +2158,7 @@ mod tests {
             .expect("mock event channel should remain open");
         let response = tokio::time::timeout(
             Duration::from_secs(2),
-            bound
-                .upstream
-                .as_mut()
-                .expect("bound upstream should be present")
-                .recv(),
+            super::super::upstream::receive_optional_upstream(&mut bound.upstream),
         )
         .await
         .expect("mock should send a response event")
@@ -2176,7 +2172,7 @@ mod tests {
         assert_eq!(observed.event["model"], "provider-model");
         assert!(observed.event.get("stream").is_none());
         assert!(observed.event.get("background").is_none());
-        assert!(matches!(response, wreq::ws::message::Message::Text(_)));
+        assert!(matches!(response, axum::extract::ws::Message::Text(_)));
     }
 
     async fn spawn_mock_server() -> (

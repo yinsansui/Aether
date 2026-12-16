@@ -5,7 +5,6 @@ use axum::extract::ws::{Message as AxumWsMessage, WebSocket};
 use futures_util::SinkExt;
 use serde_json::Value;
 use uuid::Uuid;
-use wreq::ws::message::Message as WreqWsMessage;
 
 use super::adapter::{resolve_responses_websocket_adapter, ResponsesWebSocketDrainDirective};
 use super::control::{resolve_responses_websocket_turn_control, ResponsesWebSocketTurnControl};
@@ -37,9 +36,9 @@ use super::turn::{
 };
 use super::turn_state::LogicalTurn;
 use super::upstream::{
-    bind_responses_upstream, decision_bound_upstream_change_fields, decision_reuses_bound_upstream,
-    send_responses_websocket_upstream_message, ResponsesWebSocketUpstreamBindError,
-    ResponsesWebSocketUpstreamSendError,
+    bind_responses_upstream, close_responses_upstream, decision_bound_upstream_change_fields,
+    decision_reuses_bound_upstream, send_responses_websocket_upstream_message,
+    ResponsesWebSocketUpstreamBindError, ResponsesWebSocketUpstreamSendError,
 };
 use crate::ai_serving::ResponsesWebSocketPinnedCandidate;
 use crate::clock::current_unix_secs;
@@ -47,9 +46,8 @@ use crate::control::GatewayControlDecision;
 use crate::handlers::proxy::websocket::ingress::WebSocketRequestContext;
 use crate::handlers::proxy::websocket::session::{CLOSE_INTERNAL_ERROR, WEBSOCKET_LOG_TRANSPORT};
 use crate::handlers::proxy::websocket::transport::{
-    close_client_socket, close_upstream_socket, send_client_message, send_gateway_error,
-    send_gateway_error_with_status, send_gateway_error_with_stream_id,
-    send_responses_websocket_error_with_param,
+    close_client_socket, send_client_message, send_gateway_error, send_gateway_error_with_status,
+    send_gateway_error_with_stream_id, send_responses_websocket_error_with_param,
 };
 use crate::plan_usage_policy::PlanUsagePolicySnapshot;
 use crate::privacy::RedactionSession;
@@ -553,7 +551,7 @@ pub(super) async fn forward_client_message(
                 // Do not forward an untrusted client close reason across the
                 // provider trust boundary. A neutral close is sufficient to
                 // tear down the bound upstream transport.
-                close_upstream_socket(upstream, None).await;
+                close_responses_upstream(upstream).await;
             }
             RelayDisposition::Close
         }
@@ -807,7 +805,7 @@ async fn forward_pinned_continuation(
     };
     match send_responses_websocket_upstream_message(
         upstream,
-        WreqWsMessage::text(outbound),
+        outbound,
         plan_usage_permit.as_ref(),
         |request_state| turn.record_upstream_request_state(request_state),
     )
@@ -1048,7 +1046,7 @@ async fn forward_replanned_response_create(
         };
         match send_responses_websocket_upstream_message(
             upstream,
-            WreqWsMessage::text(outbound),
+            outbound,
             plan_usage_permit.as_ref(),
             |request_state| turn.record_upstream_request_state(request_state),
         )
@@ -1196,7 +1194,7 @@ async fn forward_replanned_response_create(
         .take()
         .expect("newly bound Responses upstream should be present");
     if let Some(mut previous_upstream) = bound.upstream.replace(replacement_upstream) {
-        close_upstream_socket(&mut previous_upstream, None).await;
+        close_responses_upstream(&mut previous_upstream).await;
     }
     // Provider connection-local response state cannot survive a physical
     // rebind, and this request starts an independent chain in any case.

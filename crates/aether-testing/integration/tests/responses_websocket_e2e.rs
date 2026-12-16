@@ -40,9 +40,14 @@ use axum::Router;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use sha2::Digest;
-use tokio::net::TcpStream;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Mutex;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::protocol::frame::{
+    coding::{Data, OpCode},
+    Frame, FrameSocket,
+};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
@@ -156,6 +161,123 @@ async fn non_gpt_create_closes_the_socket_and_declines_the_retry_handshake() -> 
     Ok(())
 }
 
+#[tokio::test]
+async fn large_single_frame_reaches_frame_limited_upstream_as_one_message() -> Result<(), BoxError>
+{
+    let harness = Harness::start(UpstreamBehavior::CompleteEveryTurn).await?;
+    // Axum exposes only reassembled messages. Capture the same bytes en route
+    // to the real mock so the assertions also see the actual masked frames.
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let pool = sqlx::PgPool::connect(&harness.database.config.url).await?;
+    sqlx::query("UPDATE provider_endpoints SET base_url = $1 WHERE id = $2")
+        .bind(format!("http://{}", listener.local_addr()?))
+        .bind(ENDPOINT_ID)
+        .execute(&pool)
+        .await?;
+    pool.close().await;
+    let port = harness._upstream_server.port();
+    let capture = tokio::spawn(async move {
+        let (mut gateway, _) = listener.accept().await?;
+        let mut provider = TcpStream::connect(("127.0.0.1", port)).await?;
+        let (mut requests, mut to_client) = gateway.split();
+        let (mut replies, mut to_provider) = provider.split();
+        let mut wire = Vec::new();
+        let forward = async {
+            loop {
+                let offset = wire.len();
+                if requests.read_buf(&mut wire).await? == 0 {
+                    return to_provider.shutdown().await;
+                }
+                to_provider.write_all(&wire[offset..]).await?;
+            }
+        };
+        tokio::try_join!(forward, tokio::io::copy(&mut replies, &mut to_client))?;
+        Ok::<_, std::io::Error>(wire)
+    });
+
+    let mut client = harness.connect().await?;
+    let mut event = json!({
+        "type": "response.create",
+        "model": PUBLIC_MODEL,
+        "input": "中".repeat((20 << 20) / 3),
+    });
+    client.send(Message::text(event.to_string())).await?;
+    receive_event(&mut client, "response.completed").await?;
+    client.close(None).await?;
+    event["model"] = json!(UPSTREAM_MODEL);
+    let observed = harness.upstream.events.lock().await;
+    assert_eq!(observed.len(), 1);
+    assert!(
+        observed[0] == event,
+        "provider JSON differs after model mapping"
+    );
+
+    let wire = tokio::time::timeout(RECEIVE_TIMEOUT, capture).await???;
+    let start = wire
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or("missing upgrade")?
+        + 4;
+    let mut frames = FrameSocket::new(&wire[start..]);
+    for (opcode, fin) in [
+        (Data::Text, false),
+        (Data::Continue, false),
+        (Data::Continue, true),
+    ] {
+        let frame = frames.read(Some(8 << 20))?.ok_or("missing fragment")?;
+        assert_eq!(frame.header().opcode, OpCode::Data(opcode));
+        assert_eq!(frame.header().is_final, fin);
+        assert!(frame.header().mask.is_some());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn fragmented_message_one_byte_over_64_mib_is_rejected_before_binding() -> Result<(), BoxError>
+{
+    let harness = Harness::start(UpstreamBehavior::CompleteEveryTurn).await?;
+    let mut client = harness.connect().await?;
+    let mut first = response_create(json!({"input":"too large"}))
+        .into_data()
+        .to_vec();
+    first.resize(8 << 20, b' ');
+    client
+        .send(Message::Frame(Frame::message(
+            first,
+            OpCode::Data(Data::Text),
+            false,
+        )))
+        .await?;
+    for _ in 1..8 {
+        client
+            .send(Message::Frame(Frame::message(
+                vec![b' '; 8 << 20],
+                OpCode::Data(Data::Continue),
+                false,
+            )))
+            .await?;
+    }
+    client
+        .send(Message::Frame(Frame::message(
+            vec![b' '],
+            OpCode::Data(Data::Continue),
+            true,
+        )))
+        .await?;
+    let error = receive_error_or_close(&mut client)
+        .await?
+        .ok_or("missing gateway error")?;
+    assert_eq!(error["error"]["code"], "client_read_failed");
+    let Some(Ok(Message::Close(Some(close)))) =
+        tokio::time::timeout(RECEIVE_TIMEOUT, client.next()).await?
+    else {
+        return Err("missing policy close".into());
+    };
+    assert_eq!(u16::from(close.code), 1008);
+    assert_eq!(harness.upstream.connections(), 0);
+    Ok(())
+}
+
 /// The headline guarantee: a continuation stays on one physical upstream socket,
 /// and both turns are billed independently.
 #[tokio::test]
@@ -174,6 +296,11 @@ async fn continuation_reuses_one_upstream_connection_and_bills_both_turns() -> R
         first.pointer("/response/id").and_then(Value::as_str),
         Some("resp-e2e-1")
     );
+    // Audits with equal timestamps are sorted by request ID, not turn order.
+    let first_audit = harness
+        .usage_audits_where(1, "first billed turn", is_billed)
+        .await?;
+    assert_eq!(first_audit[0].model, PUBLIC_MODEL);
 
     client
         .send(response_create(json!({
@@ -225,8 +352,11 @@ async fn continuation_reuses_one_upstream_connection_and_bills_both_turns() -> R
         .usage_audits_where(2, "billed turns", is_billed)
         .await?;
     assert_eq!(audits.len(), 2, "each response.create bills separately");
-    assert_eq!(audits[0].model, PUBLIC_MODEL);
-    assert_eq!(audits[1].model, PUBLIC_MODEL.to_ascii_uppercase());
+    let second_audit = audits
+        .iter()
+        .find(|audit| audit.request_id != first_audit[0].request_id)
+        .ok_or("missing second turn audit")?;
+    assert_eq!(second_audit.model, PUBLIC_MODEL.to_ascii_uppercase());
     for audit in &audits {
         assert!(
             audit.is_websocket(),
@@ -1395,7 +1525,9 @@ async fn mock_responses_websocket(
         request_target: uri.to_string(),
         headers,
     };
-    ws.on_upgrade(move |socket| run_mock_upstream(socket, state, authorization, handshake))
+    ws.max_frame_size(16 << 20)
+        .max_message_size(64 << 20)
+        .on_upgrade(move |socket| run_mock_upstream(socket, state, authorization, handshake))
 }
 
 async fn run_mock_upstream(

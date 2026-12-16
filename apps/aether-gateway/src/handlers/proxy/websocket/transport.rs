@@ -14,7 +14,7 @@ use axum::http::header::{
     PROXY_AUTHORIZATION, TE, TRAILER, TRANSFER_ENCODING, UPGRADE,
 };
 use axum::http::{HeaderMap, HeaderName};
-use futures_util::{SinkExt, TryFutureExt};
+use futures_util::TryFutureExt;
 use serde_json::json;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -50,11 +50,10 @@ pub(crate) struct UpstreamWebSocketConnection {
     pub(crate) response_headers: BTreeMap<String, String>,
 }
 
-pub(crate) async fn connect_upstream_websocket(
+pub(super) fn prepare_websocket_handshake(
     decision: &AiExecutionDecision,
-    limits: WebSocketSessionLimits,
     errors: UpstreamWebSocketErrorCodes,
-) -> Result<UpstreamWebSocketConnection, &'static str> {
+) -> Result<(wreq::Client, Url, HeaderMap), &'static str> {
     let upstream_url = decision
         .upstream_url
         .as_deref()
@@ -67,6 +66,15 @@ pub(crate) async fn connect_upstream_websocket(
     let headers =
         websocket_handshake_headers(&decision.provider_request_headers, errors.headers_invalid)?;
     let client = build_websocket_client(decision, errors)?;
+    Ok((client, upstream_url, headers))
+}
+
+pub(crate) async fn connect_upstream_websocket(
+    decision: &AiExecutionDecision,
+    limits: WebSocketSessionLimits,
+    errors: UpstreamWebSocketErrorCodes,
+) -> Result<UpstreamWebSocketConnection, &'static str> {
+    let (client, upstream_url, headers) = prepare_websocket_handshake(decision, errors)?;
     let response = client
         .websocket(upstream_url.as_str())
         .headers(headers)
@@ -101,7 +109,7 @@ fn guarded_websocket_upstream_url(
     Ok(upstream_url)
 }
 
-fn websocket_response_headers(headers: &HeaderMap) -> BTreeMap<String, String> {
+pub(super) fn websocket_response_headers(headers: &HeaderMap) -> BTreeMap<String, String> {
     let connection_declared = aether_http::connection_declared_header_names(
         headers
             .get_all(http::header::CONNECTION)
@@ -403,33 +411,16 @@ pub(crate) async fn send_upstream_message(
     bounded_send(RELAY_WRITE_TIMEOUT, upstream.send(message).map_err(|_| ())).await
 }
 
-/// Queues one frame in the upstream sink without flushing it. Completion means
-/// `start_send` succeeded, so callers must conservatively treat the frame as
-/// possibly delivered even when a later flush fails or is cancelled.
-pub(crate) async fn feed_upstream_message(
-    upstream: &mut wreq::ws::WebSocket,
-    message: WreqWsMessage,
-) -> Result<(), WebSocketWriteError> {
-    bounded_send(RELAY_WRITE_TIMEOUT, upstream.feed(message).map_err(|_| ())).await
-}
-
-/// Flushes frames previously queued with [`feed_upstream_message`].
-pub(crate) async fn flush_upstream_messages(
-    upstream: &mut wreq::ws::WebSocket,
-) -> Result<(), WebSocketWriteError> {
-    bounded_send(RELAY_WRITE_TIMEOUT, upstream.flush().map_err(|_| ())).await
-}
-
 /// Best-effort teardown write.  The caller is already ending the session, so
 /// the outcome only matters for keeping the wait bounded.
-async fn send_teardown_message<F>(write: F)
+pub(super) async fn send_teardown_message<F>(write: F)
 where
     F: std::future::Future<Output = Result<(), ()>>,
 {
     let _ = bounded_send(TEARDOWN_WRITE_TIMEOUT, write).await;
 }
 
-async fn bounded_send<F>(budget: Duration, write: F) -> Result<(), WebSocketWriteError>
+pub(super) async fn bounded_send<F>(budget: Duration, write: F) -> Result<(), WebSocketWriteError>
 where
     F: std::future::Future<Output = Result<(), ()>>,
 {

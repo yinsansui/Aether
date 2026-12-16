@@ -11,11 +11,12 @@ use sha2::Digest as _;
 
 use crate::ai_serving::{AiExecutionDecision, ResponsesWebSocketBodyNormalization};
 use crate::handlers::proxy::websocket::ingress::WebSocketRequestContext;
+use crate::handlers::proxy::websocket::session::RESPONSES_WEBSOCKET_SESSION_LIMITS;
 use crate::headers::request_origin_from_headers_and_remote_addr;
 use crate::privacy::RedactionSessionSlot;
 
 /// Model identifiers are copied into planner diagnostics. Bound them before
-/// any planning/logging so a single 16 MiB WebSocket frame cannot amplify into
+/// any planning/logging so a single 64 MiB WebSocket frame cannot amplify into
 /// repeated multi-megabyte log records.
 pub(super) const MAX_RESPONSES_WEBSOCKET_MODEL_BYTES: usize = 256;
 /// Response IDs are opaque, but bounding their wire size prevents an
@@ -389,7 +390,13 @@ fn finish_response_create_event(
     object.remove("stream");
     object.remove("background");
     object.remove("stream_id");
-    serde_json::to_string(&event).map_err(|_| "responses_websocket_request_invalid")
+    let outbound =
+        serde_json::to_string(&event).map_err(|_| "responses_websocket_request_invalid")?;
+    // Model mapping and endpoint rules can expand a valid client message.
+    if outbound.len() > RESPONSES_WEBSOCKET_SESSION_LIMITS.max_message_size {
+        return Err("responses_websocket_request_too_large");
+    }
+    Ok(outbound)
 }
 
 pub(super) fn response_create_has_previous_response_id(event: &Value) -> bool {
@@ -605,6 +612,29 @@ mod tests {
             ),
             websocket_connection_permit: None,
         }
+    }
+
+    #[test]
+    fn mapped_model_cannot_grow_a_valid_create_past_64_mib() {
+        let mut event = json!({"type": "response.create", "model": "gpt-a", "input": ""});
+        let input_len = (64 << 20) - event.to_string().len();
+        event["input"] = Value::String("a".repeat(input_len));
+        let mut decision: crate::ai_serving::AiExecutionDecision =
+            serde_json::from_value(json!({"action": "local"})).unwrap();
+        let normalization = ResponsesWebSocketBodyNormalization::for_tests("gpt-ab");
+        assert_eq!(
+            planned_response_create_event(&decision, &normalization, &event)
+                .unwrap()
+                .len(),
+            64 << 20
+        );
+        let mut mapped = event.clone();
+        mapped["model"] = json!("gpt-ab");
+        decision.provider_request_body = Some(mapped);
+        assert_eq!(
+            planned_response_create_event(&decision, &normalization, &event).unwrap_err(),
+            "responses_websocket_request_too_large"
+        );
     }
 
     #[test]
