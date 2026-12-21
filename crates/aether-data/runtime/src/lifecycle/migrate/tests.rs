@@ -30,11 +30,7 @@ use crate::lifecycle::bootstrap::postgres::{
 mod policy_nulls;
 mod wallet_daily_usage;
 
-async fn project_legacy_usage_fixtures(pool: &PgPool) {
-    aether_data_postgres::run_usage_storage_backfill_batch(pool, 100)
-        .await
-        .expect("Stage B should project historical usage fixtures");
-}
+include!("../../../../tests/usage_fixtures.rs");
 
 /// A clean PostgreSQL database is bootstrapped from the schema snapshot first;
 /// migrations after the privacy/security frontier are intentionally left
@@ -1601,6 +1597,10 @@ fn pending_migrations_from_applied_skips_versions_already_applied() {
             20261207000014,
             20261207000015,
             20261208000000,
+            20261222000000,
+            20261222000100,
+            20261222000200,
+            20261222000300,
         ]
     );
 }
@@ -1679,6 +1679,7 @@ async fn postgres_migrations_create_core_config_tables_when_url_is_set() {
         "usage_settlement_snapshots",
         "usage_facts",
         "usage_audit_payloads",
+        "usage_request_keys",
         "usage_storage_migration_state",
         "wallets",
         "wallet_transactions",
@@ -3053,4 +3054,234 @@ async fn prepare_database_for_startup_bootstraps_when_only_unrelated_public_tabl
     assert!(table_exists(&pool, "oauth_providers")
         .await
         .expect("oauth_providers lookup should succeed"));
+}
+
+#[tokio::test]
+#[ignore = "requires an empty disposable PostgreSQL database in AETHER_TEST_POSTGRES_URL"]
+async fn live_stage_d_clean_prepare() {
+    let pool = PgPool::connect(&std::env::var("AETHER_TEST_POSTGRES_URL").unwrap())
+        .await
+        .unwrap();
+    assert!(!table_exists(&pool, "users").await.unwrap());
+    prepare_and_apply_clean_postgres_database(&pool).await;
+    crate::lifecycle::backfill::run_backfills(&pool)
+        .await
+        .unwrap();
+    aether_data_postgres::ensure_usage_cutover_ready(&pool)
+        .await
+        .unwrap();
+    for name in [
+        "usage_request_keys",
+        "usage_facts_wallet_present_idx",
+        "usage_facts_api_key_terminal_time_idx",
+        "usage",
+        "usage_settlement_snapshots",
+    ] {
+        assert!(table_exists(&pool, name).await.unwrap(), "{name}");
+    }
+    let retire = include_str!("../../../../../../tools/usage-stage-d-retire.sql");
+    let mut conn = pool.acquire().await.unwrap();
+    sqlx::raw_sql(
+        "SET aether.allow_usage_retire='on';
+        UPDATE schema_backfills SET success=false WHERE version=20260422110000",
+    )
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+    assert!(sqlx::raw_sql(retire).execute(&mut *conn).await.is_err());
+    sqlx::raw_sql(
+        "ROLLBACK; UPDATE schema_backfills SET success=true WHERE version=20260422110000",
+    )
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+    sqlx::raw_sql(retire).execute(&mut *conn).await.unwrap();
+    assert!(!table_exists(&pool, "usage").await.unwrap());
+}
+
+#[tokio::test]
+#[ignore = "requires an empty disposable PostgreSQL database in AETHER_TEST_POSTGRES_URL"]
+async fn live_stage_d_upgrade_cutover_and_retire() {
+    let pool = PgPool::connect(&std::env::var("AETHER_TEST_POSTGRES_URL").unwrap())
+        .await
+        .unwrap();
+    assert!(!table_exists(&pool, "users").await.unwrap());
+    let mut conn = pool.acquire().await.unwrap();
+    conn.ensure_migrations_table().await.unwrap();
+    for migration in POSTGRES_MIGRATOR
+        .iter()
+        .filter(|m| m.version <= 20261208000000)
+    {
+        conn.apply(migration).await.unwrap();
+    }
+    drop(conn);
+    sqlx::raw_sql("INSERT INTO public.usage (id,request_id,provider_name,model,created_at)
+        VALUES ('d','d','test','test','2001-01-01T12:00:00.123456Z');
+        INSERT INTO public.usage_settlement_snapshots(request_id,billing_status,price_per_request,cache_creation_price_per_1m,cache_read_price_per_1m)
+        VALUES ('d','pending',0.25,2,3);").execute(&pool).await.unwrap();
+    sqlx::raw_sql(r#"INSERT INTO public.usage(id,request_id,provider_name,model,created_at,request_metadata)
+        VALUES ('v4','v4','test','test','2001-01-01','{"billing_snapshot":{"schema_version":"3.0"}}'),
+               ('missing','missing','test','test','2001-01-01','{"settlement_snapshot":{"schema_version":"4.0"},"billing_dimensions":null}'),
+               ('fallback','fallback','test','test','2001-01-01','{"billing_snapshot":{"schema_version":"3.0"}}');
+        UPDATE public.usage SET wallet_balance_before=5,wallet_balance_after=4,rate_multiplier=0.75 WHERE request_id='missing';
+        INSERT INTO public.usage_settlement_snapshots(request_id,billing_status,price_per_request,
+            cache_creation_price_per_1m,cache_read_price_per_1m,settlement_snapshot)
+        VALUES ('v4','pending',0,2,3,'{"schema_version":"4.0","resolved_variables":{"cache_creation_price_per_1m":2,"cache_read_price_per_1m":3.0,"price_per_request":0}}')"#)
+        .execute(&pool).await.unwrap();
+    project_legacy_usage_fixtures(&pool).await;
+    prepare_and_apply_clean_postgres_database(&pool).await;
+    crate::lifecycle::backfill::run_backfills(&pool)
+        .await
+        .unwrap();
+    assert!(aether_data_postgres::ensure_usage_cutover_ready(&pool)
+        .await
+        .is_err());
+    let tools = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../tools");
+    let script =
+        |name: &str| fs::read_to_string(tools.join(format!("usage-stage-d-{name}.sql"))).unwrap();
+    let mut conn = pool.acquire().await.unwrap();
+    const FKS:&str="SELECT count(*) FROM pg_constraint WHERE contype='f' AND confrelid='public.usage'::regclass
+        AND conrelid IN ('public.usage_body_blobs'::regclass,'public.usage_http_audits'::regclass,'public.usage_routing_snapshots'::regclass)";
+    sqlx::raw_sql("UPDATE public.usage SET request_headers='{}' WHERE request_id='d';
+        DELETE FROM public.usage_audit_payloads WHERE request_id='missing';
+        UPDATE public.usage_audit_payloads SET request_metadata_ext=NULL WHERE request_id='v4';
+        UPDATE public.usage_audit_payloads SET settlement_snapshot=NULL, request_metadata_ext=NULL WHERE request_id='fallback'")
+        .execute(&mut *conn).await.unwrap();
+    let version_sql = "SELECT xmin::text FROM public.usage_audit_payloads WHERE request_id='v4'";
+    let before: String = query_scalar(version_sql)
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+    let err = sqlx::raw_sql(&script("cutover"))
+        .execute(&mut *conn)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("headers"), "{err}");
+    query("ROLLBACK").execute(&mut *conn).await.unwrap();
+    assert_eq!(
+        query_scalar::<_, i64>(FKS)
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap(),
+        3
+    );
+    assert!(aether_data_postgres::ensure_usage_cutover_ready(&pool)
+        .await
+        .is_err());
+    query("UPDATE public.usage SET request_headers=NULL WHERE request_id='d'")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        sqlx::raw_sql(&script("cutover"))
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+    }
+    aether_data_postgres::ensure_usage_cutover_ready(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        query_scalar::<_, i64>(FKS)
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        query_scalar::<_, String>(version_sql)
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap(),
+        before
+    );
+    assert!(query_scalar::<_, bool>(
+        "SELECT settlement_snapshot_schema_version='4.0' AND billing_dimensions IS NULL
+        AND rate_multiplier=0.75 AND wallet_balance_before=5 AND wallet_balance_after=4
+        FROM public.usage_audit_payloads WHERE request_id='missing'"
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .unwrap());
+    assert!(query_scalar::<_, bool>(
+        "SELECT settlement_snapshot->>'schema_version'='3.0'
+        FROM public.usage_audit_payloads WHERE request_id='fallback'"
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .unwrap());
+    use sqlx::Row;
+    let verify = |rows: Vec<sqlx::postgres::PgRow>| {
+        rows.into_iter()
+            .filter_map(|r| {
+                Some((
+                    r.try_get::<String, _>("check_name").ok()?,
+                    r.get::<i64, _>("failures"),
+                ))
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let checks = verify(
+        sqlx::raw_sql(&script("verify"))
+            .fetch_all(&mut *conn)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(checks.len(), 11);
+    assert!(checks.values().all(|v| *v == 0), "{checks:?}");
+    sqlx::raw_sql(
+        "INSERT INTO public.usage_http_audits(request_id) VALUES('orphan');
+        UPDATE public.usage_facts SET billing_status='settled' WHERE request_id='d'",
+    )
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+    let checks = verify(
+        sqlx::raw_sql(&script("verify"))
+            .fetch_all(&mut *conn)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(checks["orphan_usage_http_audits"], 1);
+    assert_eq!(checks["missing_balance_pairs"], 1);
+    assert_eq!(checks["mismatched_billing"], 1);
+    sqlx::raw_sql(
+        "DELETE FROM public.usage_http_audits WHERE request_id='orphan';
+        UPDATE public.usage_facts SET billing_status='pending' WHERE request_id='d'",
+    )
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+    let matched: i64 = query_scalar(
+        "SELECT count(*) FROM public.usage_request_keys k
+        JOIN public.usage_audit_payloads a USING (created_at,request_id)
+        WHERE k.created_at='2001-01-01T12:00:00.123456Z' AND price_per_request=0.25
+        AND cache_creation_price_per_1m=2 AND cache_read_price_per_1m=3",
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .unwrap();
+    assert_eq!(matched, 1);
+    sqlx::raw_sql("SET aether.allow_usage_retire='on'")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    sqlx::raw_sql(&script("retire"))
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    drop(conn);
+    assert!(!table_exists(&pool, "usage").await.unwrap());
+    crate::lifecycle::backfill::run_backfills(&pool)
+        .await
+        .unwrap();
+    assert!(prepare_database_for_startup(&pool)
+        .await
+        .unwrap()
+        .is_empty());
+    aether_data_postgres::ensure_usage_cutover_ready(&pool)
+        .await
+        .unwrap();
+    let repo = aether_data_postgres::SqlxUsageReadRepository::new(pool);
+    assert!(repo.find_by_request_id("d").await.unwrap().is_some());
 }

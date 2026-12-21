@@ -14,124 +14,56 @@ use aether_data_contracts::repository::settlement::{
 use aether_data_contracts::DataLayerError;
 
 use crate::error::SqlxResultExt;
-use crate::usage::storage::{ensure_current_usage_week, sync_usage_storage, SyncUsageStorageScope};
+use crate::usage::lock_usage_request_id_in_tx;
 use crate::PostgresTransactionRunner;
 
 const FIND_USAGE_FOR_SETTLEMENT_SQL: &str = r#"
-SELECT
-  usage_record.request_id,
-  usage_record.created_at,
-  COALESCE(usage_settlement_snapshots.wallet_id, usage_record.wallet_id) AS wallet_id,
-  COALESCE(usage_settlement_snapshots.billing_status, usage_record.billing_status) AS billing_status,
-  COALESCE(
-    CAST(usage_settlement_snapshots.wallet_balance_before AS DOUBLE PRECISION),
-    CAST(usage_record.wallet_balance_before AS DOUBLE PRECISION)
-  ) AS wallet_balance_before,
-  COALESCE(
-    CAST(usage_settlement_snapshots.wallet_balance_after AS DOUBLE PRECISION),
-    CAST(usage_record.wallet_balance_after AS DOUBLE PRECISION)
-  ) AS wallet_balance_after,
-  COALESCE(
-    CAST(usage_settlement_snapshots.wallet_recharge_balance_before AS DOUBLE PRECISION),
-    CAST(usage_record.wallet_recharge_balance_before AS DOUBLE PRECISION)
-  ) AS wallet_recharge_balance_before,
-  COALESCE(
-    CAST(usage_settlement_snapshots.wallet_recharge_balance_after AS DOUBLE PRECISION),
-    CAST(usage_record.wallet_recharge_balance_after AS DOUBLE PRECISION)
-  ) AS wallet_recharge_balance_after,
-  COALESCE(
-    CAST(usage_settlement_snapshots.wallet_gift_balance_before AS DOUBLE PRECISION),
-    CAST(usage_record.wallet_gift_balance_before AS DOUBLE PRECISION)
-  ) AS wallet_gift_balance_before,
-  COALESCE(
-    CAST(usage_settlement_snapshots.wallet_gift_balance_after AS DOUBLE PRECISION),
-    CAST(usage_record.wallet_gift_balance_after AS DOUBLE PRECISION)
-  ) AS wallet_gift_balance_after,
-  CAST(usage_settlement_snapshots.provider_monthly_used_usd AS DOUBLE PRECISION) AS provider_monthly_used_usd,
-  usage_record.provider_id,
-  CAST(
-    EXTRACT(
-      EPOCH FROM COALESCE(usage_settlement_snapshots.finalized_at, usage_record.finalized_at)
-    ) AS BIGINT
-  ) AS finalized_at_unix_secs
-FROM "usage" AS usage_record
-LEFT JOIN usage_settlement_snapshots
-  ON usage_settlement_snapshots.request_id = usage_record.request_id
-WHERE usage_record.request_id = $1
-FOR UPDATE OF usage_record
+WITH locked_key AS MATERIALIZED (
+  SELECT id,request_id,created_at FROM public.usage_request_keys WHERE request_id=$1 FOR UPDATE
+)
+SELECT f.request_id, f.created_at, f.wallet_id, f.billing_status, f.status, f.updated_at_unix_secs,
+  f.user_id, f.api_key_id, f.provider_id, f.total_cost_usd::float8, f.actual_total_cost_usd::float8,
+  COALESCE(a.request_metadata_ext->'api_key_is_standalone'='true'::jsonb,false) AS standalone,
+  a.wallet_balance_before::double precision AS wallet_balance_before,
+  a.wallet_balance_after::double precision AS wallet_balance_after,
+  a.wallet_recharge_balance_before::double precision AS wallet_recharge_balance_before,
+  a.wallet_recharge_balance_after::double precision AS wallet_recharge_balance_after,
+  a.wallet_gift_balance_before::double precision AS wallet_gift_balance_before,
+  a.wallet_gift_balance_after::double precision AS wallet_gift_balance_after,
+  a.provider_monthly_used_usd::double precision AS provider_monthly_used_usd,
+  EXTRACT(EPOCH FROM f.finalized_at)::bigint AS finalized_at_unix_secs
+FROM locked_key k
+JOIN public.usage_facts f USING (created_at,request_id,id)
+LEFT JOIN public.usage_audit_payloads a USING (created_at,request_id)
+WHERE k.request_id=$1
+FOR UPDATE OF f
 "#;
 
 const FINALIZE_USAGE_BILLING_SQL: &str = r#"
-UPDATE "usage"
-SET
-  billing_status = $2,
-  finalized_at = COALESCE(finalized_at, to_timestamp($3))
-WHERE request_id = $1
+UPDATE public.usage_facts
+SET billing_status=$2, finalized_at=to_timestamp($3::bigint), wallet_id=COALESCE($4,wallet_id)
+WHERE request_id=$1 AND created_at=$5 AND billing_status='pending'
 "#;
 
-const UPSERT_USAGE_SETTLEMENT_SNAPSHOT_SQL: &str = r#"
-INSERT INTO usage_settlement_snapshots (
-  request_id,
-  billing_status,
-  wallet_id,
-  wallet_balance_before,
+const UPSERT_USAGE_SETTLEMENT_AUDIT_SQL: &str = r#"
+INSERT INTO public.usage_audit_payloads AS a (
+  request_id,created_at,wallet_balance_before,
   wallet_balance_after,
   wallet_recharge_balance_before,
   wallet_recharge_balance_after,
   wallet_gift_balance_before,
   wallet_gift_balance_after,
-  provider_monthly_used_usd,
-  finalized_at
-) VALUES (
-  $1,
-  $2,
-  $3,
-  $4,
-  $5,
-  $6,
-  $7,
-  $8,
-  $9,
-  $10,
-  CASE
-    WHEN $11 IS NULL THEN NULL
-    ELSE TO_TIMESTAMP($11::double precision)
-  END
-)
-ON CONFLICT (request_id)
-DO UPDATE SET
-  billing_status = EXCLUDED.billing_status,
-  wallet_id = COALESCE(EXCLUDED.wallet_id, usage_settlement_snapshots.wallet_id),
-  wallet_balance_before = COALESCE(
-    EXCLUDED.wallet_balance_before,
-    usage_settlement_snapshots.wallet_balance_before
-  ),
-  wallet_balance_after = COALESCE(
-    EXCLUDED.wallet_balance_after,
-    usage_settlement_snapshots.wallet_balance_after
-  ),
-  wallet_recharge_balance_before = COALESCE(
-    EXCLUDED.wallet_recharge_balance_before,
-    usage_settlement_snapshots.wallet_recharge_balance_before
-  ),
-  wallet_recharge_balance_after = COALESCE(
-    EXCLUDED.wallet_recharge_balance_after,
-    usage_settlement_snapshots.wallet_recharge_balance_after
-  ),
-  wallet_gift_balance_before = COALESCE(
-    EXCLUDED.wallet_gift_balance_before,
-    usage_settlement_snapshots.wallet_gift_balance_before
-  ),
-  wallet_gift_balance_after = COALESCE(
-    EXCLUDED.wallet_gift_balance_after,
-    usage_settlement_snapshots.wallet_gift_balance_after
-  ),
-  provider_monthly_used_usd = COALESCE(
-    EXCLUDED.provider_monthly_used_usd,
-    usage_settlement_snapshots.provider_monthly_used_usd
-  ),
-  finalized_at = COALESCE(EXCLUDED.finalized_at, usage_settlement_snapshots.finalized_at),
-  updated_at = NOW()
+  provider_monthly_used_usd,updated_at
+) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,now())
+ON CONFLICT (created_at,request_id) DO UPDATE SET
+  wallet_balance_before=COALESCE(EXCLUDED.wallet_balance_before,a.wallet_balance_before),
+  wallet_balance_after=COALESCE(EXCLUDED.wallet_balance_after,a.wallet_balance_after),
+  wallet_recharge_balance_before=COALESCE(EXCLUDED.wallet_recharge_balance_before,a.wallet_recharge_balance_before),
+  wallet_recharge_balance_after=COALESCE(EXCLUDED.wallet_recharge_balance_after,a.wallet_recharge_balance_after),
+  wallet_gift_balance_before=COALESCE(EXCLUDED.wallet_gift_balance_before,a.wallet_gift_balance_before),
+  wallet_gift_balance_after=COALESCE(EXCLUDED.wallet_gift_balance_after,a.wallet_gift_balance_after),
+  provider_monthly_used_usd=COALESCE(EXCLUDED.provider_monthly_used_usd,a.provider_monthly_used_usd),
+  updated_at=now()
 "#;
 
 const ENQUEUE_PROVIDER_MONTHLY_USAGE_DELTA_SQL: &str = r#"
@@ -331,17 +263,29 @@ fn settlement_from_row(
     })
 }
 
-async fn sync_usage_settlement_snapshot(
+async fn persist_usage_settlement(
     connection: &mut PgConnection,
-    pool: &PgPool,
     settlement: &StoredUsageSettlement,
     created_at: DateTime<Utc>,
     finalized_at: i64,
 ) -> Result<(), DataLayerError> {
-    sqlx::query(UPSERT_USAGE_SETTLEMENT_SNAPSHOT_SQL)
+    let result = sqlx::query(FINALIZE_USAGE_BILLING_SQL)
         .bind(&settlement.request_id)
         .bind(&settlement.billing_status)
-        .bind(settlement.wallet_id.as_deref())
+        .bind(finalized_at)
+        .bind(&settlement.wallet_id)
+        .bind(created_at)
+        .execute(&mut *connection)
+        .await
+        .map_postgres_err()?;
+    if result.rows_affected() != 1 {
+        return Err(DataLayerError::UnexpectedValue(
+            "usage settlement lost pending fact".into(),
+        ));
+    }
+    sqlx::query(UPSERT_USAGE_SETTLEMENT_AUDIT_SQL)
+        .bind(&settlement.request_id)
+        .bind(created_at)
         .bind(settlement.wallet_balance_before)
         .bind(settlement.wallet_balance_after)
         .bind(settlement.wallet_recharge_balance_before)
@@ -349,24 +293,10 @@ async fn sync_usage_settlement_snapshot(
         .bind(settlement.wallet_gift_balance_before)
         .bind(settlement.wallet_gift_balance_after)
         .bind(settlement.provider_monthly_used_usd)
-        .bind(settlement.finalized_at_unix_secs.map(|value| value as f64))
         .execute(&mut *connection)
         .await
         .map_postgres_err()?;
-    sqlx::query(FINALIZE_USAGE_BILLING_SQL)
-        .bind(&settlement.request_id)
-        .bind(&settlement.billing_status)
-        .bind(finalized_at)
-        .execute(&mut *connection)
-        .await
-        .map_postgres_err()?;
-    sync_usage_storage(
-        connection,
-        pool,
-        &[(settlement.request_id.as_str(), created_at)],
-        SyncUsageStorageScope::Full,
-    )
-    .await
+    Ok(())
 }
 
 async fn enqueue_provider_monthly_usage_delta<'e, E>(
@@ -1111,11 +1041,10 @@ WHERE retain_until <= TO_TIMESTAMP($1::double precision)
         input: UsageSettlementInput,
     ) -> Result<Option<StoredUsageSettlement>, DataLayerError> {
         input.validate()?;
-        let pool = self.tx_runner.pool().clone();
-        ensure_current_usage_week(&pool).await?;
         self.tx_runner
             .run_read_write(|tx| {
                 Box::pin(async move {
+                    lock_usage_request_id_in_tx(tx, &input.request_id).await?;
                     let row = sqlx::query(FIND_USAGE_FOR_SETTLEMENT_SQL)
                         .bind(&input.request_id)
                         .fetch_optional(&mut **tx)
@@ -1136,6 +1065,45 @@ WHERE retain_until <= TO_TIMESTAMP($1::double precision)
                     }
                     let created_at = usage_row.try_get("created_at").map_postgres_err()?;
 
+                    // Upsert and settlement commit separately. The locked fact owns the
+                    // charge, even if a newer terminal event won the intervening race.
+                    let status: String = usage_row.try_get("status").map_postgres_err()?;
+                    if !matches!(status.as_str(), "completed" | "cancelled" | "failed")
+                        || (status == "cancelled" && input.status != status)
+                    {
+                        return Err(DataLayerError::InvalidInput(
+                            "stale or non-terminal settlement".into(),
+                        ));
+                    }
+                    let updated: i64 = usage_row
+                        .try_get("updated_at_unix_secs")
+                        .map_postgres_err()?;
+                    let finalized: Option<i64> = usage_row
+                        .try_get("finalized_at_unix_secs")
+                        .map_postgres_err()?;
+                    let input = UsageSettlementInput {
+                        request_id: input.request_id,
+                        user_id: usage_row.try_get("user_id").map_postgres_err()?,
+                        api_key_id: usage_row.try_get("api_key_id").map_postgres_err()?,
+                        api_key_is_standalone: usage_row
+                            .try_get("standalone")
+                            .map_postgres_err()?,
+                        provider_id: usage_row.try_get("provider_id").map_postgres_err()?,
+                        status,
+                        billing_status: current_billing_status,
+                        total_cost_usd: usage_row.try_get("total_cost_usd").map_postgres_err()?,
+                        actual_total_cost_usd: usage_row
+                            .try_get("actual_total_cost_usd")
+                            .map_postgres_err()?,
+                        finalized_at_unix_secs: finalized.and_then(|v| v.try_into().ok()).or_else(
+                            || {
+                                input
+                                    .finalized_at_unix_secs
+                                    .map(|v| v.max(updated.max(0) as u64))
+                            },
+                        ),
+                    };
+                    input.validate()?;
                     let mut final_billing_status =
                         settlement_billing_status_for_usage_status(&input.status).to_string();
                     let finalized_at =
@@ -1313,14 +1281,8 @@ LIMIT 1
                             billable_cost_usd
                         };
                         if final_billing_status != "settled" {
-                            sync_usage_settlement_snapshot(
-                                tx,
-                                &pool,
-                                &settlement,
-                                created_at,
-                                finalized_at,
-                            )
-                            .await?;
+                            persist_usage_settlement(tx, &settlement, created_at, finalized_at)
+                                .await?;
                             return Ok(Some(settlement));
                         }
 
@@ -1390,14 +1352,8 @@ WHERE id = $1
                         }
 
                         if final_billing_status != "settled" {
-                            sync_usage_settlement_snapshot(
-                                tx,
-                                &pool,
-                                &settlement,
-                                created_at,
-                                finalized_at,
-                            )
-                            .await?;
+                            persist_usage_settlement(tx, &settlement, created_at, finalized_at)
+                                .await?;
                             return Ok(Some(settlement));
                         }
 
@@ -1416,14 +1372,7 @@ WHERE id = $1
                         }
                     }
 
-                    sync_usage_settlement_snapshot(
-                        tx,
-                        &pool,
-                        &settlement,
-                        created_at,
-                        finalized_at,
-                    )
-                    .await?;
+                    persist_usage_settlement(tx, &settlement, created_at, finalized_at).await?;
 
                     Ok(Some(settlement))
                 })
@@ -1440,29 +1389,12 @@ mod tests {
     }
 
     #[test]
-    fn settlement_sql_reads_settlement_snapshots_before_legacy_usage_columns() {
-        assert!(
-            super::FIND_USAGE_FOR_SETTLEMENT_SQL.contains("LEFT JOIN usage_settlement_snapshots")
-        );
-        assert!(super::FIND_USAGE_FOR_SETTLEMENT_SQL.contains(
-            "COALESCE(usage_settlement_snapshots.billing_status, usage_record.billing_status)"
-        ));
-        assert!(super::FIND_USAGE_FOR_SETTLEMENT_SQL.contains("FOR UPDATE OF usage_record"));
-    }
-
-    #[test]
-    fn settlement_sql_dual_writes_usage_settlement_snapshots() {
-        assert!(super::UPSERT_USAGE_SETTLEMENT_SNAPSHOT_SQL
-            .contains("INSERT INTO usage_settlement_snapshots"));
-        assert!(super::UPSERT_USAGE_SETTLEMENT_SNAPSHOT_SQL.contains("provider_monthly_used_usd"));
-        assert!(super::UPSERT_USAGE_SETTLEMENT_SNAPSHOT_SQL
-            .contains("TO_TIMESTAMP($11::double precision)"));
-    }
-
-    #[test]
-    fn settlement_sql_no_longer_dual_writes_wallet_snapshots_to_usage_rows() {
-        let source = include_str!("settlement.rs");
-        assert!(!source.contains("UPDATE \"usage\"\nSET\n  wallet_id = $2"));
+    fn settlement_locks_routed_fact_and_only_finalizes_pending_rows() {
+        assert!(super::FIND_USAGE_FOR_SETTLEMENT_SQL.contains("public.usage_request_keys"));
+        assert!(super::FIND_USAGE_FOR_SETTLEMENT_SQL.contains("FOR UPDATE OF f"));
+        assert!(super::FINALIZE_USAGE_BILLING_SQL
+            .contains("created_at=$5 AND billing_status='pending'"));
+        assert!(super::UPSERT_USAGE_SETTLEMENT_AUDIT_SQL.contains("provider_monthly_used_usd"));
     }
 
     #[test]

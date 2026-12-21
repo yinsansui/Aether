@@ -34,7 +34,7 @@ WHERE table_schema = 'public'
     'routing_groups',
     'user_groups',
     'usage_routing_snapshots',
-    'usage_settlement_snapshots'
+    'usage_facts', 'usage_request_keys'
   )
 "#;
 const INSERT_APPLIED_MIGRATION_SQL: &str = r#"

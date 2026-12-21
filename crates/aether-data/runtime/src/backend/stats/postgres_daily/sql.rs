@@ -656,7 +656,6 @@ WITH aggregated AS (
             COALESCE(
                 SUM(
                     COALESCE(
-                        CAST(usage_settlement_snapshots.input_price_per_1m AS DOUBLE PRECISION),
                         CAST(usage.input_price_per_1m AS DOUBLE PRECISION),
                         0
                     ) * GREATEST(COALESCE(usage.cache_read_input_tokens, 0), 0)::DOUBLE PRECISION
@@ -666,8 +665,6 @@ WITH aggregated AS (
             ) AS DOUBLE PRECISION
         ) AS estimated_full_cost
     FROM usage_billing_facts AS usage
-    LEFT JOIN usage_settlement_snapshots
-      ON usage_settlement_snapshots.request_id = usage.request_id
     WHERE usage.created_at >= $1
       AND usage.created_at < $2
 )
@@ -722,7 +719,6 @@ WITH aggregated AS (
             COALESCE(
                 SUM(
                     COALESCE(
-                        CAST(usage_settlement_snapshots.input_price_per_1m AS DOUBLE PRECISION),
                         CAST(usage.input_price_per_1m AS DOUBLE PRECISION),
                         0
                     ) * GREATEST(COALESCE(usage.cache_read_input_tokens, 0), 0)::DOUBLE PRECISION
@@ -732,8 +728,6 @@ WITH aggregated AS (
             ) AS DOUBLE PRECISION
         ) AS estimated_full_cost
     FROM usage_billing_facts AS usage
-    LEFT JOIN usage_settlement_snapshots
-      ON usage_settlement_snapshots.request_id = usage.request_id
     WHERE usage.created_at >= $1
       AND usage.created_at < $2
     GROUP BY COALESCE(usage.provider_name, '')
@@ -798,7 +792,6 @@ WITH aggregated AS (
             COALESCE(
                 SUM(
                     COALESCE(
-                        CAST(usage_settlement_snapshots.input_price_per_1m AS DOUBLE PRECISION),
                         CAST(usage.input_price_per_1m AS DOUBLE PRECISION),
                         0
                     ) * GREATEST(COALESCE(usage.cache_read_input_tokens, 0), 0)::DOUBLE PRECISION
@@ -808,8 +801,6 @@ WITH aggregated AS (
             ) AS DOUBLE PRECISION
         ) AS estimated_full_cost
     FROM usage_billing_facts AS usage
-    LEFT JOIN usage_settlement_snapshots
-      ON usage_settlement_snapshots.request_id = usage.request_id
     WHERE usage.created_at >= $1
       AND usage.created_at < $2
     GROUP BY COALESCE(usage.model, '')
@@ -875,7 +866,6 @@ WITH aggregated AS (
             COALESCE(
                 SUM(
                     COALESCE(
-                        CAST(usage_settlement_snapshots.input_price_per_1m AS DOUBLE PRECISION),
                         CAST(usage.input_price_per_1m AS DOUBLE PRECISION),
                         0
                     ) * GREATEST(COALESCE(usage.cache_read_input_tokens, 0), 0)::DOUBLE PRECISION
@@ -885,8 +875,6 @@ WITH aggregated AS (
             ) AS DOUBLE PRECISION
         ) AS estimated_full_cost
     FROM usage_billing_facts AS usage
-    LEFT JOIN usage_settlement_snapshots
-      ON usage_settlement_snapshots.request_id = usage.request_id
     WHERE usage.created_at >= $1
       AND usage.created_at < $2
     GROUP BY COALESCE(usage.model, ''), COALESCE(usage.provider_name, '')
@@ -1936,7 +1924,6 @@ WITH aggregated AS (
             COALESCE(
                 SUM(
                     COALESCE(
-                        CAST(usage_settlement_snapshots.input_price_per_1m AS DOUBLE PRECISION),
                         CAST(usage.input_price_per_1m AS DOUBLE PRECISION),
                         0
                     ) * GREATEST(COALESCE(usage.cache_read_input_tokens, 0), 0)::DOUBLE PRECISION
@@ -1946,8 +1933,6 @@ WITH aggregated AS (
             ) AS DOUBLE PRECISION
         ) AS estimated_full_cost
     FROM usage_billing_facts AS usage
-    LEFT JOIN usage_settlement_snapshots
-      ON usage_settlement_snapshots.request_id = usage.request_id
     WHERE usage.created_at >= $1
       AND usage.created_at < $2
       AND usage.user_id IS NOT NULL
@@ -2018,7 +2003,6 @@ WITH aggregated AS (
             COALESCE(
                 SUM(
                     COALESCE(
-                        CAST(usage_settlement_snapshots.input_price_per_1m AS DOUBLE PRECISION),
                         CAST(usage.input_price_per_1m AS DOUBLE PRECISION),
                         0
                     ) * GREATEST(COALESCE(usage.cache_read_input_tokens, 0), 0)::DOUBLE PRECISION
@@ -2028,8 +2012,6 @@ WITH aggregated AS (
             ) AS DOUBLE PRECISION
         ) AS estimated_full_cost
     FROM usage_billing_facts AS usage
-    LEFT JOIN usage_settlement_snapshots
-      ON usage_settlement_snapshots.request_id = usage.request_id
     WHERE usage.created_at >= $1
       AND usage.created_at < $2
       AND usage.user_id IS NOT NULL
@@ -2104,7 +2086,6 @@ WITH aggregated AS (
             COALESCE(
                 SUM(
                     COALESCE(
-                        CAST(usage_settlement_snapshots.input_price_per_1m AS DOUBLE PRECISION),
                         CAST(usage.input_price_per_1m AS DOUBLE PRECISION),
                         0
                     ) * GREATEST(COALESCE(usage.cache_read_input_tokens, 0), 0)::DOUBLE PRECISION
@@ -2114,8 +2095,6 @@ WITH aggregated AS (
             ) AS DOUBLE PRECISION
         ) AS estimated_full_cost
     FROM usage_billing_facts AS usage
-    LEFT JOIN usage_settlement_snapshots
-      ON usage_settlement_snapshots.request_id = usage.request_id
     WHERE usage.created_at >= $1
       AND usage.created_at < $2
       AND usage.user_id IS NOT NULL
@@ -2191,7 +2170,6 @@ WITH aggregated AS (
             COALESCE(
                 SUM(
                     COALESCE(
-                        CAST(usage_settlement_snapshots.input_price_per_1m AS DOUBLE PRECISION),
                         CAST(usage.input_price_per_1m AS DOUBLE PRECISION),
                         0
                     ) * GREATEST(COALESCE(usage.cache_read_input_tokens, 0), 0)::DOUBLE PRECISION
@@ -2201,8 +2179,6 @@ WITH aggregated AS (
             ) AS DOUBLE PRECISION
         ) AS estimated_full_cost
     FROM usage_billing_facts AS usage
-    LEFT JOIN usage_settlement_snapshots
-      ON usage_settlement_snapshots.request_id = usage.request_id
     WHERE usage.created_at >= $1
       AND usage.created_at < $2
       AND usage.user_id IS NOT NULL

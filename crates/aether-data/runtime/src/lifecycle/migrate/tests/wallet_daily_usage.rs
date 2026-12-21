@@ -14,7 +14,17 @@ async fn wallet_daily_usage_aggregates_canonical_facts_and_replaces_only_the_tar
     else {
         return;
     };
-    let pool = PgPool::connect(server.database_url()).await.unwrap();
+    check_wallet_daily_usage(server.database_url()).await;
+}
+
+#[tokio::test]
+#[ignore = "requires an empty disposable PostgreSQL database in AETHER_TEST_POSTGRES_URL"]
+async fn live_stage_d_wallet_daily_usage() {
+    check_wallet_daily_usage(&std::env::var("AETHER_TEST_POSTGRES_URL").unwrap()).await;
+}
+
+async fn check_wallet_daily_usage(url: &str) {
+    let pool = PgPool::connect(url).await.unwrap();
     prepare_and_apply_clean_postgres_database(&pool).await;
 
     raw_sql(
@@ -35,7 +45,7 @@ INSERT INTO usage (
     ('no-price', 'no-price', 'provider', 'model', 'settled', '2026-11-23 04:00:00+08', NULL, 1, 1, 0, 0, 0, 0),
     ('unsettled', 'unsettled', 'provider', 'model', 'settled', '2026-11-23 04:00:00+08', NULL, 1, 1, 0, 0, 0, 0),
     ('next-day', 'next-day', 'provider', 'model', 'settled', '2026-11-23 04:00:00+08', NULL, 1, 1, 0, 0, 0, 0),
-    ('no-snapshot', 'no-snapshot', 'provider', 'model', 'settled', '2026-11-23 04:00:00+08', 'stale-wallet', 1, 1, 0, 0, 0, 0);
+    ('no-snapshot', 'no-snapshot', 'provider', 'model', 'settled', '2026-11-23 04:00:00+08', NULL, 1, 1, 0, 0, 0, 0);
 
 INSERT INTO usage_settlement_snapshots (
     request_id, billing_status, wallet_id, finalized_at, billing_total_cost_usd,
@@ -76,7 +86,7 @@ INSERT INTO wallet_daily_usage_ledgers (
         window_end_unix_secs: timestamp("2026-11-24T00:00:00+08:00"),
         aggregated_at_unix_secs: timestamp("2026-11-24T04:30:00+08:00"),
     };
-    let backend = postgres_backend(server.database_url());
+    let backend = postgres_backend(url);
     let first_run = backend.aggregate_wallet_daily_usage(&input).await.unwrap();
     assert_eq!(first_run.aggregated_wallets, 2);
     assert_eq!(first_run.deleted_stale_ledgers, 1);

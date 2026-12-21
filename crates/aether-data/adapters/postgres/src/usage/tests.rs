@@ -4,11 +4,10 @@ use sqlx::{Postgres, QueryBuilder, Row};
 use std::sync::Arc;
 
 use super::{
-    attach_compressed_body_refs, attach_usage_http_audit_body_refs,
-    attach_usage_routing_snapshot_metadata, attach_usage_settlement_pricing_snapshot_metadata,
-    clear_previous_request_body_facts, inflate_usage_json_value,
-    prepare_request_metadata_for_body_storage, prepare_usage_body_storage,
-    prepare_usage_upsert_context, push_postgres_usage_websocket_filter,
+    attach_usage_http_audit_body_refs, attach_usage_routing_snapshot_metadata,
+    attach_usage_settlement_pricing_snapshot_metadata, clear_previous_request_body_facts,
+    inflate_usage_json_value, prepare_request_metadata_for_body_storage,
+    prepare_usage_body_storage, prepare_usage_upsert_context, push_postgres_usage_websocket_filter,
     request_body_capture_replaces_derived_facts, resolved_read_usage_body_ref,
     resolved_write_usage_body_ref, split_dashboard_daily_aggregate_range,
     split_dashboard_hourly_aggregate_range, usage_body_capture_state_for_storage, usage_body_ref,
@@ -16,8 +15,7 @@ use super::{
     usage_http_audit_capture_mode, usage_routing_snapshot_from_usage,
     usage_settlement_pricing_snapshot_from_usage, usage_total_input_context, AggregateRangeSplit,
     SqlxUsageReadRepository, UsageHttpAuditRefs, UsageRoutingSnapshot,
-    UsageSettlementPricingSnapshot, MAX_INLINE_USAGE_BODY_BYTES,
-    SELECT_STALE_PENDING_USAGE_BATCH_SQL,
+    UsageSettlementPricingSnapshot, SELECT_STALE_PENDING_USAGE_BATCH_SQL,
 };
 use crate::{PostgresPoolConfig, PostgresPoolFactory};
 use aether_data_contracts::repository::usage::{
@@ -26,9 +24,29 @@ use aether_data_contracts::repository::usage::{
     UsageCostSavingsSummaryQuery, UsageDashboardDailyBreakdownQuery, UsageDashboardSummaryQuery,
     UsageProviderPerformanceQuery, UsageTimeSeriesGranularity, UsageWriteRepository,
 };
-
+include!("../../../../tests/usage_fixtures.rs");
 fn normalize_newlines(value: &str) -> String {
     value.replace("\r\n", "\n")
+}
+
+// R1 retains both relations. The same runtime tests also run after manual retirement.
+async fn assert_no_legacy_write(pool: &sqlx::PgPool, request: &str) {
+    for table in ["public.usage", "public.usage_settlement_snapshots"] {
+        let exists: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
+            .bind(table)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        if exists {
+            let count: i64 =
+                sqlx::query_scalar(&format!("SELECT count(*) FROM {table} WHERE request_id=$1"))
+                    .bind(request)
+                    .fetch_one(pool)
+                    .await
+                    .unwrap();
+            assert_eq!(count, 0, "unexpected write to {table}");
+        }
+    }
 }
 
 async fn stage_c_postgres_16_pool() -> sqlx::PgPool {
@@ -96,9 +114,7 @@ INSERT INTO usage_settlement_snapshots (
     .execute(&pool)
     .await
     .unwrap();
-    crate::run_usage_storage_backfill_batch(&pool, 100)
-        .await
-        .unwrap();
+    project_legacy_usage_fixtures(&pool).await;
 
     let columns = "ARRAY['username', 'api_key_name', 'input_cost_usd', 'output_cost_usd',
                          'cache_creation_price_per_1m', 'cache_read_price_per_1m',
@@ -171,7 +187,7 @@ INSERT INTO usage (
 SELECT 'c-id-' || n, 'c-request-' || n, 'c-user', 'c-key', 'Provider', 'Model', 'openai:chat',
     50, 10, CASE WHEN n = 0 THEN 'failed' ELSE 'completed' END,
     CASE WHEN n = 0 THEN 502 ELSE 200 END, CASE WHEN n = 0 THEN 'upstream_error' END,
-    n * 10, n * 5, '{"legacy_body":true}',
+    n * 10, n * 5, NULL,
     '{"client_session_affinity":{"client_family":"Codex"},
       "client_ip":"203.0.113.1","request_path":"/v1/responses","requested_reasoning_effort":"high",
       "websocket_mode":true,"websocket_transport":"websocket","usage_available":true,
@@ -200,9 +216,7 @@ SELECT public.ensure_usage_partition_for_timestamp('2001-01-09 12:00:00+00');
     .execute(&pool)
     .await
     .unwrap();
-    crate::run_usage_storage_backfill_batch(&pool, 100)
-        .await
-        .unwrap();
+    project_legacy_usage_fixtures(&pool).await;
     // A fact-only row proves monitoring and counts no longer read the legacy tables.
     sqlx::raw_sql(
         r#"
@@ -233,6 +247,8 @@ WHERE f.request_id = 'c-request-1' AND tree.isleaf;
 INSERT INTO usage_audit_payloads (created_at, request_id, updated_at)
 SELECT created_at, request_id, statement_timestamp()
 FROM usage_facts WHERE request_id LIKE 'filler-%';
+INSERT INTO usage_request_keys(request_id,id,created_at) SELECT request_id,id,created_at FROM usage_facts ON CONFLICT DO NOTHING;
+ANALYZE usage_request_keys;
 ANALYZE usage_facts;
 ANALYZE usage_audit_payloads;
 "#,
@@ -343,7 +359,7 @@ ANALYZE usage_audit_payloads;
     assert_eq!(by_ids.len(), 2);
     assert_eq!(by_ids[0].id, "c-id-1");
     assert_eq!(by_ids[1].id, "c-fact-only");
-    assert_eq!(by_ids[0].request_body, Some(json!({"legacy_body": true})));
+    assert!(by_ids[0].request_body.is_none());
     let metadata = by_ids[0].request_metadata.as_ref().unwrap();
     assert_eq!(metadata["end_to_end_time_ms"], 123);
     assert_eq!(metadata["end_to_end_first_byte_time_ms"], 45);
@@ -356,7 +372,7 @@ ANALYZE usage_audit_payloads;
             .unwrap();
     let batch_plan = batch_plan.join("\n");
     assert!(
-        batch_plan.contains("Index Scan using usage_facts_20010101_id_idx"),
+        batch_plan.contains("usage_request_keys") && batch_plan.contains("usage_facts_20010101"),
         "{batch_plan}"
     );
     assert!(
@@ -391,7 +407,7 @@ ANALYZE usage_audit_payloads;
         assert_eq!(detail.input_tokens, 60);
         assert_eq!(detail.total_tokens, 60);
         assert_eq!(detail.actual_total_cost_usd, 0.125);
-        assert_eq!(detail.request_body, Some(json!({"legacy_body": true})));
+        assert!(detail.request_body.is_none());
         assert_eq!(detail.output_price_per_1m, Some(4.0));
         assert_eq!(detail.settlement_rate_multiplier(), Some(0.5));
         assert_eq!(detail.settlement_cache_creation_price_per_1m(), Some(0.03));
@@ -581,412 +597,6 @@ ANALYZE usage_audit_payloads;
 }
 
 #[tokio::test]
-#[ignore = "requires an empty, isolated PostgreSQL database in AETHER_TEST_DATABASE_URL"]
-async fn live_stage_b_usage_storage_backfill_resumes_and_preserves_projections() {
-    use super::storage::{
-        run_usage_storage_backfill_batch, sync_usage_storage, usage_storage_migration_state,
-        SyncUsageStorageScope, USAGE_STORAGE_MIGRATION_KEY,
-    };
-    use aether_data_contracts::repository::usage::UsageStorageBackfillBatchResult::{
-        Applied, Completed, Paused, Retry,
-    };
-
-    let pool = sqlx::PgPool::connect(&std::env::var("AETHER_TEST_DATABASE_URL").unwrap())
-        .await
-        .unwrap();
-    crate::run_migrations(&pool).await.unwrap();
-    assert_eq!(
-        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM usage")
-            .fetch_one(&pool)
-            .await
-            .unwrap(),
-        0,
-        "Stage B tests require a dedicated empty database"
-    );
-    assert_eq!(usage_storage_migration_state(&pool).await.unwrap(), None);
-    // The cleanup index would reject the historical JSON before backfill can read it.
-    sqlx::query("DROP INDEX public.idx_usage_legacy_body_ref_cleanup_created_at")
-        .execute(&pool)
-        .await
-        .unwrap();
-    let newest = Utc.with_ymd_and_hms(2000, 1, 17, 0, 0, 0).unwrap();
-    let middle = newest - chrono::Duration::weeks(1);
-    let oldest = newest - chrono::Duration::weeks(2);
-    let fixtures = [
-        ("b-01", "request-5", newest),
-        ("b-02", "request-4", newest),
-        ("b-03", "request-3", newest),
-        ("b-04", "request-2", middle),
-        ("b-05", "request-1", oldest),
-    ];
-    for (id, request, created_at) in fixtures.into_iter().rev() {
-        let metadata = if id == "b-05" {
-            r#"{"trace_id":"stage-b","settlement_snapshot":{"source":"legacy"},
-                 "client_family":"literal\\u0000","msg":"a\\u0000b\u0000\u0000c\\\u0000d",
-                 "ok":"\\\\u0000","k\u0000\u0000":"v\u0000","literal\\u0000":"\\u0000"}"#
-        } else {
-            r#"{"trace_id":"stage-b","settlement_snapshot":{"source":"legacy"}}"#
-        };
-        sqlx::query(
-            r#"INSERT INTO usage (
-                id, request_id, created_at, provider_name, model, input_tokens, output_tokens,
-                total_cost_usd, request_metadata
-            ) VALUES ($1, $2, $3, 'Stage B', 'legacy', 20, 3, 0.12345678, $4::text::json)"#,
-        )
-        .bind(id)
-        .bind(request)
-        .bind(created_at)
-        .bind(metadata)
-        .execute(&pool)
-        .await
-        .unwrap();
-    }
-    let mut tx = pool.begin().await.unwrap();
-    sync_usage_storage(
-        &mut tx,
-        &pool,
-        &[("request-5", newest)],
-        SyncUsageStorageScope::Full,
-    )
-    .await
-    .unwrap();
-    tx.commit().await.unwrap();
-
-    let versions_sql = "SELECT request_id, f.xmin::text, f.ctid::text, a.xmin::text, a.ctid::text
-         FROM usage_facts f JOIN usage_audit_payloads a USING (created_at, request_id)
-         ORDER BY f.created_at DESC, f.id";
-    let versions = || async {
-        sqlx::query_as::<_, (String, String, String, String, String)>(versions_sql)
-            .fetch_all(&pool)
-            .await
-            .unwrap()
-    };
-    let pre_synced = versions().await.pop().unwrap();
-    let assert_state = |status, created_at, id| {
-        let pool = &pool;
-        async move {
-            let state = usage_storage_migration_state(pool).await.unwrap().unwrap();
-            assert_eq!(state.migration_key, USAGE_STORAGE_MIGRATION_KEY);
-            assert_eq!(state.status, status);
-            assert_eq!(state.oldest_migrated_created_at, Some(created_at));
-            assert_eq!(state.oldest_migrated_id.as_deref(), Some(id));
-        }
-    };
-    let set_status = |status| {
-        let pool = &pool;
-        async move {
-            sqlx::query(
-                "UPDATE usage_storage_migration_state SET status = $1 WHERE migration_key = $2",
-            )
-            .bind(status)
-            .bind(USAGE_STORAGE_MIGRATION_KEY)
-            .execute(pool)
-            .await
-            .unwrap();
-        }
-    };
-
-    assert_eq!(
-        run_usage_storage_backfill_batch(&pool, 2).await.unwrap(),
-        Applied {
-            rows: 2,
-            completed: false
-        },
-    );
-    assert_state("running", newest, "b-02").await;
-    let first_page = versions().await;
-    assert_eq!(first_page.len(), 2);
-    assert_eq!(first_page[0], pre_synced);
-    set_status("paused").await;
-    assert_eq!(
-        run_usage_storage_backfill_batch(&pool, 2).await.unwrap(),
-        Paused
-    );
-    assert_state("paused", newest, "b-02").await;
-    assert_eq!(versions().await, first_page);
-
-    // A new pool resumes solely from PostgreSQL state, with no worker-local cursor.
-    let resumed = sqlx::PgPool::connect_with(pool.connect_options().as_ref().clone())
-        .await
-        .unwrap();
-    set_status("running").await;
-    let mut writer = pool.begin().await.unwrap();
-    let writer_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-        .fetch_one(&mut *writer)
-        .await
-        .unwrap();
-    sqlx::query("UPDATE usage SET model = 'writer-committed' WHERE id = 'b-03'")
-        .execute(&mut *writer)
-        .await
-        .unwrap();
-    sqlx::query(
-        r#"INSERT INTO usage_settlement_snapshots (
-            request_id, billing_status, billing_effective_input_tokens, billing_output_tokens,
-            billing_total_cost_usd, settlement_snapshot, billing_dimensions
-        ) VALUES ('request-3', 'settled', 42, 7, 1.23456789,
-                  '{"source":"snapshot"}', '{"input_tokens":42}')"#,
-    )
-    .execute(&mut *writer)
-    .await
-    .unwrap();
-    let second_batch = tokio::spawn({
-        let pool = resumed.clone();
-        async move { run_usage_storage_backfill_batch(&pool, 2).await.unwrap() }
-    });
-    wait_for_backfill_to_block_on_writer(&pool, writer_pid).await;
-    let middle_week_exists: bool = sqlx::query_scalar(
-        "SELECT to_regclass('public.usage_facts_20000110') IS NOT NULL
-            AND to_regclass('public.usage_audit_payloads_20000110') IS NOT NULL",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert!(
-        middle_week_exists,
-        "partitions must commit before the row lock"
-    );
-    assert_eq!(
-        run_usage_storage_backfill_batch(&pool, 2).await.unwrap(),
-        Retry
-    );
-    writer.commit().await.unwrap();
-    assert_eq!(
-        second_batch.await.unwrap(),
-        Applied {
-            rows: 2,
-            completed: false
-        }
-    );
-    assert_state("running", middle, "b-04").await;
-    let snapshot_row: (
-        String,
-        String,
-        i64,
-        i64,
-        String,
-        serde_json::Value,
-        serde_json::Value,
-    ) = sqlx::query_as(
-        "SELECT model, billing_status, effective_input_tokens, total_tokens,
-                    total_cost_usd::text, settlement_snapshot, billing_dimensions
-             FROM usage_facts JOIN usage_audit_payloads USING (created_at, request_id)
-             WHERE request_id = 'request-3'",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert_eq!(
-        snapshot_row,
-        (
-            "writer-committed".into(),
-            "settled".into(),
-            42,
-            49,
-            "1.23456789".into(),
-            json!({"source":"snapshot"}),
-            json!({"input_tokens":42}),
-        )
-    );
-
-    let mut writer = pool.begin().await.unwrap();
-    let writer_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-        .fetch_one(&mut *writer)
-        .await
-        .unwrap();
-    sqlx::query("SELECT id FROM usage WHERE id = 'b-05' FOR UPDATE")
-        .execute(&mut *writer)
-        .await
-        .unwrap();
-    let error = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        run_usage_storage_backfill_batch(&resumed, 2),
-    )
-    .await
-    .expect("backfill should return while the writer still holds the row lock")
-    .unwrap_err();
-    assert!(error.to_string().contains("SQLSTATE 55P03"), "{error}");
-    assert_state("running", middle, "b-04").await;
-    assert_eq!(versions().await.len(), 4);
-
-    let last_batch = tokio::spawn({
-        let pool = resumed.clone();
-        async move { run_usage_storage_backfill_batch(&pool, 2).await.unwrap() }
-    });
-    wait_for_backfill_to_block_on_writer(&pool, writer_pid).await;
-    set_status("paused").await;
-    writer.commit().await.unwrap();
-    assert_eq!(last_batch.await.unwrap(), Paused);
-    assert_state("paused", middle, "b-04").await;
-    assert_eq!(versions().await.len(), 4);
-
-    set_status("running").await;
-    assert_eq!(
-        run_usage_storage_backfill_batch(&resumed, 2).await.unwrap(),
-        Applied {
-            rows: 1,
-            completed: true
-        },
-    );
-    assert_state("completed", oldest, "b-05").await;
-    assert_eq!(
-        run_usage_storage_backfill_batch(&pool, 2).await.unwrap(),
-        Completed
-    );
-
-    let stored = versions().await;
-    assert_eq!(
-        stored.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(),
-        fixtures.map(|(_, request, _)| request)
-    );
-    assert_eq!(stored[0], pre_synced);
-    // Compare every field with a fresh Stage A projection, excluding its write timestamp.
-    let projections_sql = "SELECT to_jsonb(f), to_jsonb(a) - 'updated_at'
-         FROM usage_facts f JOIN usage_audit_payloads a USING (created_at, request_id)
-         ORDER BY f.created_at DESC, f.id";
-    let projections = sqlx::query_as::<_, (serde_json::Value, serde_json::Value)>(projections_sql)
-        .fetch_all(&pool)
-        .await
-        .unwrap();
-    assert_eq!(
-        projections[4].1["settlement_snapshot"],
-        json!({"source":"legacy"})
-    );
-    assert_eq!(projections[4].0["client_family"], json!(r"literal\u0000"));
-    assert_eq!(
-        projections[4].1["request_metadata_ext"],
-        json!({
-            "trace_id": "stage-b",
-            "client_family": r"literal\u0000",
-            "msg": r"a\u0000bc\d",
-            "ok": r"\\u0000",
-            "k": "v",
-            r"literal\u0000": r"\u0000",
-        })
-    );
-    let mut tx = pool.begin().await.unwrap();
-    sqlx::raw_sql("DELETE FROM usage_facts; DELETE FROM usage_audit_payloads")
-        .execute(&mut *tx)
-        .await
-        .unwrap();
-    sync_usage_storage(
-        &mut tx,
-        &pool,
-        &fixtures.map(|(_, request, created_at)| (request, created_at)),
-        SyncUsageStorageScope::Full,
-    )
-    .await
-    .unwrap();
-    let live = sqlx::query_as::<_, (serde_json::Value, serde_json::Value)>(projections_sql)
-        .fetch_all(&mut *tx)
-        .await
-        .unwrap();
-    assert_eq!(projections, live);
-    tx.rollback().await.unwrap();
-
-    sqlx::query("DELETE FROM usage_storage_migration_state WHERE migration_key = $1")
-        .bind(USAGE_STORAGE_MIGRATION_KEY)
-        .execute(&pool)
-        .await
-        .unwrap();
-    assert_eq!(
-        run_usage_storage_backfill_batch(&pool, 5).await.unwrap(),
-        Applied {
-            rows: 5,
-            completed: false
-        },
-    );
-    assert_eq!(
-        run_usage_storage_backfill_batch(&pool, 5).await.unwrap(),
-        Applied {
-            rows: 0,
-            completed: true
-        },
-    );
-    assert_state("completed", oldest, "b-05").await;
-    assert_eq!(versions().await, stored);
-}
-
-async fn wait_for_backfill_to_block_on_writer(pool: &sqlx::PgPool, writer_pid: i32) {
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            let blocked: bool = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
-                 WHERE $1 = ANY(pg_blocking_pids(pid)) AND query LIKE '%FOR SHARE OF u%')",
-            )
-            .bind(writer_pid)
-            .fetch_one(pool)
-            .await
-            .unwrap();
-            if blocked {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("backfill should wait for the active usage writer");
-}
-
-#[tokio::test]
-#[ignore = "requires an isolated PostgreSQL database in AETHER_TEST_DATABASE_URL"]
-async fn live_stage_b_usage_storage_backfill_keyset_uses_index_without_sort() {
-    use super::storage::{BACKFILL_FIRST_PAGE_SQL, BACKFILL_NEXT_PAGE_SQL};
-
-    let pool = sqlx::PgPool::connect(&std::env::var("AETHER_TEST_DATABASE_URL").unwrap())
-        .await
-        .unwrap();
-    crate::run_migrations(&pool).await.unwrap();
-    let mut tx = pool.begin().await.unwrap();
-    let start = Utc.with_ymd_and_hms(2020, 1, 1, 0, 0, 0).unwrap();
-    sqlx::query(
-        "INSERT INTO usage (id, request_id, created_at, provider_name, model)
-         SELECT key, key, $1::timestamptz + (n / 4000) * interval '1 second', 'Stage B plan', 'test'
-         FROM generate_series(0, 159999) AS series(n)
-         CROSS JOIN LATERAL (SELECT 'b-plan-' || lpad(n::text, 6, '0') AS key) AS keys",
-    )
-    .bind(start)
-    .execute(&mut *tx)
-    .await
-    .unwrap();
-    sqlx::query("ANALYZE public.usage")
-        .execute(&mut *tx)
-        .await
-        .unwrap();
-    let cursor = start + chrono::Duration::seconds(20);
-    let explain = |sql| format!("EXPLAIN (ANALYZE, BUFFERS) {sql}");
-    let first_sql = explain(BACKFILL_FIRST_PAGE_SQL);
-    let next_sql = explain(BACKFILL_NEXT_PAGE_SQL);
-    let first: Vec<String> = sqlx::query_scalar(&first_sql)
-        .bind(1000_i64)
-        .fetch_all(&mut *tx)
-        .await
-        .unwrap();
-    let next: Vec<String> = sqlx::query_scalar(&next_sql)
-        .bind(cursor)
-        .bind("b-plan-083800")
-        .bind(1000_i64)
-        .fetch_all(&mut *tx)
-        .await
-        .unwrap();
-    for (label, plan) in [("first", first), ("next", next)] {
-        let plan = plan.join("\n");
-        eprintln!("{label}:\n{plan}");
-        assert!(
-            plan.contains("Index Scan using idx_usage_created_id_desc"),
-            "{plan}"
-        );
-        assert!(
-            !plan.contains("Seq Scan") && !plan.contains("Sort"),
-            "{plan}"
-        );
-        if label == "next" {
-            assert!(plan.contains("Index Cond: (created_at <="), "{plan}");
-        }
-    }
-    tx.rollback().await.unwrap();
-}
-
-#[tokio::test]
 #[ignore = "requires an isolated PostgreSQL database in AETHER_TEST_DATABASE_URL"]
 async fn live_stage_a_usage_storage_projects_the_lifecycle() {
     use aether_data_contracts::repository::settlement::{
@@ -1002,30 +612,6 @@ async fn live_stage_a_usage_storage_projects_the_lifecycle() {
     let prefix = uuid::Uuid::new_v4();
     let pending_id = format!("{prefix}-pending");
     let stale_id = format!("{prefix}-stale");
-    let rolled_back_id = uuid::Uuid::new_v4().to_string();
-    let rolled_back_at = Utc.with_ymd_and_hms(1972, 1, 3, 0, 0, 0).unwrap();
-    // The second write must recreate the partition rolled back by the first write.
-    for _ in 0..2 {
-        let mut tx = pool.begin().await.unwrap();
-        sqlx::query(
-            "INSERT INTO usage (id, request_id, provider_name, model, created_at)
-             VALUES ($1, $1, 'Stage A', 'test', $2)",
-        )
-        .bind(&rolled_back_id)
-        .bind(rolled_back_at)
-        .execute(&mut *tx)
-        .await
-        .unwrap();
-        super::storage::sync_usage_storage(
-            &mut tx,
-            &pool,
-            &[(rolled_back_id.as_str(), rolled_back_at)],
-            super::storage::SyncUsageStorageScope::FactsOnly,
-        )
-        .await
-        .unwrap();
-        tx.rollback().await.unwrap();
-    }
     // Sunday/Monday UTC boundary, deliberately outside the precreated window.
     let sunday = 978_307_199;
     let monday = sunday + 1;
@@ -1067,8 +653,8 @@ async fn live_stage_a_usage_storage_projects_the_lifecycle() {
     .await
     .unwrap();
     assert_eq!(pending_facts, 2);
-    assert!(audit_version(pending_id.clone()).await.is_none());
-    assert!(audit_version(stale_id.clone()).await.is_none());
+    assert!(audit_version(pending_id.clone()).await.is_some());
+    assert!(audit_version(stale_id.clone()).await.is_some());
 
     usage
         .upsert_first_byte(first_byte_usage_record(
@@ -1099,8 +685,8 @@ async fn live_stage_a_usage_storage_projects_the_lifecycle() {
     assert!(streaming
         .iter()
         .all(|row| row.1 == "streaming" && row.2 == Some(12)));
-    assert!(audit_version(pending_id.clone()).await.is_none());
-    assert!(audit_version(stale_id.clone()).await.is_none());
+    assert!(audit_version(pending_id.clone()).await.is_some());
+    assert!(audit_version(stale_id.clone()).await.is_some());
 
     let mut terminal = event(&pending_id, monday + 1, true);
     terminal.request_metadata = Some(json!({
@@ -1115,13 +701,6 @@ async fn live_stage_a_usage_storage_projects_the_lifecycle() {
     }));
     usage.upsert(terminal).await.unwrap();
     assert!(audit_version(pending_id.clone()).await.is_some());
-    // Model a pre-Stage A legacy value. New usage events sanitize free-form errors.
-    sqlx::query("UPDATE usage SET error_message = $2 WHERE request_id = $1")
-        .bind(&pending_id)
-        .bind("\u{754c}".repeat(700))
-        .execute(&pool)
-        .await
-        .unwrap();
     let result = settlement
         .settle_usage(UsageSettlementInput {
             request_id: pending_id.clone(),
@@ -1142,12 +721,11 @@ async fn live_stage_a_usage_storage_projects_the_lifecycle() {
     let projected = sqlx::query(
         "SELECT f.billing_status, f.client_family, f.websocket_mode, f.usage_available,
                 f.total_tokens, length(f.error_message) AS error_len,
-                length(u.error_message) AS legacy_error_len,
                 a.request_metadata_ext, a.settlement_snapshot, a.billing_dimensions
          FROM usage_facts f
          JOIN usage_audit_payloads a USING (created_at, request_id)
-         JOIN usage u ON u.request_id = f.request_id
-         WHERE f.request_id = $1 AND f.created_at = u.created_at",
+         JOIN usage_request_keys k USING(created_at,request_id,id)
+         WHERE f.request_id=$1",
     )
     .bind(&pending_id)
     .fetch_one(&pool)
@@ -1158,15 +736,10 @@ async fn live_stage_a_usage_storage_projects_the_lifecycle() {
     assert!(projected.get::<bool, _>("websocket_mode"));
     assert!(projected.get::<bool, _>("usage_available"));
     assert_eq!(projected.get::<i64, _>("total_tokens"), 10);
-    assert_eq!(projected.get::<i32, _>("error_len"), 512);
-    assert_eq!(projected.get::<i32, _>("legacy_error_len"), 700);
+    assert_no_legacy_write(&pool, &pending_id).await;
     let metadata: serde_json::Value = projected.get("request_metadata_ext");
     assert_eq!(metadata["trace_id"], "stage-a");
-    for key in [
-        "settlement_snapshot",
-        "billing_snapshot",
-        "billing_dimensions",
-    ] {
+    for key in ["settlement_snapshot", "billing_dimensions"] {
         assert!(metadata.get(key).is_none());
     }
     assert_eq!(
@@ -1176,17 +749,6 @@ async fn live_stage_a_usage_storage_projects_the_lifecycle() {
     assert_eq!(
         projected.get::<serde_json::Value, _>("billing_dimensions")["input_tokens"],
         7
-    );
-    let audit_before = audit_version(pending_id.clone()).await.unwrap();
-    sqlx::query(include_str!("queries/sync_usage_storage.sql"))
-        .bind([pending_id.as_str()].as_slice())
-        .bind(true)
-        .execute(&pool)
-        .await
-        .unwrap();
-    assert_eq!(
-        audit_version(pending_id.clone()).await.unwrap(),
-        audit_before
     );
 
     usage
@@ -1203,7 +765,7 @@ async fn live_stage_a_usage_storage_projects_the_lifecycle() {
     assert!(audit_version(stale_id).await.is_some());
 }
 
-fn fast_clear_usage_record(
+pub(super) fn fast_clear_usage_record(
     request_id: &str,
     provider_name: &str,
     now_unix_secs: u64,
@@ -1495,14 +1057,7 @@ async fn live_full_http_capture_round_trips_for_direct_and_batch_writes() {
                 "batch={batch}, field={field:?}"
             );
         }
-        let legacy_content_present: bool = sqlx::query_scalar("SELECT request_body IS NOT NULL OR request_headers IS NOT NULL OR response_body IS NOT NULL FROM usage WHERE request_id = $1")
-            .bind(&request_id).fetch_one(repository.pool()).await.unwrap();
-        assert!(!legacy_content_present);
-        sqlx::query("DELETE FROM usage WHERE request_id = $1")
-            .bind(&request_id)
-            .execute(repository.pool())
-            .await
-            .unwrap();
+        assert_no_legacy_write(repository.pool(), &request_id).await;
     }
 }
 
@@ -1572,7 +1127,7 @@ async fn live_stale_terminal_event_is_a_full_transaction_noop() {
             .unwrap(),
     );
     let settlement_before = sqlx::query(
-        "SELECT billing_status, billing_total_cost_usd::DOUBLE PRECISION AS billing_total_cost_usd FROM usage_settlement_snapshots WHERE request_id = $1",
+        "SELECT billing_status, total_cost_usd::DOUBLE PRECISION AS billing_total_cost_usd FROM usage_facts WHERE request_id = $1",
     )
     .bind(&request_id)
     .fetch_one(repository.pool())
@@ -1637,7 +1192,7 @@ async fn live_stale_terminal_event_is_a_full_transaction_noop() {
             .unwrap(),
     );
     let settlement_after = sqlx::query(
-        "SELECT billing_status, billing_total_cost_usd::DOUBLE PRECISION AS billing_total_cost_usd FROM usage_settlement_snapshots WHERE request_id = $1",
+        "SELECT billing_status, total_cost_usd::DOUBLE PRECISION AS billing_total_cost_usd FROM usage_facts WHERE request_id = $1",
     )
     .bind(&request_id)
     .fetch_one(repository.pool())
@@ -1790,7 +1345,7 @@ async fn live_pending_batch_persists_auxiliary_state_and_preserves_terminal_conf
         .expect("pending usage batch should persist");
 
     let base_rows = sqlx::query(
-        "SELECT request_id, status, billing_status, provider_name, status_code, first_byte_time_ms, request_metadata FROM \"usage\" WHERE request_id = ANY($1)",
+        "SELECT request_id, status, billing_status, provider_name, status_code, first_byte_time_ms, request_metadata_ext AS request_metadata FROM usage_facts JOIN usage_audit_payloads USING (created_at,request_id) WHERE request_id = ANY($1)",
     )
     .bind(vec![
         rich_request_id.clone(),
@@ -1916,7 +1471,7 @@ async fn live_pending_batch_persists_auxiliary_state_and_preserves_terminal_conf
     );
 
     let settlement = sqlx::query(
-        "SELECT billing_status, CAST(rate_multiplier AS DOUBLE PRECISION) AS rate_multiplier, settlement_snapshot FROM usage_settlement_snapshots WHERE request_id = $1",
+        "SELECT billing_status, CAST(rate_multiplier AS DOUBLE PRECISION) AS rate_multiplier, settlement_snapshot FROM usage_facts JOIN usage_audit_payloads USING(created_at,request_id) WHERE request_id = $1",
     )
     .bind(&rich_request_id)
     .fetch_one(repository.pool())
@@ -1969,7 +1524,7 @@ async fn live_pending_batch_persists_auxiliary_state_and_preserves_terminal_conf
         .execute(repository.pool())
         .await
         .expect("pending batch counter deltas should be removed");
-    sqlx::query("DELETE FROM \"usage\" WHERE request_id = ANY($1)")
+    sqlx::query("DELETE FROM usage_facts WHERE request_id = ANY($1)")
         .bind(&request_ids)
         .execute(repository.pool())
         .await
@@ -2094,7 +1649,7 @@ async fn live_pending_batch_and_terminal_upserts_count_each_provider_request_onc
         .execute(repository.pool())
         .await
         .expect("race counter deltas should be removed");
-    sqlx::query("DELETE FROM \"usage\" WHERE request_id = ANY($1)")
+    sqlx::query("DELETE FROM usage_facts WHERE request_id = ANY($1)")
         .bind(&request_ids)
         .execute(repository.pool())
         .await
@@ -2146,7 +1701,7 @@ async fn live_first_byte_fast_path_is_atomic_and_preserves_terminal_state() {
         .await
         .expect("first-byte fast path should insert a missing row");
     let missing = sqlx::query(
-        "SELECT status, billing_status, first_byte_time_ms, upstream_is_stream, request_metadata FROM \"usage\" WHERE request_id = $1",
+        "SELECT status, billing_status, first_byte_time_ms, upstream_is_stream, request_metadata_ext AS request_metadata FROM usage_facts JOIN usage_audit_payloads USING (created_at,request_id) WHERE request_id = $1",
     )
     .bind(&missing_request_id)
     .fetch_one(repository.pool())
@@ -2222,7 +1777,7 @@ async fn live_first_byte_fast_path_is_atomic_and_preserves_terminal_state() {
         .await
         .expect("first-byte fast path should advance pending usage");
     let streaming = sqlx::query(
-        "SELECT status, first_byte_time_ms, request_metadata FROM \"usage\" WHERE request_id = $1",
+        "SELECT status, first_byte_time_ms, request_metadata_ext AS request_metadata FROM usage_facts JOIN usage_audit_payloads USING (created_at,request_id) WHERE request_id = $1",
     )
     .bind(&existing_request_id)
     .fetch_one(repository.pool())
@@ -2254,7 +1809,7 @@ async fn live_first_byte_fast_path_is_atomic_and_preserves_terminal_state() {
         .await
         .expect("replayed first-byte write should succeed");
     let replayed_first_byte_time = sqlx::query_scalar::<_, Option<i32>>(
-        "SELECT first_byte_time_ms FROM \"usage\" WHERE request_id = $1",
+        "SELECT first_byte_time_ms FROM usage_facts JOIN usage_audit_payloads USING (created_at,request_id) WHERE request_id = $1",
     )
     .bind(&existing_request_id)
     .fetch_one(repository.pool())
@@ -2290,7 +1845,7 @@ async fn live_first_byte_fast_path_is_atomic_and_preserves_terminal_state() {
         .await
         .expect("first-byte metadata should fill a missing pending snapshot");
     let filled_metadata = sqlx::query_scalar::<_, Option<serde_json::Value>>(
-        "SELECT request_metadata FROM \"usage\" WHERE request_id = $1",
+        "SELECT request_metadata_ext AS request_metadata FROM usage_facts JOIN usage_audit_payloads USING (created_at,request_id) WHERE request_id = $1",
     )
     .bind(&metadata_fill_request_id)
     .fetch_one(repository.pool())
@@ -2329,7 +1884,7 @@ async fn live_first_byte_fast_path_is_atomic_and_preserves_terminal_state() {
         .await
         .expect("late first-byte write should be ignored without failing");
     let terminal = sqlx::query(
-        "SELECT status, billing_status, first_byte_time_ms, request_metadata, finalized_at FROM \"usage\" WHERE request_id = $1",
+        "SELECT status, billing_status, first_byte_time_ms, request_metadata_ext AS request_metadata, finalized_at FROM usage_facts JOIN usage_audit_payloads USING (created_at,request_id) WHERE request_id = $1",
     )
     .bind(&existing_request_id)
     .fetch_one(repository.pool())
@@ -2358,7 +1913,7 @@ async fn live_first_byte_fast_path_is_atomic_and_preserves_terminal_state() {
         .expect("finalized timestamp should decode")
         .is_some());
 
-    sqlx::query("DELETE FROM \"usage\" WHERE request_id = ANY($1)")
+    sqlx::query("DELETE FROM usage_facts WHERE request_id = ANY($1)")
         .bind(vec![
             missing_request_id.clone(),
             existing_request_id,
@@ -2427,7 +1982,7 @@ async fn live_first_byte_reads_provider_contribution_after_waiting_for_canonical
         .execute(&mut *canonical)
         .await
         .expect("canonical writer should hold the request advisory lock");
-    sqlx::query("UPDATE \"usage\" SET provider_api_key_id = $2 WHERE request_id = $1")
+    sqlx::query("UPDATE usage_facts SET provider_api_key_id = $2 WHERE request_id = $1")
         .bind(&request_id)
         .bind(&provider_key_id)
         .execute(&mut *canonical)
@@ -2504,7 +2059,7 @@ async fn live_first_byte_reads_provider_contribution_after_waiting_for_canonical
         "the post-lock fresh snapshot must prevent a duplicate provider contribution"
     );
 
-    sqlx::query("DELETE FROM \"usage\" WHERE request_id = $1")
+    sqlx::query("DELETE FROM usage_facts WHERE request_id = $1")
         .bind(&request_id)
         .execute(repository.pool())
         .await
@@ -2639,7 +2194,7 @@ async fn live_first_byte_batch_preserves_duplicate_order_and_terminal_guards() {
         .expect("first-byte batch should commit");
 
     let rows = sqlx::query(
-        "SELECT request_id, status, response_time_ms, first_byte_time_ms, has_format_conversion, request_metadata, finalized_at FROM \"usage\" WHERE request_id = ANY($1) ORDER BY request_id",
+        "SELECT request_id, status, response_time_ms, first_byte_time_ms, has_format_conversion, request_metadata_ext AS request_metadata, finalized_at FROM usage_facts JOIN usage_audit_payloads USING (created_at,request_id) WHERE request_id = ANY($1) ORDER BY request_id",
     )
     .bind(vec![
         request_a.clone(),
@@ -2734,7 +2289,7 @@ async fn live_first_byte_batch_preserves_duplicate_order_and_terminal_guards() {
     .expect("batch first-byte provider contribution should be readable");
     assert_eq!(missing_provider_request_count, 1);
 
-    sqlx::query("DELETE FROM \"usage\" WHERE request_id = ANY($1)")
+    sqlx::query("DELETE FROM usage_facts WHERE request_id = ANY($1)")
         .bind(vec![
             request_a,
             request_b,
@@ -2888,7 +2443,7 @@ async fn live_terminal_none_capture_clears_fast_from_detail_and_lightweight_list
     assert_eq!(stored.settlement_output_price_per_1m(), None);
 
     let settlement_row = sqlx::query(
-        "SELECT settlement_snapshot, billing_dimensions, CAST(rate_multiplier AS DOUBLE PRECISION) AS rate_multiplier, CAST(input_price_per_1m AS DOUBLE PRECISION) AS input_price_per_1m, CAST(output_price_per_1m AS DOUBLE PRECISION) AS output_price_per_1m FROM usage_settlement_snapshots WHERE request_id = $1",
+        "SELECT settlement_snapshot, billing_dimensions, CAST(rate_multiplier AS DOUBLE PRECISION) AS rate_multiplier, CAST(input_price_per_1m AS DOUBLE PRECISION) AS input_price_per_1m, CAST(output_price_per_1m AS DOUBLE PRECISION) AS output_price_per_1m FROM usage_facts JOIN usage_audit_payloads USING(created_at,request_id) WHERE request_id = $1",
     )
     .bind(&request_id)
     .fetch_one(repository.pool())
@@ -2916,7 +2471,7 @@ async fn live_terminal_none_capture_clears_fast_from_detail_and_lightweight_list
         .is_none());
 
     let physical_metadata = sqlx::query_scalar::<_, Option<serde_json::Value>>(
-        "SELECT request_metadata FROM \"usage\" WHERE request_id = $1",
+        "SELECT request_metadata_ext AS request_metadata FROM usage_facts JOIN usage_audit_payloads USING (created_at,request_id) WHERE request_id = $1",
     )
     .bind(&request_id)
     .fetch_one(repository.pool())
@@ -2925,22 +2480,9 @@ async fn live_terminal_none_capture_clears_fast_from_detail_and_lightweight_list
     .expect("clear tombstone should be stored");
     assert!(physical_metadata.get("provider_service_tier").is_none());
 
-    let physical_body = sqlx::query(
-        "SELECT provider_request_body, provider_request_body_compressed FROM \"usage\" WHERE request_id = $1",
-    )
-    .bind(&request_id)
-    .fetch_one(repository.pool())
-    .await
-    .expect("physical body columns should be readable");
-    assert!(physical_body
-        .try_get::<Option<serde_json::Value>, _>("provider_request_body")
-        .expect("provider body column should decode")
-        .is_none());
-    assert!(physical_body
-        .try_get::<Option<Vec<u8>>, _>("provider_request_body_compressed")
-        .expect("compressed provider body column should decode")
-        .is_none());
-
+    let blobs:i64=sqlx::query_scalar("SELECT COUNT(*) FROM public.usage_body_blobs WHERE request_id=$1 AND body_field='provider_request_body'")
+        .bind(&request_id).fetch_one(repository.pool()).await.unwrap();
+    assert_eq!(blobs, 0);
     let physical_http = sqlx::query(
         "SELECT provider_request_body_ref, provider_request_body_state FROM usage_http_audits WHERE request_id = $1",
     )
@@ -3044,7 +2586,7 @@ async fn live_terminal_none_capture_clears_fast_from_detail_and_lightweight_list
     assert_eq!(recent_item.provider_request_body_state, None);
     assert_eq!(recent_item.provider_service_tier(), None);
 
-    sqlx::query("DELETE FROM \"usage\" WHERE request_id = $1")
+    sqlx::query("DELETE FROM usage_facts WHERE request_id = $1")
         .bind(&request_id)
         .execute(repository.pool())
         .await
@@ -3120,7 +2662,7 @@ async fn live_terminal_none_capture_clears_fast_from_detail_and_lightweight_list
             .find(|item| item.request_id == request_id)
             .expect("typed-state row should be listed");
         assert_eq!(list_item.provider_service_tier().as_deref(), expected_tier);
-        sqlx::query("DELETE FROM \"usage\" WHERE request_id = $1")
+        sqlx::query("DELETE FROM usage_facts WHERE request_id = $1")
             .bind(&request_id)
             .execute(repository.pool())
             .await
@@ -3432,7 +2974,7 @@ async fn live_dashboard_daily_breakdown_uses_canonical_covering_read_path() {
         .unwrap();
     assert_eq!(seeded.requests, 1);
     assert_eq!(seeded.total_tokens, 2);
-    sqlx::query("DELETE FROM \"usage\" WHERE request_id = $1")
+    sqlx::query("DELETE FROM usage_facts WHERE request_id = $1")
         .bind(&request_id)
         .execute(repository.pool())
         .await
@@ -4281,9 +3823,7 @@ FROM (VALUES
     .execute(&pool)
     .await
     .unwrap();
-    crate::run_usage_storage_backfill_batch(&pool, 100)
-        .await
-        .unwrap();
+    project_legacy_usage_fixtures(&pool).await;
 
     let cards = UsageAuditAggregationQuery {
         created_from_unix_secs: start,
@@ -4811,12 +4351,9 @@ fn dashboard_covering_index_keeps_canonical_billing_reads_heap_light() {
 
 #[test]
 fn stale_pending_cleanup_index_matches_the_batch_filter_and_order() {
-    let migration =
-        include_str!("../../migrations/20260720000000_add_usage_stale_pending_cleanup_index.sql");
-    assert!(migration.starts_with("-- no-transaction"));
-    assert!(migration.contains("CREATE INDEX CONCURRENTLY IF NOT EXISTS"));
-    assert!(migration.contains("idx_usage_stale_pending_created_request"));
-    assert!(migration.contains("ON public.usage USING btree (created_at, request_id)"));
+    let migration = include_str!("../../migrations/20261207000000_expand_usage_storage.sql");
+    assert!(migration.contains("usage_facts_pending_idx"));
+    assert!(migration.contains("ON public.usage_facts (created_at, request_id)"));
 
     let active_predicate = "status IN ('pending', 'streaming')";
     assert!(migration.contains(active_predicate));
@@ -4971,7 +4508,7 @@ fn usage_sql_single_record_fetches_preserve_full_request_metadata() {
         super::FIND_BY_ID_SQL,
         super::LIST_BY_IDS_SQL,
     ] {
-        assert!(sql.contains(r#"FROM public.usage_facts AS "usage""#));
+        assert!(sql.contains("public.usage_request_keys AS k"));
         assert!(sql.contains("LEFT JOIN public.usage_audit_payloads AS audit"));
         assert!(sql.contains(
             r#"audit.created_at = "usage".created_at AND audit.request_id = "usage".request_id"#
@@ -4985,11 +4522,29 @@ fn usage_sql_single_record_fetches_preserve_full_request_metadata() {
         assert!(sql.contains("routing_candidate_id"));
         assert!(sql.contains("routing_local_execution_runtime_miss_reason"));
     }
-    assert!(super::FIND_BY_REQUEST_ID_SQL.contains(r#"WHERE "usage".request_id = $1"#));
-    assert!(super::FIND_BY_ID_SQL.contains(r#"WHERE "usage".id = $1"#));
-    assert!(super::LIST_BY_IDS_SQL.contains(r#"WHERE "usage".id = requested.id"#));
-    assert!(super::FIND_LEGACY_USAGE_BY_REQUEST_ID_IN_TX_SQL
-        .contains("LEFT JOIN usage_settlement_snapshots"));
+    assert!(super::FIND_BY_REQUEST_ID_SQL.contains("WHERE k.request_id = $1"));
+    assert!(super::FIND_BY_ID_SQL.contains("WHERE k.id = $1"));
+    assert!(super::LIST_BY_IDS_SQL.contains("WHERE k.id = requested.id"));
+}
+
+#[test]
+fn usage_sql_omits_legacy_inline_body_columns() {
+    for sql in [
+        super::FIND_BY_ID_SQL,
+        super::FIND_BY_REQUEST_ID_SQL,
+        super::LIST_USAGE_AUDITS_PREFIX,
+        super::LIST_RECENT_USAGE_AUDITS_PREFIX,
+    ] {
+        for body in [
+            "request_body",
+            "provider_request_body",
+            "response_body",
+            "client_response_body",
+        ] {
+            assert!(!sql.contains(&format!("NULL::json AS {body},")));
+            assert!(!sql.contains(&format!("NULL::bytea AS {body}_compressed")));
+        }
+    }
 }
 
 #[test]
@@ -5003,7 +4558,6 @@ fn usage_sql_lists_project_metadata_from_fact_columns_only() {
         assert!(!sql.contains("usage_settlement_snapshots"));
         assert!(!sql.contains(r#""usage".request_metadata"#));
         assert!(sql.contains("NULL::json AS request_headers"));
-        assert!(sql.contains("NULL::bytea AS client_response_body_compressed"));
         assert!(sql.contains("usage_routing_snapshots.candidate_index"));
         assert!(sql.contains(r#""usage".client_family"#));
         assert!(sql.contains(r#""usage".total_tokens::integer AS total_tokens"#));
@@ -5074,92 +4628,27 @@ fn usage_sql_keyword_search_error_filter_keeps_where_state_before_keywords() {
 }
 
 #[test]
-fn usage_sql_casts_json_payload_bind_parameters_explicitly() {
-    for placeholder in [41, 42, 44, 45, 47, 48, 50, 51, 53] {
-        assert!(
-            super::UPSERT_SQL.contains(format!("${placeholder}::json").as_str()),
-            "missing ::json cast for placeholder ${placeholder}"
-        );
-    }
-}
-
-#[test]
-fn usage_sql_insert_values_aligns_request_metadata_and_timestamps() {
-    let sql = normalize_newlines(super::UPSERT_SQL);
-    assert!(sql.contains("\n  $51::json,\n  $52,\n  $53::json,\n  CASE"));
-    assert!(sql.contains("WHEN $54 IS NULL THEN NULL"));
-    assert!(sql.contains("TO_TIMESTAMP($55::double precision)"));
-}
-
-#[test]
-fn usage_sql_upsert_materializes_upstream_stream_mode() {
-    assert!(super::UPSERT_SQL.contains("upstream_is_stream,"));
-    assert!(super::UPSERT_SQL.contains("$53::json->>'upstream_is_stream'"));
-    assert!(super::UPSERT_SQL.contains("COALESCE($21, FALSE)"));
-    assert!(super::UPSERT_SQL.contains("upstream_is_stream = CASE"));
-}
-
-#[test]
-fn usage_sql_upsert_returning_includes_routing_placeholders() {
-    assert!(super::UPSERT_SQL.contains("NULL::varchar AS http_request_body_state"));
-    assert!(super::UPSERT_SQL.contains("NULL::varchar AS http_client_response_body_state"));
-    assert!(super::UPSERT_SQL.contains("NULL::varchar AS routing_candidate_id"));
-    assert!(super::UPSERT_SQL.contains("NULL::varchar AS routing_planner_kind"));
-    assert!(super::UPSERT_SQL.contains("NULL::varchar AS routing_execution_path"));
-    assert!(
-        super::UPSERT_SQL.contains("NULL::varchar AS settlement_billing_snapshot_schema_version")
-    );
-    assert!(super::UPSERT_SQL.contains("NULL::double precision AS settlement_input_price_per_1m"));
-    assert!(super::UPSERT_SQL.contains("input_output_total_tokens"));
-    assert!(super::UPSERT_SQL.contains("input_context_tokens"));
-}
-
-#[test]
-fn usage_sql_writes_usage_settlement_pricing_snapshots() {
-    assert!(super::UPSERT_USAGE_SETTLEMENT_PRICING_SNAPSHOT_SQL
-        .contains("INSERT INTO usage_settlement_snapshots"));
-    assert!(super::UPSERT_USAGE_SETTLEMENT_PRICING_SNAPSHOT_SQL
-        .contains("billing_snapshot_schema_version"));
-    assert!(super::UPSERT_USAGE_SETTLEMENT_PRICING_SNAPSHOT_SQL.contains("price_per_request"));
-}
-
-#[test]
-fn usage_sql_settlement_pricing_snapshot_billing_values_use_authoritative_incoming_values() {
-    let sql = super::UPSERT_USAGE_SETTLEMENT_PRICING_SNAPSHOT_SQL;
-    for field in [
-        "billing_input_tokens",
-        "billing_effective_input_tokens",
-        "billing_output_tokens",
-        "billing_cache_creation_tokens",
-        "billing_cache_creation_5m_tokens",
-        "billing_cache_creation_1h_tokens",
-        "billing_cache_read_tokens",
-        "billing_total_input_context",
-        "billing_cache_creation_cost_usd",
-        "billing_cache_read_cost_usd",
-        "billing_total_cost_usd",
-        "billing_actual_total_cost_usd",
+fn usage_writes_use_exact_partition_keys_and_authoritative_prices() {
+    for sql in [
+        super::UPSERT_SQL,
+        super::UPSERT_FIRST_BYTE_SQL,
+        super::INSERT_PENDING_USAGE_SQL,
     ] {
-        let assignment = format!(
-            "{field} = CASE WHEN $30 THEN EXCLUDED.{field} ELSE COALESCE(EXCLUDED.{field}, usage_settlement_snapshots.{field}) END"
-        );
-        assert!(
-            sql.contains(assignment.as_str()),
-            "missing authoritative billing snapshot assignment: {assignment}"
-        );
-        assert!(
-            !sql.contains(format!("{field} = GREATEST(").as_str()),
-            "billing snapshot field should not use max-only conflict resolution: {field}"
-        );
+        assert!(sql.contains("JOIN public.usage_request_keys"));
+        assert!(sql.contains("ON CONFLICT (created_at,request_id)"));
+        assert!(sql.contains("INSERT INTO public.usage_audit_payloads"));
+        assert!(sql.contains("INSERT INTO public.usage_facts"));
+        assert!(sql.contains("cache_creation_price_per_1m"));
+        assert!(!sql.contains("usage_settlement_snapshots"));
     }
 }
 
 #[test]
 fn usage_sql_upsert_recovers_missing_provider_links_after_billing_finalizes() {
     for assignment in [
-        "provider_id = CASE WHEN (\"usage\".billing_status = 'pending' AND $61) OR (\"usage\".billing_status <> 'pending' AND \"usage\".provider_id IS NULL AND (\"usage\".provider_endpoint_id IS NULL OR \"usage\".provider_endpoint_id = EXCLUDED.provider_endpoint_id) AND (\"usage\".provider_api_key_id IS NULL OR \"usage\".provider_api_key_id = EXCLUDED.provider_api_key_id)) THEN COALESCE(EXCLUDED.provider_id, \"usage\".provider_id) ELSE \"usage\".provider_id END",
-        "provider_endpoint_id = CASE WHEN (\"usage\".billing_status = 'pending' AND $61) OR (\"usage\".billing_status <> 'pending' AND \"usage\".provider_endpoint_id IS NULL AND (\"usage\".provider_id IS NULL OR \"usage\".provider_id = EXCLUDED.provider_id) AND (\"usage\".provider_api_key_id IS NULL OR \"usage\".provider_api_key_id = EXCLUDED.provider_api_key_id)) THEN COALESCE(EXCLUDED.provider_endpoint_id, \"usage\".provider_endpoint_id) ELSE \"usage\".provider_endpoint_id END",
-        "provider_api_key_id = CASE WHEN (\"usage\".billing_status = 'pending' AND $61) OR (\"usage\".billing_status <> 'pending' AND \"usage\".provider_api_key_id IS NULL AND (\"usage\".provider_id IS NULL OR \"usage\".provider_id = EXCLUDED.provider_id) AND (\"usage\".provider_endpoint_id IS NULL OR \"usage\".provider_endpoint_id = EXCLUDED.provider_endpoint_id)) THEN COALESCE(EXCLUDED.provider_api_key_id, \"usage\".provider_api_key_id) ELSE \"usage\".provider_api_key_id END",
+        "provider_id = CASE WHEN (\"usage\".billing_status = 'pending' AND $2) OR (\"usage\".billing_status <> 'pending' AND \"usage\".provider_id IS NULL AND (\"usage\".provider_endpoint_id IS NULL OR \"usage\".provider_endpoint_id = EXCLUDED.provider_endpoint_id) AND (\"usage\".provider_api_key_id IS NULL OR \"usage\".provider_api_key_id = EXCLUDED.provider_api_key_id)) THEN COALESCE(EXCLUDED.provider_id, \"usage\".provider_id) ELSE \"usage\".provider_id END",
+        "provider_endpoint_id = CASE WHEN (\"usage\".billing_status = 'pending' AND $2) OR (\"usage\".billing_status <> 'pending' AND \"usage\".provider_endpoint_id IS NULL AND (\"usage\".provider_id IS NULL OR \"usage\".provider_id = EXCLUDED.provider_id) AND (\"usage\".provider_api_key_id IS NULL OR \"usage\".provider_api_key_id = EXCLUDED.provider_api_key_id)) THEN COALESCE(EXCLUDED.provider_endpoint_id, \"usage\".provider_endpoint_id) ELSE \"usage\".provider_endpoint_id END",
+        "provider_api_key_id = CASE WHEN (\"usage\".billing_status = 'pending' AND $2) OR (\"usage\".billing_status <> 'pending' AND \"usage\".provider_api_key_id IS NULL AND (\"usage\".provider_id IS NULL OR \"usage\".provider_id = EXCLUDED.provider_id) AND (\"usage\".provider_endpoint_id IS NULL OR \"usage\".provider_endpoint_id = EXCLUDED.provider_endpoint_id)) THEN COALESCE(EXCLUDED.provider_api_key_id, \"usage\".provider_api_key_id) ELSE \"usage\".provider_api_key_id END",
     ] {
         assert!(
             super::UPSERT_SQL.contains(assignment),
@@ -5169,97 +4658,8 @@ fn usage_sql_upsert_recovers_missing_provider_links_after_billing_finalizes() {
 }
 
 #[test]
-fn usage_sql_updates_usage_mirror_columns_from_terminal_events_only() {
-    for field in [
-        "input_tokens",
-        "output_tokens",
-        "total_tokens",
-        "input_output_total_tokens",
-        "input_context_tokens",
-        "cache_creation_input_tokens",
-        "cache_creation_input_tokens_5m",
-        "cache_creation_input_tokens_1h",
-        "cache_read_input_tokens",
-        "cache_creation_cost_usd",
-        "cache_read_cost_usd",
-        "total_cost_usd",
-        "actual_total_cost_usd",
-    ] {
-        let assignment = format!(
-            "{field} = CASE WHEN \"usage\".billing_status = 'pending' AND EXCLUDED.status IN ('completed', 'failed', 'cancelled') THEN GREATEST(\"usage\".{field}, EXCLUDED.{field}) ELSE \"usage\".{field} END"
-        );
-        assert!(
-            super::UPSERT_SQL.contains(assignment.as_str()),
-            "missing terminal mirror assignment: {assignment}"
-        );
-        assert!(
-            !super::UPSERT_SQL.contains(format!("{field} = CASE WHEN EXCLUDED.status IN").as_str()),
-            "terminal mirror assignment must keep pending billing guard: {field}"
-        );
-    }
-}
-
-#[test]
-fn usage_sql_binds_usage_mirror_values_for_terminal_upserts() {
-    let source = include_str!("mod.rs");
-    for binding in [
-        ".bind(usage.input_tokens.map(to_i32).transpose()?)",
-        ".bind(usage.output_tokens.map(to_i32).transpose()?)",
-        ".bind(usage.total_tokens.map(to_i32).transpose()?)",
-        ".bind(usage.cache_creation_input_tokens.map(to_i32).transpose()?)",
-        ".bind(usage.cache_read_input_tokens.map(to_i32).transpose()?)",
-        ".bind(usage.cache_creation_cost_usd)",
-        ".bind(usage.cache_read_cost_usd)",
-        ".bind(usage.total_cost_usd)",
-        ".bind(usage.actual_total_cost_usd)",
-    ] {
-        assert!(
-            source.contains(binding),
-            "missing usage upsert bind: {binding}"
-        );
-    }
-}
-
-#[test]
-fn usage_sql_clears_legacy_output_price_column_on_upsert() {
-    assert!(super::UPSERT_SQL.contains("output_price_per_1m = NULL"));
-    assert!(include_str!("mod.rs").contains(".bind(None::<f64>)"));
-}
-
-#[test]
-fn usage_sql_clears_legacy_header_columns_on_upsert() {
-    assert!(super::UPSERT_SQL.contains("request_headers = NULL"));
-    assert!(super::UPSERT_SQL.contains("provider_request_headers = NULL"));
-    assert!(super::UPSERT_SQL.contains("response_headers = NULL"));
-    assert!(super::UPSERT_SQL.contains("client_response_headers = NULL"));
-}
-
-#[test]
-fn usage_sql_detached_body_flags_clear_inline_and_compressed_columns() {
-    assert!(super::UPSERT_SQL
-        .contains("WHEN EXCLUDED.request_body_compressed IS NOT NULL OR $57 THEN NULL"));
-    assert!(super::UPSERT_SQL
-        .contains("WHEN EXCLUDED.provider_request_body_compressed IS NOT NULL OR $58 THEN NULL"));
-    assert!(super::UPSERT_SQL
-        .contains("WHEN EXCLUDED.response_body_compressed IS NOT NULL OR $59 THEN NULL"));
-    assert!(super::UPSERT_SQL
-        .contains("WHEN EXCLUDED.client_response_body_compressed IS NOT NULL OR $60 THEN NULL"));
-}
-
-#[test]
 fn usage_sql_capture_guard_covers_bodies_metadata_and_http_ref_tombstones() {
-    for assignment in [
-        "request_body = CASE WHEN \"usage\".billing_status = 'pending' AND $61",
-        "provider_request_body = CASE WHEN \"usage\".billing_status = 'pending' AND $61",
-        "response_body = CASE WHEN \"usage\".billing_status = 'pending' AND $61",
-        "client_response_body = CASE WHEN \"usage\".billing_status = 'pending' AND $61",
-        "request_metadata = CASE WHEN \"usage\".billing_status = 'pending' AND $61",
-    ] {
-        assert!(
-            super::UPSERT_SQL.contains(assignment),
-            "missing guard: {assignment}"
-        );
-    }
+    assert!(super::UPSERT_SQL.contains("WHEN $3 THEN EXCLUDED.request_metadata_ext"));
     for assignment in [
         "WHEN EXCLUDED.request_body_state = 'none' THEN NULL",
         "WHEN EXCLUDED.provider_request_body_state = 'none' THEN NULL",
@@ -5272,27 +4672,28 @@ fn usage_sql_capture_guard_covers_bodies_metadata_and_http_ref_tombstones() {
         );
     }
     let source = include_str!("mod.rs");
-    assert!(source.contains(".bind(capture_update_allowed)"));
+    assert!(source.contains("capture_update_allowed"));
     assert!(source.contains("if capture_update_allowed {"));
 }
 
 #[test]
 fn usage_sql_terminal_snapshots_replace_sparse_routing_and_settlement_facts() {
     assert!(super::UPSERT_SQL.contains(
-        "target_model = CASE WHEN \"usage\".billing_status = 'pending' AND $61 THEN CASE WHEN EXCLUDED.status IN ('completed', 'failed', 'cancelled') THEN EXCLUDED.target_model"
+        "target_model = CASE WHEN \"usage\".billing_status = 'pending' AND $2 THEN CASE WHEN EXCLUDED.status IN ('completed', 'failed', 'cancelled') THEN EXCLUDED.target_model"
     ));
     let routing = super::UPSERT_USAGE_ROUTING_SNAPSHOT_SQL;
     assert!(routing.contains("candidate_id = CASE WHEN $14 THEN EXCLUDED.candidate_id"));
     assert!(
         routing.contains("selected_provider_id = CASE WHEN $14 THEN EXCLUDED.selected_provider_id")
     );
-    let settlement = super::UPSERT_USAGE_SETTLEMENT_PRICING_SNAPSHOT_SQL;
-    assert!(settlement
-        .contains("settlement_snapshot = CASE WHEN $30 THEN EXCLUDED.settlement_snapshot"));
+    let settlement = super::UPSERT_SQL;
     assert!(
-        settlement.contains("billing_dimensions = CASE WHEN $30 THEN EXCLUDED.billing_dimensions")
+        settlement.contains("settlement_snapshot = CASE WHEN $5 THEN EXCLUDED.settlement_snapshot")
     );
-    assert!(settlement.contains("rate_multiplier = CASE WHEN $30 THEN EXCLUDED.rate_multiplier"));
+    assert!(
+        settlement.contains("billing_dimensions = CASE WHEN $5 THEN EXCLUDED.billing_dimensions")
+    );
+    assert!(settlement.contains("rate_multiplier = CASE WHEN $5 THEN EXCLUDED.rate_multiplier"));
     assert!(include_str!("mod.rs").contains(".bind(replace_existing)"));
 }
 
@@ -5341,7 +4742,7 @@ fn first_byte_upsert_sql_is_single_row_guarded_and_preserves_existing_metadata()
     NULLIF("usage".updated_at_unix_secs, 0),
     CAST(EXTRACT(EPOCH FROM "usage".created_at) AS BIGINT)
   )"#;
-    assert_eq!(sql.matches("INSERT INTO").count(), 1);
+    assert_eq!(sql.matches("INSERT INTO").count(), 2);
     assert!(!sql.contains("usage_http_audits"));
     assert!(!sql.contains("usage_routing_snapshots"));
     assert!(!sql.contains("usage_settlement_snapshots"));
@@ -5352,21 +4753,20 @@ fn first_byte_upsert_sql_is_single_row_guarded_and_preserves_existing_metadata()
     assert!(sql.contains("\"usage\".status IN ('pending', 'streaming')"));
     assert!(sql.contains("\"usage\".finalized_at IS NULL"));
     assert!(sql.contains(revision_guard));
-    assert!(normalize_newlines(include_str!("mod.rs")).contains(revision_guard));
-    assert!(sql.contains("$22::json->>'upstream_is_stream'"));
+    assert!(sql.contains("metadata->>\x27upstream_is_stream\x27"));
     assert!(sql.contains("\"usage\".upstream_is_stream"));
 
     let update_clause = sql
         .split_once("DO UPDATE SET")
         .map(|(_, update)| update)
         .expect("first-byte SQL should have an update clause");
-    assert!(update_clause.contains(
-        "request_metadata = COALESCE(\"usage\".request_metadata, EXCLUDED.request_metadata)"
-    ));
+    assert!(
+        update_clause.contains("COALESCE(a.request_metadata_ext, EXCLUDED.request_metadata_ext)")
+    );
     assert!(update_clause.contains(
         "WHEN \"usage\".first_byte_time_ms IS NOT NULL AND \"usage\".first_byte_time_ms <> 0"
     ));
-    assert!(sql.contains("RETURNING\n  request_id,\n  provider_api_key_id"));
+    assert!(sql.contains("RETURNING request_id, provider_api_key_id"));
 }
 
 #[test]
@@ -5413,8 +4813,8 @@ fn first_byte_batch_partition_preserves_duplicate_input_order_and_fields() {
 
     assert_eq!(batch.len(), 1);
     assert_eq!(batch[0].usage.request_id, "req-first-byte-partition-unique");
-    assert_eq!(batch[0].first_byte_time_ms, Some(40));
-    assert_eq!(batch[0].response_time_ms, Some(41));
+    assert_eq!(batch[0].usage.first_byte_time_ms, Some(40));
+    assert_eq!(batch[0].usage.response_time_ms, Some(41));
     let duplicate_fields = fallback
         .iter()
         .map(|(sequence, usage)| {
@@ -5599,7 +4999,7 @@ fn first_byte_provider_counter_batch_prepares_all_columns_before_query_building(
 #[test]
 fn first_byte_contribution_read_uses_a_fresh_statement_after_canonical_locks() {
     assert!(super::LOCK_USAGE_REQUEST_IDS_SQL.contains("pg_advisory_xact_lock"));
-    assert!(super::FIND_USAGE_PROVIDER_CONTRIBUTIONS_SQL.contains("FROM \"usage\" AS u"));
+    assert!(super::FIND_USAGE_PROVIDER_CONTRIBUTIONS_SQL.contains("JOIN public.usage_facts AS u"));
     assert!(!super::FIND_USAGE_PROVIDER_CONTRIBUTIONS_SQL.contains("pg_advisory_xact_lock"));
     assert!(!super::FIND_USAGE_PROVIDER_CONTRIBUTIONS_SQL.contains("MATERIALIZED"));
 
@@ -5646,15 +5046,11 @@ fn usage_batch_advisory_locks_share_the_canonical_key_and_stable_order() {
 
 #[test]
 fn usage_sql_recovers_void_failures_before_upsert_and_settlement() {
-    assert!(super::RESET_STALE_VOID_USAGE_SQL.contains("UPDATE \"usage\""));
+    assert!(super::RESET_STALE_VOID_USAGE_SQL.contains("UPDATE public.usage_facts"));
     assert!(super::RESET_STALE_VOID_USAGE_SQL.contains("billing_status = 'pending'"));
     assert!(super::RESET_STALE_VOID_USAGE_SQL.contains("finalized_at = NULL"));
     assert!(super::RESET_STALE_VOID_USAGE_SQL.contains("status IN ('failed', 'cancelled')"));
-    assert!(super::RESET_STALE_VOID_USAGE_SETTLEMENT_SNAPSHOT_SQL
-        .contains("UPDATE usage_settlement_snapshots"));
-    assert!(super::RESET_STALE_VOID_USAGE_SETTLEMENT_SNAPSHOT_SQL
-        .contains("billing_status = 'pending'"));
-    assert!(super::RESET_STALE_VOID_USAGE_SETTLEMENT_SNAPSHOT_SQL.contains("finalized_at = NULL"));
+    assert!(super::RESET_STALE_VOID_USAGE_SQL.contains("usage_request_keys"));
 }
 
 #[test]
@@ -5662,7 +5058,6 @@ fn prepare_usage_body_storage_detaches_small_payloads_into_blob_storage() {
     let payload = json!({"message": "hello"});
     let storage = prepare_usage_body_storage(Some(&payload)).expect("storage should serialize");
 
-    assert!(storage.inline_json.is_none());
     let compressed = storage
         .detached_blob_bytes
         .as_deref()
@@ -5708,11 +5103,10 @@ async fn usage_body_decode_preserves_storage_decode_errors() {
 #[test]
 fn prepare_usage_body_storage_compresses_large_payloads() {
     let payload = json!({
-        "content": "x".repeat(MAX_INLINE_USAGE_BODY_BYTES + 128)
+        "content": "x".repeat(128)
     });
     let storage = prepare_usage_body_storage(Some(&payload)).expect("storage should serialize");
 
-    assert!(storage.inline_json.is_none());
     let compressed = storage
         .detached_blob_bytes
         .as_deref()
@@ -5882,7 +5276,7 @@ fn terminal_capture_rejects_late_non_terminal_updates() {
 #[test]
 fn prepare_request_metadata_for_body_storage_strips_body_ref_compatibility_keys() {
     let detached = prepare_usage_body_storage(Some(&json!({
-        "content": "x".repeat(MAX_INLINE_USAGE_BODY_BYTES + 32)
+        "content": "x".repeat(32)
     })))
     .expect("detached storage should build");
     let inline =
@@ -5920,32 +5314,6 @@ fn prepare_request_metadata_for_body_storage_strips_body_ref_compatibility_keys(
 }
 
 #[test]
-fn attach_compressed_body_refs_adds_missing_ref_metadata() {
-    let metadata = attach_compressed_body_refs(
-        "req-123",
-        Some(json!({
-            "candidate_id": "cand-1",
-            "provider_request_body_ref": "blob://existing"
-        })),
-        true,
-        true,
-        true,
-        false,
-    )
-    .expect("metadata should remain");
-
-    assert_eq!(
-        metadata,
-        json!({
-            "candidate_id": "cand-1",
-            "request_body_ref": usage_body_ref("req-123", UsageBodyField::RequestBody),
-            "provider_request_body_ref": "blob://existing",
-            "response_body_ref": usage_body_ref("req-123", UsageBodyField::ResponseBody)
-        })
-    );
-}
-
-#[test]
 fn usage_http_audit_body_refs_extracts_only_non_empty_values() {
     let refs = usage_http_audit_body_refs(Some(&json!({
         "request_body_ref": "usage://request/req-123/request_body",
@@ -5965,126 +5333,17 @@ fn usage_http_audit_body_refs_extracts_only_non_empty_values() {
 }
 
 #[test]
-fn resolved_read_usage_body_ref_prefers_typed_then_http_audit_then_compressed_then_metadata() {
-    let metadata = json!({
-        "request_body_ref": "usage://request/req-123/request_body"
-    });
-    let invalid_metadata = json!({
-        "request_body_ref": "blob://metadata-request"
-    });
-    let mismatched_metadata = json!({
-        "request_body_ref": "usage://request/req-other/request_body"
-    });
-
+fn resolved_read_usage_body_ref_checks_identity_and_uses_metadata_fallback() {
+    let request = UsageBodyField::RequestBody;
+    let canonical = usage_body_ref("req-123", request);
+    let metadata = json!({"request_body_ref":canonical});
+    let resolve =
+        |id| resolved_read_usage_body_ref(metadata.as_object(), id, request, Some("invalid"));
+    assert_eq!(resolve("req-123"), Some(canonical.clone()));
+    assert_eq!(resolve("other"), None);
     assert_eq!(
-        resolved_read_usage_body_ref(
-            Some("usage://request/req-123/request_body"),
-            metadata.as_object(),
-            "req-123",
-            UsageBodyField::RequestBody,
-            true,
-            Some("usage://request/req-123/request_body"),
-        ),
-        Some("usage://request/req-123/request_body".to_string())
-    );
-    assert_eq!(
-        resolved_read_usage_body_ref(
-            None,
-            metadata.as_object(),
-            "req-123",
-            UsageBodyField::RequestBody,
-            false,
-            Some("usage://request/req-123/request_body"),
-        ),
-        Some("usage://request/req-123/request_body".to_string())
-    );
-    assert_eq!(
-        resolved_read_usage_body_ref(
-            None,
-            metadata.as_object(),
-            "req-123",
-            UsageBodyField::RequestBody,
-            true,
-            None,
-        ),
-        Some(usage_body_ref("req-123", UsageBodyField::RequestBody))
-    );
-    assert_eq!(
-        resolved_read_usage_body_ref(
-            None,
-            invalid_metadata.as_object(),
-            "req-123",
-            UsageBodyField::RequestBody,
-            false,
-            None,
-        ),
-        None
-    );
-    assert_eq!(
-        resolved_read_usage_body_ref(
-            None,
-            mismatched_metadata.as_object(),
-            "req-123",
-            UsageBodyField::RequestBody,
-            false,
-            None,
-        ),
-        None
-    );
-    assert_eq!(
-        resolved_read_usage_body_ref(
-            None,
-            None,
-            "req-123",
-            UsageBodyField::ResponseBody,
-            true,
-            Some("usage://request/req-123/response_body"),
-        ),
-        Some(usage_body_ref("req-123", UsageBodyField::ResponseBody))
-    );
-    assert_eq!(
-        resolved_read_usage_body_ref(
-            None,
-            None,
-            "req-123",
-            UsageBodyField::ClientResponseBody,
-            false,
-            Some("usage://request/req-123/client_response_body"),
-        ),
-        Some("usage://request/req-123/client_response_body".to_string())
-    );
-    assert_eq!(
-        resolved_read_usage_body_ref(
-            Some("usage://request/req-other/request_body"),
-            None,
-            "req-123",
-            UsageBodyField::RequestBody,
-            false,
-            Some("usage://request/req-123/request_body"),
-        ),
-        Some(usage_body_ref("req-123", UsageBodyField::RequestBody))
-    );
-    assert_eq!(
-        resolved_read_usage_body_ref(
-            None,
-            None,
-            "req-123",
-            UsageBodyField::RequestBody,
-            false,
-            Some("usage://request/req-other/request_body"),
-        ),
-        None
-    );
-    assert_eq!(
-        resolved_read_usage_body_ref(
-            None,
-            None,
-            "req-123",
-            UsageBodyField::RequestBody,
-            false,
-            Some("usage://request/req-123/response_body"),
-        ),
-        None
+        resolved_read_usage_body_ref(None, "req-123", request, Some(&canonical)),
+        Some(canonical)
     );
 }
 
@@ -6604,7 +5863,6 @@ fn usage_settlement_pricing_snapshot_from_usage_extracts_typed_billing_fields() 
     assert_eq!(
         snapshot,
         UsageSettlementPricingSnapshot {
-            billing_status: Some("pending".to_string()),
             billing_snapshot_schema_version: Some("2.0".to_string()),
             billing_snapshot_status: Some("complete".to_string()),
             billing_input_tokens: Some(1),
@@ -6624,13 +5882,8 @@ fn usage_settlement_pricing_snapshot_from_usage_extracts_typed_billing_fields() 
 }
 
 #[test]
-fn usage_settlement_pricing_snapshot_with_billing_status_only_is_still_persisted() {
-    let snapshot = UsageSettlementPricingSnapshot {
-        billing_status: Some("pending".to_string()),
-        ..UsageSettlementPricingSnapshot::default()
-    };
-
-    assert!(snapshot.any_present());
+fn empty_pricing_snapshot_does_not_create_read_metadata() {
+    assert!(!UsageSettlementPricingSnapshot::default().any_present());
 }
 
 #[test]
@@ -6641,7 +5894,6 @@ fn attach_usage_settlement_pricing_snapshot_metadata_adds_missing_values_without
             "billing_snapshot_status": "complete"
         })),
         &UsageSettlementPricingSnapshot {
-            billing_status: None,
             billing_snapshot_schema_version: Some("2.0".to_string()),
             billing_snapshot_status: Some("incomplete".to_string()),
             rate_multiplier: Some(0.5),
@@ -6670,4 +5922,266 @@ fn attach_usage_settlement_pricing_snapshot_metadata_adds_missing_values_without
             "price_per_request": 0.02
         })
     );
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated migrated PostgreSQL database in AETHER_TEST_DATABASE_URL"]
+async fn live_stage_d_concurrent_settlement_debits_once_after_week_boundary() {
+    use aether_data_contracts::repository::settlement::{
+        SettlementWriteRepository, UsageSettlementInput,
+    };
+    let pool = sqlx::PgPool::connect(&std::env::var("AETHER_TEST_DATABASE_URL").unwrap())
+        .await
+        .unwrap();
+    let user = uuid::Uuid::new_v4().to_string();
+    let request = uuid::Uuid::new_v4().to_string();
+    sqlx::query("INSERT INTO users(id,username,email_verified) VALUES($1,$1,false)")
+        .bind(&user)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO wallets(id,user_id,balance,gift_balance,total_consumed,created_at,updated_at) VALUES($1,$1,10,0,0,now(),now())",
+    )
+    .bind(&user)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let usage = SqlxUsageReadRepository::new(pool.clone());
+    let settlement = crate::SqlxSettlementRepository::new(pool.clone());
+    let start = 978_307_199;
+    let mut pending = fast_clear_usage_record(
+        &request,
+        "stage-d",
+        start,
+        false,
+        UsageBodyCaptureState::None,
+        None,
+    );
+    pending.user_id = Some(user.clone());
+    usage.upsert_pending_many(vec![pending]).await.unwrap();
+    let mut terminal = fast_clear_usage_record(
+        &request,
+        "stage-d",
+        start + 2,
+        true,
+        UsageBodyCaptureState::None,
+        None,
+    );
+    terminal.user_id = Some(user.clone());
+    terminal.provider_id = Some("stage-d-provider".into());
+    terminal.total_cost_usd = Some(2.0);
+    terminal.actual_total_cost_usd = Some(1.25);
+    let result = usage.upsert(terminal).await.unwrap();
+    assert_eq!(result.created_at_unix_ms, start);
+    let input = || UsageSettlementInput {
+        request_id: request.clone(),
+        user_id: Some(user.clone()),
+        api_key_id: None,
+        api_key_is_standalone: false,
+        provider_id: Some("stage-d-provider".into()),
+        status: "completed".into(),
+        billing_status: "pending".into(),
+        total_cost_usd: 2.0,
+        actual_total_cost_usd: 1.25,
+        finalized_at_unix_secs: Some(start + 3),
+    };
+    let (a, b) = tokio::join!(
+        settlement.settle_usage(input()),
+        settlement.settle_usage(input())
+    );
+    for result in [a, b] {
+        let row = result.unwrap().unwrap();
+        assert_eq!(row.billing_status, "settled");
+        assert_eq!(row.wallet_balance_before, Some(10.0));
+        assert_eq!(row.wallet_balance_after, Some(8.75));
+        assert_eq!(row.finalized_at_unix_secs, Some(start + 3));
+    }
+    let totals:(f64,f64,i64,i64)=sqlx::query_as("SELECT balance::float8,total_consumed::float8,
+        (SELECT count(*) FROM public.usage_counter_deltas WHERE request_id=$2 AND kind='provider_monthly'),
+        (SELECT count(*) FROM public.usage_facts WHERE request_id=$2)
+        FROM wallets WHERE user_id=$1").bind(&user).bind(&request).fetch_one(&pool).await.unwrap();
+    assert_eq!(totals, (8.75, 1.25, 1, 1));
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable migrated PostgreSQL database in AETHER_TEST_DATABASE_URL"]
+async fn live_stage_d_settlement_uses_latest_locked_terminal_event() {
+    use aether_data_contracts::repository::settlement::{
+        SettlementWriteRepository, UsageSettlementInput,
+    };
+    let url = std::env::var("AETHER_TEST_DATABASE_URL").unwrap();
+    let a = sqlx::PgPool::connect(&url).await.unwrap();
+    let b = sqlx::PgPool::connect(&url).await.unwrap();
+    let writer = SqlxUsageReadRepository::new(a.clone());
+    let correction = SqlxUsageReadRepository::new(b.clone());
+    let settlement = crate::SqlxSettlementRepository::new(a.clone());
+    for status in ["completed", "failed"] {
+        let user = uuid::Uuid::new_v4().to_string();
+        let request = uuid::Uuid::new_v4().to_string();
+        sqlx::query("INSERT INTO users(id,username,email_verified) VALUES($1,$1,false)")
+            .bind(&user)
+            .execute(&a)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO wallets(id,user_id,balance,created_at,updated_at) VALUES($1,$1,10,now(),now())")
+            .bind(&user).execute(&a).await.unwrap();
+        let mut event = fast_clear_usage_record(
+            &request,
+            "test",
+            978307200,
+            true,
+            UsageBodyCaptureState::None,
+            None,
+        );
+        event.status = status.into();
+        event.user_id = Some(user.clone());
+        event.provider_id = Some("old".into());
+        event.total_cost_usd = Some(1.0);
+        event.actual_total_cost_usd = Some(1.0);
+        let old = writer.upsert(event.clone()).await.unwrap();
+        let stale = UsageSettlementInput {
+            request_id: request.clone(),
+            user_id: old.user_id,
+            api_key_id: None,
+            api_key_is_standalone: false,
+            provider_id: old.provider_id,
+            status: old.status,
+            billing_status: old.billing_status,
+            total_cost_usd: old.total_cost_usd,
+            actual_total_cost_usd: old.actual_total_cost_usd,
+            finalized_at_unix_secs: old.finalized_at_unix_secs,
+        };
+        event.status = "completed".into();
+        event.updated_at_unix_secs += 5;
+        event.finalized_at_unix_secs = Some(event.updated_at_unix_secs);
+        event.provider_id = Some("new".into());
+        event.total_cost_usd = Some(2.0);
+        event.actual_total_cost_usd = Some(2.0);
+        correction.upsert(event).await.unwrap();
+        let result = settlement
+            .settle_usage(stale.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.billing_status, "settled");
+        assert_eq!(result.wallet_balance_after, Some(8.0));
+        assert_eq!(result.finalized_at_unix_secs, Some(978307206));
+        assert_eq!(
+            settlement.settle_usage(stale).await.unwrap().unwrap(),
+            result
+        );
+        let values:(String,String,f64,f64,i64,f64)=sqlx::query_as(
+            "SELECT f.status,f.billing_status,f.actual_total_cost_usd::float8,w.balance::float8,
+             (SELECT count(*) FROM usage_counter_deltas WHERE request_id=$1 AND kind='provider_monthly'),
+             (SELECT sum(total_cost_usd_delta)::float8 FROM usage_counter_deltas
+              WHERE request_id=$1 AND kind='provider_monthly' AND target_id='new')
+             FROM usage_facts f JOIN wallets w ON f.wallet_id=w.id WHERE f.request_id=$1")
+            .bind(&request).fetch_one(&b).await.unwrap();
+        assert_eq!(
+            values,
+            ("completed".into(), "settled".into(), 2.0, 8.0, 1, 2.0)
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable migrated PostgreSQL database in AETHER_TEST_DATABASE_URL"]
+async fn live_stage_d_sparse_terminal_preserves_missing_but_honors_zero_and_false() {
+    let pool = sqlx::PgPool::connect(&std::env::var("AETHER_TEST_DATABASE_URL").unwrap())
+        .await
+        .unwrap();
+    let repo = SqlxUsageReadRepository::new(pool.clone());
+    let request = uuid::Uuid::new_v4().to_string();
+    let mut r = fast_clear_usage_record(
+        &request,
+        "test",
+        978307200,
+        true,
+        UsageBodyCaptureState::None,
+        None,
+    );
+    r.input_tokens = Some(100);
+    r.output_tokens = Some(9);
+    r.cache_read_input_tokens = Some(30);
+    r.is_stream = Some(true);
+    r.has_format_conversion = Some(true);
+    r.request_metadata = Some(json!({"upstream_is_stream":true,"price_per_request":0.75}));
+    repo.upsert(r.clone()).await.unwrap();
+    r.updated_at_unix_secs += 1;
+    r.input_tokens = Some(110);
+    r.output_tokens = None;
+    r.cache_read_input_tokens = None;
+    r.is_stream = None;
+    r.has_format_conversion = None;
+    r.request_metadata = None;
+    repo.upsert(r.clone()).await.unwrap();
+    let select="SELECT input_tokens,effective_input_tokens,output_tokens,cache_read_input_tokens,total_tokens,
+        is_stream,upstream_is_stream,has_format_conversion,a.price_per_request IS NULL
+        FROM usage_facts JOIN usage_audit_payloads a USING(request_id,created_at) WHERE request_id=$1";
+    type Dimensions = (i64, i64, i64, i64, i64, bool, bool, bool, bool);
+    let dims: Dimensions = sqlx::query_as(select)
+        .bind(&request)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(dims, (110, 80, 9, 30, 119, true, true, true, true));
+    r.updated_at_unix_secs += 1;
+    r.output_tokens = Some(0);
+    r.cache_read_input_tokens = Some(0);
+    r.is_stream = Some(false);
+    r.has_format_conversion = Some(false);
+    r.request_metadata = Some(json!({"upstream_is_stream":false}));
+    repo.upsert(r).await.unwrap();
+    let dims: Dimensions = sqlx::query_as(select)
+        .bind(&request)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(dims, (110, 110, 0, 0, 110, false, false, false, true));
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated migrated PostgreSQL database in AETHER_TEST_DATABASE_URL"]
+async fn live_stage_d_stale_cursor_skips_locked_first_request() {
+    let pool = sqlx::PgPool::connect(&std::env::var("AETHER_TEST_DATABASE_URL").unwrap())
+        .await
+        .unwrap();
+    let repo = SqlxUsageReadRepository::new(pool.clone());
+    for (i, id) in ["locked", "later"].iter().enumerate() {
+        repo.upsert(fast_clear_usage_record(
+            id,
+            "test",
+            978307200 + i as u64,
+            false,
+            UsageBodyCaptureState::None,
+            None,
+        ))
+        .await
+        .unwrap();
+    }
+    let mut guard = pool.begin().await.unwrap();
+    super::lock_usage_request_id_in_tx(&mut guard, "locked")
+        .await
+        .unwrap();
+    let first = repo
+        .cleanup_stale_pending_requests(978307300, 978307400, 1, 1)
+        .await
+        .unwrap();
+    assert_eq!(first.failed, 1);
+    guard.rollback().await.unwrap();
+    let second = repo
+        .cleanup_stale_pending_requests(978307300, 978307400, 1, 1)
+        .await
+        .unwrap();
+    assert_eq!(second.failed, 1);
+    let event = fast_clear_usage_record(
+        "later",
+        "test",
+        978307500,
+        true,
+        UsageBodyCaptureState::None,
+        None,
+    );
+    assert_eq!(repo.upsert(event).await.unwrap().status, "completed");
 }

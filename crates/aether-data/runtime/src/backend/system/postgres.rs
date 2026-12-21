@@ -537,10 +537,10 @@ async fn purge_postgres_admin_system_data(
         AdminSystemPurgeTarget::Config => {
             pg_execute_if_table(
                 tx,
-                "usage",
+                "usage_facts",
                 "usage_provider_refs_cleared",
                 r#"
-UPDATE public.usage
+UPDATE public.usage_facts
 SET provider_id = NULL,
     provider_endpoint_id = NULL,
     provider_api_key_id = NULL
@@ -615,20 +615,45 @@ WHERE provider_id IS NOT NULL
             purge_postgres_non_admin_users(tx, summary).await?;
         }
         AdminSystemPurgeTarget::Usage => {
-            if pg_table_exists(tx, "usage").await? {
-                // Hold off usage writes until both the source and its projections are cleared.
-                sqlx::query("LOCK TABLE public.usage IN EXCLUSIVE MODE")
-                    .execute(&mut **tx)
-                    .await
-                    .map_postgres_err()?;
+            sqlx::query(
+                "LOCK TABLE public.usage_request_keys,public.usage_facts IN EXCLUSIVE MODE NOWAIT",
+            )
+            .execute(&mut **tx)
+            .await
+            .map_err(|err| match &err {
+                sqlx::Error::Database(db) if db.code().as_deref() == Some("55P03") => {
+                    DataLayerError::InvalidInput(
+                        "Usage is busy. Stop writers and drain pending settlements before purging"
+                            .into(),
+                    )
+                }
+                _ => DataLayerError::sql(err),
+            })?;
+            let active: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT FROM public.usage_facts
+                WHERE status IN ('pending','streaming') OR billing_status='pending')",
+            )
+            .fetch_one(&mut **tx)
+            .await
+            .map_postgres_err()?;
+            if active {
+                return Err(DataLayerError::InvalidInput(
+                    "Stop writers and drain pending usage and settlements before purging".into(),
+                ));
             }
             pg_delete_table(tx, "request_candidates", summary).await?;
             for table in ADMIN_USAGE_CHILD_TABLES {
                 pg_delete_table(tx, table, summary).await?;
             }
-            pg_delete_table(tx, "usage", summary).await?;
-            // Projection rows represent the same usage and must not change the purge counts.
-            for table in ["usage_facts", "usage_audit_payloads"] {
+            pg_execute_if_table(
+                tx,
+                "usage_facts",
+                "usage",
+                "DELETE FROM public.usage_facts",
+                summary,
+            )
+            .await?;
+            for table in ["usage_request_keys", "usage_audit_payloads"] {
                 if pg_table_exists(tx, table).await? {
                     sqlx::query(&format!("DELETE FROM public.{table}"))
                         .execute(&mut **tx)
@@ -691,63 +716,7 @@ WHERE request_count <> 0
             pg_delete_table(tx, "audit_logs", summary).await?;
         }
         AdminSystemPurgeTarget::RequestBodies => {
-            pg_delete_table(tx, "usage_body_blobs", summary).await?;
-            pg_execute_if_table_has_columns(
-                tx,
-                "usage",
-                USAGE_BODY_FIELD_COLUMNS,
-                "usage_body_fields_cleaned",
-                r#"
-UPDATE public.usage
-SET request_body = NULL,
-    response_body = NULL,
-    provider_request_body = NULL,
-    client_response_body = NULL,
-    request_body_compressed = NULL,
-    response_body_compressed = NULL,
-    provider_request_body_compressed = NULL,
-    client_response_body_compressed = NULL
-WHERE request_body IS NOT NULL
-   OR response_body IS NOT NULL
-   OR provider_request_body IS NOT NULL
-   OR client_response_body IS NOT NULL
-   OR request_body_compressed IS NOT NULL
-   OR response_body_compressed IS NOT NULL
-   OR provider_request_body_compressed IS NOT NULL
-   OR client_response_body_compressed IS NOT NULL
-"#,
-                summary,
-            )
-            .await?;
-            pg_execute_if_table(
-                tx,
-                "usage_http_audits",
-                "usage_http_audit_body_refs_cleaned",
-                r#"
-UPDATE public.usage_http_audits
-SET request_body_ref = NULL,
-    provider_request_body_ref = NULL,
-    response_body_ref = NULL,
-    client_response_body_ref = NULL,
-    request_body_state = NULL,
-    provider_request_body_state = NULL,
-    response_body_state = NULL,
-    client_response_body_state = NULL,
-    body_capture_mode = 'none',
-    updated_at = NOW()
-WHERE request_body_ref IS NOT NULL
-   OR provider_request_body_ref IS NOT NULL
-   OR response_body_ref IS NOT NULL
-   OR client_response_body_ref IS NOT NULL
-   OR request_body_state IS NOT NULL
-   OR provider_request_body_state IS NOT NULL
-   OR response_body_state IS NOT NULL
-   OR client_response_body_state IS NOT NULL
-   OR body_capture_mode <> 'none'
-"#,
-                summary,
-            )
-            .await?;
+            purge_postgres_request_bodies_batch(tx, usize::MAX, summary).await?;
         }
         AdminSystemPurgeTarget::Stats => {
             for table in ADMIN_STATS_PURGE_TABLES {
@@ -777,11 +746,11 @@ async fn purge_postgres_non_admin_users(
     .await?;
     pg_execute_if_table(
         tx,
-        "usage",
+        "usage_facts",
         "usage_user_refs_cleared",
         &format!(
             r#"
-UPDATE public.usage
+UPDATE public.usage_facts
 SET user_id = CASE WHEN user_id IN ({non_admin_users}) THEN NULL ELSE user_id END,
     api_key_id = CASE WHEN api_key_id IN ({non_admin_keys}) THEN NULL ELSE api_key_id END
 WHERE user_id IN ({non_admin_users})
@@ -936,100 +905,10 @@ async fn purge_postgres_request_bodies_batch(
     batch_size: usize,
     summary: &mut AdminSystemPurgeSummary,
 ) -> Result<(), DataLayerError> {
-    let limit = i64::try_from(batch_size).unwrap_or(i64::MAX);
-    pg_execute_batch_if_table(
-        tx,
-        "usage_body_blobs",
-        "usage_body_blobs",
-        r#"
-WITH doomed AS (
-    SELECT body_ref
-    FROM public.usage_body_blobs
-    ORDER BY body_ref ASC
-    LIMIT $1
-)
-DELETE FROM public.usage_body_blobs AS blobs
-USING doomed
-WHERE blobs.body_ref = doomed.body_ref
-"#,
-        summary,
-        limit,
-    )
-    .await?;
-    pg_execute_batch_if_table_has_columns(
-        tx,
-        "usage",
-        USAGE_BODY_FIELD_COLUMNS,
-        "usage_body_fields_cleaned",
-        r#"
-WITH batch AS (
-    SELECT request_id
-    FROM public.usage
-    WHERE request_body IS NOT NULL
-       OR response_body IS NOT NULL
-       OR provider_request_body IS NOT NULL
-       OR client_response_body IS NOT NULL
-       OR request_body_compressed IS NOT NULL
-       OR response_body_compressed IS NOT NULL
-       OR provider_request_body_compressed IS NOT NULL
-       OR client_response_body_compressed IS NOT NULL
-    ORDER BY created_at_unix_ms ASC, request_id ASC
-    LIMIT $1
-)
-UPDATE public.usage AS usage_rows
-SET request_body = NULL,
-    response_body = NULL,
-    provider_request_body = NULL,
-    client_response_body = NULL,
-    request_body_compressed = NULL,
-    response_body_compressed = NULL,
-    provider_request_body_compressed = NULL,
-    client_response_body_compressed = NULL
-FROM batch
-WHERE usage_rows.request_id = batch.request_id
-"#,
-        summary,
-        limit,
-    )
-    .await?;
-    pg_execute_batch_if_table(
-        tx,
-        "usage_http_audits",
-        "usage_http_audit_body_refs_cleaned",
-        r#"
-WITH batch AS (
-    SELECT request_id
-    FROM public.usage_http_audits
-    WHERE request_body_ref IS NOT NULL
-       OR provider_request_body_ref IS NOT NULL
-       OR response_body_ref IS NOT NULL
-       OR client_response_body_ref IS NOT NULL
-       OR request_body_state IS NOT NULL
-       OR provider_request_body_state IS NOT NULL
-       OR response_body_state IS NOT NULL
-       OR client_response_body_state IS NOT NULL
-       OR body_capture_mode <> 'none'
-    ORDER BY request_id ASC
-    LIMIT $1
-)
-UPDATE public.usage_http_audits AS audits
-SET request_body_ref = NULL,
-    provider_request_body_ref = NULL,
-    response_body_ref = NULL,
-    client_response_body_ref = NULL,
-    request_body_state = NULL,
-    provider_request_body_state = NULL,
-    response_body_state = NULL,
-    client_response_body_state = NULL,
-    body_capture_mode = 'none',
-    updated_at = NOW()
-FROM batch
-WHERE audits.request_id = batch.request_id
-"#,
-        summary,
-        limit,
-    )
-    .await?;
+    let (blobs, refs) =
+        crate::driver::postgres::cleanup::purge_request_bodies_batch(tx, batch_size).await?;
+    summary.add("usage_body_blobs", blobs);
+    summary.add("usage_http_audit_body_refs_cleaned", refs);
     Ok(())
 }
 
@@ -1113,69 +992,6 @@ async fn pg_execute_if_table(
     Ok(())
 }
 
-async fn pg_execute_if_table_has_columns(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    table: &str,
-    columns: &[&str],
-    key: &str,
-    sql: &str,
-    summary: &mut AdminSystemPurgeSummary,
-) -> Result<(), DataLayerError> {
-    if !pg_table_has_columns(tx, checked_sql_identifier(table)?, columns).await? {
-        return Ok(());
-    }
-    let rows = sqlx::query(sql)
-        .execute(&mut **tx)
-        .await
-        .map_postgres_err()?
-        .rows_affected();
-    summary.add(key, rows);
-    Ok(())
-}
-
-async fn pg_execute_batch_if_table(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    table: &str,
-    key: &str,
-    sql: &str,
-    summary: &mut AdminSystemPurgeSummary,
-    limit: i64,
-) -> Result<(), DataLayerError> {
-    if !pg_table_exists(tx, checked_sql_identifier(table)?).await? {
-        return Ok(());
-    }
-    let rows = sqlx::query(sql)
-        .bind(limit)
-        .execute(&mut **tx)
-        .await
-        .map_postgres_err()?
-        .rows_affected();
-    summary.add(key, rows);
-    Ok(())
-}
-
-async fn pg_execute_batch_if_table_has_columns(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    table: &str,
-    columns: &[&str],
-    key: &str,
-    sql: &str,
-    summary: &mut AdminSystemPurgeSummary,
-    limit: i64,
-) -> Result<(), DataLayerError> {
-    if !pg_table_has_columns(tx, checked_sql_identifier(table)?, columns).await? {
-        return Ok(());
-    }
-    let rows = sqlx::query(sql)
-        .bind(limit)
-        .execute(&mut **tx)
-        .await
-        .map_postgres_err()?
-        .rows_affected();
-    summary.add(key, rows);
-    Ok(())
-}
-
 async fn pg_table_exists(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     table: &str,
@@ -1186,38 +1002,6 @@ async fn pg_table_exists(
         .fetch_one(&mut **tx)
         .await
         .map_postgres_err()
-}
-
-async fn pg_table_has_columns(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    table: &str,
-    columns: &[&str],
-) -> Result<bool, DataLayerError> {
-    let table = checked_sql_identifier(table)?;
-    if !pg_table_exists(tx, table).await? {
-        return Ok(false);
-    }
-    for column in columns {
-        let column = checked_sql_identifier(column)?;
-        let exists: bool = sqlx::query_scalar(
-            "SELECT EXISTS (
-                SELECT 1
-                FROM information_schema.columns
-                WHERE table_schema = 'public'
-                  AND table_name = $1
-                  AND column_name = $2
-            )",
-        )
-        .bind(table)
-        .bind(column)
-        .fetch_one(&mut **tx)
-        .await
-        .map_postgres_err()?;
-        if !exists {
-            return Ok(false);
-        }
-    }
-    Ok(true)
 }
 
 impl PostgresBackend {
@@ -1479,22 +1263,32 @@ mod tests {
         crate::lifecycle::migrate::run_migrations(&pool)
             .await
             .unwrap();
-        let mut tx = pool.begin().await.unwrap();
-        sqlx::query(
-            "INSERT INTO public.usage (id, request_id, provider_name, model)
-             VALUES ('purge-test', 'purge-test', 'test', 'test')",
+        let mut busy = pool.begin().await.unwrap();
+        sqlx::query("LOCK TABLE public.usage_request_keys IN ROW SHARE MODE")
+            .execute(&mut *busy)
+            .await
+            .unwrap();
+        let mut purge = pool.begin().await.unwrap();
+        let mut summary = AdminSystemPurgeSummary::default();
+        let error = purge_postgres_admin_system_data(
+            &mut purge,
+            AdminSystemPurgeTarget::Usage,
+            &mut summary,
         )
-        .execute(&mut *tx)
         .await
-        .unwrap();
-        sqlx::query(include_str!(
-            "../../../../adapters/postgres/src/usage/queries/sync_usage_storage.sql"
-        ))
-        .bind(&["purge-test"])
-        .bind(true)
-        .execute(&mut *tx)
-        .await
-        .unwrap();
+        .unwrap_err();
+        assert!(error.to_string().contains("Stop writers"));
+        purge.rollback().await.unwrap();
+        busy.rollback().await.unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::raw_sql("INSERT INTO public.usage_request_keys VALUES ('purge-test','purge-test',now());
+        INSERT INTO public.usage_facts(id,request_id,provider_name,model,created_at,created_at_unix_ms,
+            updated_at_unix_secs,status,billing_status,upstream_is_stream,is_stream,has_format_conversion,
+            input_tokens,effective_input_tokens,output_tokens,cache_creation_input_tokens,
+            cache_creation_input_tokens_5m,cache_creation_input_tokens_1h,cache_read_input_tokens,
+            total_tokens,total_input_context,total_cost_usd,actual_total_cost_usd,cache_creation_cost_usd,cache_read_cost_usd)
+        VALUES ('purge-test','purge-test','test','test',now(),0,0,'pending','pending',false,false,false,
+            0,0,0,0,0,0,0,0,0,0,0,0,0)").execute(&mut *tx).await.unwrap();
         sqlx::query(
             "INSERT INTO public.usage_audit_payloads (created_at, request_id, updated_at)
              VALUES (now(), 'orphan-purge-test', now())",
@@ -1504,12 +1298,80 @@ mod tests {
         .unwrap();
 
         let mut summary = AdminSystemPurgeSummary::default();
+        for status in ["pending", "streaming", "completed"] {
+            sqlx::query("UPDATE public.usage_facts SET status=$1 WHERE request_id='purge-test'")
+                .bind(status)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            assert!(purge_postgres_admin_system_data(
+                &mut tx,
+                AdminSystemPurgeTarget::Usage,
+                &mut summary
+            )
+            .await
+            .is_err());
+            assert_eq!(summary.total(), 0);
+        }
+        sqlx::query(
+            "UPDATE public.usage_facts SET billing_status='settled' WHERE request_id='purge-test'",
+        )
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::raw_sql("INSERT INTO usage_body_blobs(body_ref,request_id,body_field,payload_gzip)
+               VALUES ('ref','purge-test','request_body','payload');
+            INSERT INTO usage_http_audits(request_id,request_body_ref,body_capture_mode) VALUES ('purge-test','ref','full');
+            SAVEPOINT before_clear").execute(&mut *tx).await.unwrap();
+        let mut bodies = AdminSystemPurgeSummary::default();
+        purge_postgres_request_bodies_batch(&mut tx, 1, &mut bodies)
+            .await
+            .unwrap();
+        let counts = "SELECT (SELECT count(*) FROM usage_body_blobs),
+            (SELECT count(*) FROM usage_http_audits WHERE request_body_ref IS NOT NULL)";
+        assert_eq!(
+            sqlx::query_as::<_, (i64, i64)>(counts)
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap(),
+            (0, 0)
+        );
+        sqlx::query("ROLLBACK TO before_clear")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        assert_eq!(
+            sqlx::query_as::<_, (i64, i64)>(counts)
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap(),
+            (1, 1)
+        );
+        sqlx::query("UPDATE usage_http_audits SET request_body_ref=NULL,request_body_state='none',body_capture_mode='none'")
+            .execute(&mut *tx).await.unwrap();
+        sqlx::query("DELETE FROM usage_body_blobs")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        purge_postgres_request_bodies_batch(&mut tx, 1, &mut bodies)
+            .await
+            .unwrap();
+        assert!(sqlx::query_scalar::<_, bool>(
+            "SELECT request_body_state IS NULL FROM usage_http_audits"
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap());
+        sqlx::query("DELETE FROM usage_http_audits")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
         purge_postgres_admin_system_data(&mut tx, AdminSystemPurgeTarget::Usage, &mut summary)
             .await
             .unwrap();
         assert_eq!(summary.affected.get("usage"), Some(&1));
         assert_eq!(summary.total(), 1);
-        for table in ["usage", "usage_facts", "usage_audit_payloads"] {
+        for table in ["usage_request_keys", "usage_facts", "usage_audit_payloads"] {
             let rows: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM public.{table}"))
                 .fetch_one(&mut *tx)
                 .await

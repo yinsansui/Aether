@@ -18,7 +18,7 @@ SET
       AND EXTRACT(EPOCH FROM last_used_at)::BIGINT = $9::BIGINT
     THEN (
       SELECT MAX(created_at)
-      FROM "usage"
+      FROM public.usage_facts
       WHERE provider_api_key_id = $1
         AND status NOT IN ('pending', 'streaming')
     )

@@ -5,10 +5,6 @@
 
 use chrono::{DateTime, Utc};
 
-pub use aether_data_contracts::repository::usage::{
-    UsageStorageBackfillBatchResult, UsageStorageMigrationState,
-};
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DatabaseMaintenanceSummary {
     pub attempted: usize,

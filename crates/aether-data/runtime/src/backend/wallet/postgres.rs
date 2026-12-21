@@ -5,27 +5,9 @@ use crate::{DataLayerError, WalletDailyUsageAggregationInput, WalletDailyUsageAg
 use super::unix_secs_to_utc;
 
 const REBUILD_WALLET_DAILY_USAGE_LEDGERS_SQL: &str = r#"
-WITH daily_requests AS (
-    SELECT snapshot.request_id, snapshot.wallet_id, snapshot.finalized_at
-    FROM usage_settlement_snapshots AS snapshot
-    WHERE snapshot.billing_status = 'settled'
-      AND snapshot.wallet_id IS NOT NULL
-      AND snapshot.finalized_at >= $1
-      AND snapshot.finalized_at < $2
-
-    UNION ALL
-
-    SELECT snapshot.request_id, snapshot.wallet_id, legacy.finalized_at
-    FROM usage AS legacy
-    JOIN usage_settlement_snapshots AS snapshot ON snapshot.request_id = legacy.request_id
-    WHERE snapshot.billing_status = 'settled'
-      AND snapshot.wallet_id IS NOT NULL
-      AND snapshot.finalized_at IS NULL
-      AND legacy.finalized_at >= $1
-      AND legacy.finalized_at < $2
-), aggregated AS MATERIALIZED (
+WITH aggregated AS MATERIALIZED (
     SELECT
-        daily.wallet_id,
+        usage.wallet_id,
         COUNT(*) AS total_requests,
         -- wallet_daily_usage_ledgers.total_cost_usd 存的是用户实际被扣减的金额（已含 API Key 倍率），
         -- 即结算时真正从钱包余额扣除的 actual_total_cost_usd，而不是标准模型价。
@@ -34,19 +16,13 @@ WITH daily_requests AS (
         COALESCE(SUM(usage.output_tokens), 0) AS output_tokens,
         COALESCE(SUM(usage.cache_creation_input_tokens), 0) AS cache_creation_tokens,
         COALESCE(SUM(usage.cache_read_input_tokens), 0) AS cache_read_tokens,
-        MIN(daily.finalized_at) AS first_finalized_at,
-        MAX(daily.finalized_at) AS last_finalized_at
-    FROM daily_requests AS daily
-    JOIN LATERAL (
-        SELECT actual_total_cost_usd, input_tokens, output_tokens,
-               cache_creation_input_tokens, cache_read_input_tokens
-        FROM usage_billing_facts AS usage
-        WHERE usage.request_id = daily.request_id
-          -- Free-tier requests count when the list price is positive.
-          AND usage.total_cost_usd > 0
-        LIMIT 1
-    ) AS usage ON TRUE
-    GROUP BY daily.wallet_id
+        MIN(usage.finalized_at) AS first_finalized_at,
+        MAX(usage.finalized_at) AS last_finalized_at
+    FROM public.usage_facts AS usage
+    WHERE usage.billing_status = 'settled' AND usage.wallet_id IS NOT NULL
+      AND usage.finalized_at >= $1 AND usage.finalized_at < $2
+      AND usage.total_cost_usd > 0
+    GROUP BY usage.wallet_id
 ), upserted AS (
     INSERT INTO wallet_daily_usage_ledgers (
         id,
@@ -165,8 +141,9 @@ mod tests {
     }
 
     #[test]
-    fn daily_ledger_stops_after_the_first_billable_match() {
-        assert!(REBUILD_WALLET_DAILY_USAGE_LEDGERS_SQL
-            .contains("AND usage.total_cost_usd > 0\n        LIMIT 1\n    ) AS usage ON TRUE"));
+    fn daily_ledger_uses_one_row_per_fact() {
+        let sql = REBUILD_WALLET_DAILY_USAGE_LEDGERS_SQL;
+        assert!(sql.contains("FROM public.usage_facts"));
+        assert!(!sql.contains("JOIN LATERAL"));
     }
 }

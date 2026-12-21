@@ -239,6 +239,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         std::fs::write(path, format!("{raw}\n"))?;
     }
+    if report.failed_requests != 0 || report.completed_requests != config.requests {
+        return Err("settlement hotspot did not settle every request".into());
+    }
     Ok(())
 }
 
@@ -408,30 +411,39 @@ WHERE request_id LIKE $1
     .bind(format!("{REQUEST_PREFIX}-%"))
     .execute(pool)
     .await?;
+    for table in ["usage_audit_payloads", "usage_facts", "usage_request_keys"] {
+        sqlx::query(&format!(
+            "DELETE FROM public.{table} WHERE request_id LIKE $1"
+        ))
+        .bind(format!("{REQUEST_PREFIX}-%"))
+        .execute(pool)
+        .await?;
+    }
+
+    // Use independent funded wallets so the provider is the shared hot row.
     sqlx::query(
-        r#"
-DELETE FROM usage_settlement_snapshots
-WHERE request_id LIKE $1
-"#,
+        "WITH seeded AS (
+           INSERT INTO users(id,username,email_verified)
+           SELECT id,id,false FROM (
+             SELECT 'hotspot-user-' || LPAD(gs::text,8,'0') AS id
+             FROM generate_series(0,$1::integer-1) gs
+           ) users_to_seed
+           ON CONFLICT (id) DO UPDATE SET username=excluded.username RETURNING id
+         )
+         INSERT INTO wallets(id,user_id,balance,gift_balance,total_consumed,created_at,updated_at)
+         SELECT id,id,1,0,0,now(),now() FROM seeded
+         ON CONFLICT (id) DO UPDATE SET balance=1,gift_balance=0,total_consumed=0",
     )
-    .bind(format!("{REQUEST_PREFIX}-%"))
-    .execute(pool)
-    .await?;
-    sqlx::query(
-        r#"
-DELETE FROM "usage"
-WHERE request_id LIKE $1
-"#,
-    )
-    .bind(format!("{REQUEST_PREFIX}-%"))
+    .bind(i32::try_from(requests).unwrap_or(i32::MAX))
     .execute(pool)
     .await?;
 
     sqlx::query(
         r#"
-INSERT INTO "usage" (
+WITH seeded AS (INSERT INTO public.usage_facts (
   id,
   request_id,
+  user_id,
   provider_name,
   model,
   provider_id,
@@ -440,11 +452,15 @@ INSERT INTO "usage" (
   total_cost_usd,
   actual_total_cost_usd,
   created_at_unix_ms,
-  updated_at_unix_secs
+  updated_at_unix_secs,created_at,upstream_is_stream,is_stream,has_format_conversion,
+  input_tokens,effective_input_tokens,output_tokens,cache_creation_input_tokens,
+  cache_creation_input_tokens_5m,cache_creation_input_tokens_1h,cache_read_input_tokens,
+  total_tokens,total_input_context,cache_creation_cost_usd,cache_read_cost_usd
 )
 SELECT
   'settlement-usage-' || LPAD(gs::TEXT, 8, '0'),
   $2 || '-' || LPAD(gs::TEXT, 8, '0'),
+  'hotspot-user-' || LPAD(gs::TEXT, 8, '0'),
   'Hotspot Provider',
   'gpt-5',
   $3,
@@ -452,9 +468,11 @@ SELECT
   'pending',
   0,
   $4,
-  $5 + gs,
-  $6
+  $5::bigint + gs,
+  $6,to_timestamp(($5::bigint + gs)/1000.0),false,false,false,0,0,0,0,0,0,0,0,0,0,0
 FROM generate_series(0, $1::INTEGER - 1) AS gs
+RETURNING request_id,id,created_at)
+INSERT INTO public.usage_request_keys SELECT request_id,id,created_at FROM seeded
 "#,
     )
     .bind(i32::try_from(requests).unwrap_or(i32::MAX))
@@ -472,7 +490,7 @@ FROM generate_series(0, $1::INTEGER - 1) AS gs
 fn settlement_input(index: usize) -> UsageSettlementInput {
     UsageSettlementInput {
         request_id: format!("{REQUEST_PREFIX}-{index:08}"),
-        user_id: None,
+        user_id: Some(format!("hotspot-user-{index:08}")),
         api_key_id: None,
         api_key_is_standalone: false,
         provider_id: Some(PROVIDER_ID.to_string()),
@@ -490,7 +508,7 @@ async fn read_lock_sample(pool: &PgPool) -> Result<LockSample, sqlx::Error> {
 SELECT
   COUNT(*) FILTER (WHERE wait_event_type = 'Lock')::BIGINT AS lock_waiters,
   COUNT(*) FILTER (
-    WHERE wait_event_type = 'Lock' AND query LIKE '%UPDATE "usage"%'
+    WHERE wait_event_type = 'Lock' AND query LIKE '%UPDATE public.usage_facts%'
   )::BIGINT AS usage_update_waiters,
   COUNT(*) FILTER (
     WHERE wait_event_type = 'Lock' AND query LIKE '%UPDATE wallets%'
@@ -522,15 +540,15 @@ async fn read_counters(pool: &PgPool, requests: usize) -> Result<CounterReport, 
     let row = sqlx::query(
         r#"
 SELECT
-  (SELECT COUNT(*)::BIGINT FROM "usage" WHERE request_id LIKE $1) AS usage_rows,
+  (SELECT COUNT(*)::BIGINT FROM public.usage_facts WHERE request_id LIKE $1) AS usage_rows,
   (
     SELECT COUNT(*)::BIGINT
-    FROM "usage"
+    FROM public.usage_facts
     WHERE request_id LIKE $1 AND billing_status = 'settled'
   ) AS settled_usage_rows,
   (
     SELECT COUNT(*)::BIGINT
-    FROM usage_settlement_snapshots
+    FROM public.usage_audit_payloads
     WHERE request_id LIKE $1
   ) AS settlement_snapshot_rows,
   (

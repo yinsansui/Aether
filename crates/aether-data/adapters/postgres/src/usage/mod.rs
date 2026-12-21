@@ -58,12 +58,8 @@ use aether_data_contracts::repository::usage::{
 use aether_data_contracts::DataLayerError;
 
 pub mod cleanup;
+mod keys;
 pub(crate) mod storage;
-use storage::SyncUsageStorageScope;
-
-// Legacy inline body columns on public.usage are deprecated. Keep the threshold at zero so
-// newly captured bodies always spill to usage_body_blobs and resolve through usage_http_audits.
-const MAX_INLINE_USAGE_BODY_BYTES: usize = 0;
 const MAX_SUPPORTED_UNIX_SECS: u64 = 253_402_300_799;
 const FIND_USAGE_BODY_BLOB_BY_REF_SQL: &str = r#"SELECT CASE WHEN octet_length(payload_gzip) <= $4 THEN payload_gzip END AS payload_gzip FROM usage_body_blobs WHERE body_ref = $1 AND request_id = $2 AND body_field = $3 LIMIT 1"#;
 const DELETE_USAGE_BODY_BLOB_SQL: &str = include_str!("queries/delete_usage_body_blob_sql.sql");
@@ -1473,8 +1469,6 @@ async fn fetch_usage_leaderboard_query<'q>(
     Ok(items)
 }
 const RESET_STALE_VOID_USAGE_SQL: &str = include_str!("queries/reset_stale_void_usage_sql.sql");
-const RESET_STALE_VOID_USAGE_SETTLEMENT_SNAPSHOT_SQL: &str =
-    include_str!("queries/reset_stale_void_usage_settlement_snapshot_sql.sql");
 const LOCK_USAGE_REQUEST_ID_SQL: &str = include_str!("queries/lock_usage_request_id_sql.sql");
 const LOCK_USAGE_REQUEST_IDS_SQL: &str = r#"
 SELECT pg_advisory_xact_lock(lock_id)
@@ -1490,21 +1484,20 @@ SELECT
   u.provider_api_key_id,
   u.created_at,
   CAST(EXTRACT(EPOCH FROM u.created_at) AS BIGINT) AS created_at_unix_secs
-FROM "usage" AS u
-WHERE u.request_id = ANY($1)
+FROM public.usage_request_keys k
+JOIN public.usage_facts AS u USING (created_at,request_id,id)
+WHERE k.request_id = ANY($1)
 "#;
 const UPSERT_USAGE_ROUTING_SNAPSHOT_SQL: &str =
     include_str!("queries/upsert_usage_routing_snapshot_sql.sql");
 const UPSERT_USAGE_HTTP_AUDIT_SQL: &str = include_str!("queries/upsert_usage_http_audit_sql.sql");
 const UPSERT_USAGE_BODY_BLOB_SQL: &str = include_str!("queries/upsert_usage_body_blob_sql.sql");
-const UPSERT_USAGE_SETTLEMENT_PRICING_SNAPSHOT_SQL: &str =
-    include_str!("queries/upsert_usage_settlement_pricing_snapshot_sql.sql");
 
 const FIND_BY_REQUEST_ID_SQL: &str = include_str!("queries/find_by_request_id_sql.sql");
 
 const FIND_BY_ID_SQL: &str = concat!(
     include_str!("queries/find_by_id_sql.sql"),
-    "\nWHERE \"usage\".id = $1\nLIMIT 1"
+    "\nWHERE k.id = $1\nLIMIT 1"
 );
 // Keep the audit join inside the point lookup so it can prune by the matched fact's timestamp.
 const LIST_BY_IDS_SQL: &str = concat!(
@@ -1512,13 +1505,9 @@ const LIST_BY_IDS_SQL: &str = concat!(
     "FROM (SELECT DISTINCT id FROM unnest($1::varchar[]) AS ids(id)) AS requested\n",
     "CROSS JOIN LATERAL (\n",
     include_str!("queries/find_by_id_sql.sql"),
-    "\nWHERE \"usage\".id = requested.id\nLIMIT 1\n) AS detail\n",
+    "\nWHERE k.id = requested.id\nLIMIT 1\n) AS detail\n",
     "ORDER BY detail.created_at DESC, detail.id ASC"
 );
-
-// Write transactions read the legacy row before the dual-write projection runs.
-const FIND_LEGACY_USAGE_BY_REQUEST_ID_IN_TX_SQL: &str =
-    include_str!("queries/find_legacy_usage_by_request_id_in_tx.sql");
 
 const SUMMARIZE_PROVIDER_USAGE_SINCE_SQL: &str =
     include_str!("queries/summarize_provider_usage_since_sql.sql");
@@ -1785,7 +1774,7 @@ async fn fetch_usage_page(
     let mut rows = builder.build().fetch(pool);
     let mut items = Vec::new();
     while let Some(row) = rows.try_next().await.map_postgres_err()? {
-        items.push(map_usage_row(&row, false)?);
+        items.push(map_usage_row(&row)?);
     }
     Ok(items)
 }
@@ -2007,118 +1996,43 @@ fn usage_leaderboard_sql_fragments(
 const LIST_RECENT_USAGE_AUDITS_PREFIX: &str =
     include_str!("queries/list_recent_usage_audits_prefix.sql");
 
-const UPSERT_SQL: &str = include_str!("queries/upsert_sql.sql");
-const UPSERT_FIRST_BYTE_SQL: &str = include_str!("queries/upsert_first_byte_sql.sql");
+macro_rules! usage_write_sql {
+    ($conflict:expr) => {
+        concat!(
+            include_str!("queries/write_usage.sql"),
+            "\n",
+            $conflict,
+            "\n",
+            include_str!("queries/write_usage_audit.sql")
+        )
+    };
+}
+const UPSERT_SQL: &str = usage_write_sql!(include_str!("queries/upsert_sql.sql"));
+const UPSERT_FIRST_BYTE_SQL: &str =
+    usage_write_sql!(include_str!("queries/upsert_first_byte_sql.sql"));
+const INSERT_PENDING_USAGE_SQL: &str = usage_write_sql!("DO NOTHING");
 const PENDING_USAGE_BATCH_SIZE: usize = 128;
-const INSERT_PENDING_USAGE_BATCH_PREFIX_SQL: &str = r#"
-INSERT INTO "usage" (
-  id,
-  request_id,
-  user_id,
-  api_key_id,
-  username,
-  api_key_name,
-  provider_name,
-  model,
-  target_model,
-  provider_id,
-  provider_endpoint_id,
-  provider_api_key_id,
-  request_type,
-  api_format,
-  api_family,
-  endpoint_kind,
-  endpoint_api_format,
-  provider_api_family,
-  provider_endpoint_kind,
-  has_format_conversion,
-  is_stream,
-  upstream_is_stream,
-  input_tokens,
-  output_tokens,
-  total_tokens,
-  input_output_total_tokens,
-  input_context_tokens,
-  cache_creation_input_tokens,
-  cache_creation_input_tokens_5m,
-  cache_creation_input_tokens_1h,
-  cache_read_input_tokens,
-  cache_creation_cost_usd,
-  cache_read_cost_usd,
-  output_price_per_1m,
-  total_cost_usd,
-  actual_total_cost_usd,
-  status_code,
-  error_message,
-  error_category,
-  response_time_ms,
-  first_byte_time_ms,
-  status,
-  billing_status,
-  request_headers,
-  request_body,
-  request_body_compressed,
-  provider_request_headers,
-  provider_request_body,
-  provider_request_body_compressed,
-  response_headers,
-  response_body,
-  response_body_compressed,
-  client_response_headers,
-  client_response_body,
-  client_response_body_compressed,
-  request_metadata,
-  finalized_at,
-  created_at,
-  updated_at_unix_secs
-)
-"#;
-const UPSERT_FIRST_BYTE_BATCH_PREFIX_SQL: &str = r#"
-INSERT INTO "usage" (
-  id,
-  request_id,
-  user_id,
-  api_key_id,
-  provider_name,
-  model,
-  target_model,
-  provider_id,
-  provider_endpoint_id,
-  provider_api_key_id,
-  request_type,
-  api_format,
-  api_family,
-  endpoint_kind,
-  endpoint_api_format,
-  provider_api_family,
-  provider_endpoint_kind,
-  has_format_conversion,
-  is_stream,
-  upstream_is_stream,
-  status_code,
-  response_time_ms,
-  first_byte_time_ms,
-  status,
-  billing_status,
-  request_metadata,
-  created_at,
-  updated_at_unix_secs
-)
-"#;
 
 const SELECT_STALE_PENDING_USAGE_BATCH_SQL: &str = r#"
-SELECT
-  usage.request_id,
-  usage.created_at,
-  COALESCE(usage_settlement_snapshots.billing_status, usage.billing_status) AS billing_status
-FROM usage
-LEFT JOIN usage_settlement_snapshots
-  ON usage_settlement_snapshots.request_id = usage.request_id
-WHERE usage.status IN ('pending', 'streaming')
-  AND usage.created_at < $1
+WITH candidates AS MATERIALIZED (
+  SELECT id,request_id,created_at FROM public.usage_facts
+  WHERE status IN ('pending', 'streaming') AND created_at < $1
+    AND ($3::timestamptz IS NULL OR (created_at,request_id)>($3,$4))
+  ORDER BY created_at,request_id LIMIT $2
+), claimed AS MATERIALIZED (
+  SELECT * FROM candidates WHERE pg_try_advisory_xact_lock(hashtext(request_id)::bigint)
+), locked AS MATERIALIZED (
+  SELECT k.* FROM public.usage_request_keys k JOIN claimed USING(id,request_id,created_at)
+  FOR UPDATE OF k SKIP LOCKED
+), active AS MATERIALIZED (
+  SELECT f.id,f.created_at,f.request_id,f.billing_status FROM public.usage_facts f
+  JOIN locked USING(id,request_id,created_at)
+  WHERE f.status IN ('pending', 'streaming') AND f.created_at < $1
+  FOR UPDATE OF f SKIP LOCKED
+)
+SELECT usage.request_id,usage.created_at,active.billing_status
+FROM candidates usage LEFT JOIN active USING(id,request_id,created_at)
 ORDER BY usage.created_at ASC, usage.request_id ASC
-LIMIT $2
-FOR UPDATE OF usage SKIP LOCKED
 "#;
 
 const SELECT_COMPLETED_PENDING_REQUEST_IDS_SQL: &str = r#"
@@ -2135,12 +2049,12 @@ WHERE request_id = ANY($1)
 "#;
 
 const UPDATE_RECOVERED_STALE_USAGE_SQL: &str = r#"
-UPDATE usage
+UPDATE public.usage_facts
 SET status = 'completed',
     status_code = 200,
     error_message = NULL,
     error_category = NULL
-WHERE request_id = $1
+WHERE request_id = $1 AND created_at = $2
 "#;
 
 const SELECT_LATEST_FAILED_CANDIDATE_FOR_STALE_REQUESTS_SQL: &str = r#"
@@ -2158,17 +2072,16 @@ ORDER BY request_id,
 "#;
 
 const UPDATE_FAILED_STALE_USAGE_SQL: &str = r#"
-UPDATE usage
+UPDATE public.usage_facts
 SET status = 'failed',
     status_code = $2,
     error_message = NULL,
     error_category = $3
-WHERE request_id = $1
+WHERE request_id = $1 AND created_at = $4
 "#;
 
 const UPDATE_FAILED_VOID_STALE_USAGE_SQL: &str = r#"
-WITH updated_usage AS (
-    UPDATE usage
+UPDATE public.usage_facts
     SET status = 'failed',
         status_code = $3,
         error_message = NULL,
@@ -2176,27 +2089,8 @@ WITH updated_usage AS (
         billing_status = 'void',
         finalized_at = $2,
         total_cost_usd = 0,
-        request_cost_usd = 0,
-        actual_total_cost_usd = 0,
-        actual_request_cost_usd = 0
-    WHERE request_id = $1
-    RETURNING request_id
-)
-INSERT INTO usage_settlement_snapshots (
-    request_id,
-    billing_status,
-    finalized_at
-)
-SELECT request_id, 'void', $2
-FROM updated_usage
-ON CONFLICT (request_id)
-DO UPDATE SET
-    billing_status = EXCLUDED.billing_status,
-    finalized_at = COALESCE(
-        usage_settlement_snapshots.finalized_at,
-        EXCLUDED.finalized_at
-    ),
-    updated_at = NOW()
+        actual_total_cost_usd = 0
+    WHERE request_id = $1 AND created_at = $5
 "#;
 
 const UPDATE_RECOVERED_STREAMING_CANDIDATES_SQL: &str = r#"
@@ -2226,11 +2120,6 @@ pub struct SqlxUsageReadRepository {
 #[derive(Debug)]
 struct PreparedFirstByteUsage {
     usage: UpsertUsageRecord,
-    request_metadata_json: Option<String>,
-    response_time_ms: Option<i32>,
-    first_byte_time_ms: Option<i32>,
-    created_at_unix_ms: Option<f64>,
-    updated_at_unix_secs: i64,
 }
 
 type PartitionedFirstByteUsages = (Vec<PreparedFirstByteUsage>, Vec<(usize, UpsertUsageRecord)>);
@@ -2239,21 +2128,7 @@ type PartitionedFirstByteUsages = (Vec<PreparedFirstByteUsage>, Vec<(usize, Upse
 struct PreparedPendingUsage {
     usage: UpsertUsageRecord,
     prepared: PreparedUsageUpsert,
-    input_tokens: i32,
-    output_tokens: i32,
-    total_tokens: i32,
-    input_output_total_tokens: i32,
-    input_context_tokens: i32,
-    cache_creation_input_tokens: i32,
-    cache_creation_ephemeral_5m_input_tokens: i32,
-    cache_creation_ephemeral_1h_input_tokens: i32,
-    cache_read_input_tokens: i32,
-    response_time_ms: Option<i32>,
-    first_byte_time_ms: Option<i32>,
     routing_candidate_index: Option<i32>,
-    finalized_at_unix_secs: Option<f64>,
-    created_at_unix_ms: Option<f64>,
-    updated_at_unix_secs: i64,
 }
 
 #[derive(Debug)]
@@ -2279,110 +2154,17 @@ impl PreparedPendingUsage {
         let capture_usage = usage.clone();
         let usage = sanitize_usage_for_persistence(usage);
         let prepared = prepare_usage_upsert_context(&capture_usage)?;
-        let input_tokens = usage
-            .input_tokens
-            .map(to_i32)
-            .transpose()?
-            .unwrap_or_default();
-        let output_tokens = usage
-            .output_tokens
-            .map(to_i32)
-            .transpose()?
-            .unwrap_or_default();
-        let cache_creation_input_tokens = usage
-            .cache_creation_input_tokens
-            .map(to_i32)
-            .transpose()?
-            .unwrap_or_default();
-        let cache_creation_ephemeral_5m_input_tokens = usage
-            .cache_creation_ephemeral_5m_input_tokens
-            .map(to_i32)
-            .transpose()?
-            .unwrap_or_default();
-        let cache_creation_ephemeral_1h_input_tokens = usage
-            .cache_creation_ephemeral_1h_input_tokens
-            .map(to_i32)
-            .transpose()?
-            .unwrap_or_default();
-        let cache_read_input_tokens = usage
-            .cache_read_input_tokens
-            .map(to_i32)
-            .transpose()?
-            .unwrap_or_default();
-        let categorized_cache_creation_tokens = checked_pending_usage_sum(&[
-            cache_creation_ephemeral_5m_input_tokens,
-            cache_creation_ephemeral_1h_input_tokens,
-        ])?;
-        let effective_cache_creation_tokens = if cache_creation_input_tokens == 0 {
-            categorized_cache_creation_tokens
-        } else {
-            cache_creation_input_tokens
-        };
-        let input_output_total_tokens = checked_pending_usage_sum(&[input_tokens, output_tokens])?;
-        let input_context_tokens = checked_pending_usage_sum(&[
-            input_tokens,
-            effective_cache_creation_tokens,
-            cache_read_input_tokens,
-        ])?;
-        let total_tokens = match usage.total_tokens {
-            Some(value) => to_i32(value)?,
-            None => checked_pending_usage_sum(&[
-                input_tokens,
-                output_tokens,
-                effective_cache_creation_tokens,
-                cache_read_input_tokens,
-            ])?,
-        };
-        let response_time_ms = usage.response_time_ms.map(to_i32).transpose()?;
-        let first_byte_time_ms = usage.first_byte_time_ms.map(to_i32).transpose()?;
         let routing_candidate_index = prepared
             .routing_snapshot
             .candidate_index
             .map(to_i32)
             .transpose()?;
-        let finalized_at_unix_secs = usage.finalized_at_unix_secs.map(|value| value as f64);
-        let created_at_unix_ms = usage.created_at_unix_ms.map(|value| value as f64);
-        let updated_at_unix_secs = i64::try_from(usage.updated_at_unix_secs).map_err(|_| {
-            DataLayerError::InvalidInput(format!(
-                "usage.updated_at_unix_secs out of range: {}",
-                usage.updated_at_unix_secs
-            ))
-        })?;
-
         Ok(Self {
             usage,
             prepared,
-            input_tokens,
-            output_tokens,
-            total_tokens,
-            input_output_total_tokens,
-            input_context_tokens,
-            cache_creation_input_tokens,
-            cache_creation_ephemeral_5m_input_tokens,
-            cache_creation_ephemeral_1h_input_tokens,
-            cache_read_input_tokens,
-            response_time_ms,
-            first_byte_time_ms,
             routing_candidate_index,
-            finalized_at_unix_secs,
-            created_at_unix_ms,
-            updated_at_unix_secs,
         })
     }
-}
-
-fn checked_pending_usage_sum(values: &[i32]) -> Result<i32, DataLayerError> {
-    let value = values
-        .iter()
-        .try_fold(0_i64, |total, value| total.checked_add(i64::from(*value)))
-        .ok_or_else(|| {
-            DataLayerError::UnexpectedValue("pending usage token total overflowed".to_string())
-        })?;
-    i32::try_from(value).map_err(|_| {
-        DataLayerError::UnexpectedValue(format!(
-            "pending usage token total exceeds integer range: {value}"
-        ))
-    })
 }
 
 impl PreparedFirstByteUsage {
@@ -2396,25 +2178,7 @@ impl PreparedFirstByteUsage {
         }
 
         let usage = sanitize_usage_for_persistence(usage);
-        let request_metadata_json = json_bind_text(usage.request_metadata.as_ref())?;
-        let response_time_ms = usage.response_time_ms.map(to_i32).transpose()?;
-        let first_byte_time_ms = usage.first_byte_time_ms.map(to_i32).transpose()?;
-        let created_at_unix_ms = usage.created_at_unix_ms.map(|value| value as f64);
-        let updated_at_unix_secs = i64::try_from(usage.updated_at_unix_secs).map_err(|_| {
-            DataLayerError::InvalidInput(format!(
-                "usage.updated_at_unix_secs out of range: {}",
-                usage.updated_at_unix_secs
-            ))
-        })?;
-
-        Ok(Self {
-            usage,
-            request_metadata_json,
-            response_time_ms,
-            first_byte_time_ms,
-            created_at_unix_ms,
-            updated_at_unix_secs,
-        })
+        Ok(Self { usage })
     }
 }
 
@@ -2933,10 +2697,7 @@ ORDER BY request_count DESC, "usage".provider_name ASC
             .fetch_optional(&self.pool)
             .await
             .map_postgres_err()?;
-        let usage = row
-            .as_ref()
-            .map(|row| map_usage_row(row, true))
-            .transpose()?;
+        let usage = row.as_ref().map(|row| map_usage_row(row)).transpose()?;
         match usage {
             Some(usage) => self.hydrate_usage_body_refs(usage).await.map(Some),
             None => Ok(None),
@@ -2947,15 +2708,12 @@ ORDER BY request_count DESC, "usage".provider_name ASC
         &self,
         request_id: &str,
     ) -> Result<Option<StoredRequestUsageAudit>, DataLayerError> {
-        let sql = shallow_usage_body_projection_sql(FIND_BY_REQUEST_ID_SQL);
-        let row = sqlx::query(&sql)
+        let row = sqlx::query(FIND_BY_REQUEST_ID_SQL)
             .bind(request_id)
             .fetch_optional(&self.pool)
             .await
             .map_postgres_err()?;
-        row.as_ref()
-            .map(|row| map_usage_row(row, false))
-            .transpose()
+        row.as_ref().map(|row| map_usage_row(row)).transpose()
     }
 
     pub async fn find_by_id(
@@ -2967,9 +2725,7 @@ ORDER BY request_count DESC, "usage".provider_name ASC
             .fetch_optional(&self.pool)
             .await
             .map_postgres_err()?;
-        row.as_ref()
-            .map(|row| map_usage_row(row, false))
-            .transpose()
+        row.as_ref().map(|row| map_usage_row(row)).transpose()
     }
 
     pub async fn list_by_ids(
@@ -2982,7 +2738,7 @@ ORDER BY request_count DESC, "usage".provider_name ASC
         let mut rows = sqlx::query(LIST_BY_IDS_SQL).bind(ids).fetch(&self.pool);
         let mut items = Vec::new();
         while let Some(row) = rows.try_next().await.map_postgres_err()? {
-            items.push(map_usage_row(&row, false)?);
+            items.push(map_usage_row(&row)?);
         }
         Ok(items)
     }
@@ -3017,34 +2773,7 @@ ORDER BY request_count DESC, "usage".provider_name ASC
                     ))
                 });
         }
-        let (inline_column, compressed_column) = usage_body_sql_columns(field);
-        let row = sqlx::query(&format!(
-            "SELECT CASE WHEN octet_length({inline_column}::text) <= $2 THEN {inline_column}::text END AS inline_body, CASE WHEN octet_length({compressed_column}) <= $3 THEN {compressed_column} END AS compressed_body, (COALESCE(octet_length({inline_column}::text) > $2, false) OR ({inline_column} IS NULL AND COALESCE(octet_length({compressed_column}) > $3, false))) AS too_large FROM \"usage\" WHERE request_id = $1 LIMIT 1"
-        ))
-        .bind(request_id)
-        .bind(json_limit)
-        .bind(encoded_limit)
-        .fetch_optional(&self.pool)
-        .await
-        .map_postgres_err()?;
-        let Some(row) = row else {
-            return Ok(None);
-        };
-        if row.try_get::<bool, _>("too_large").map_postgres_err()? {
-            return Err(DataLayerError::UnexpectedValue(
-                "encoded usage json exceeds preview limit".to_string(),
-            ));
-        }
-        if let Some(body) = row
-            .try_get::<Option<String>, _>("inline_body")
-            .map_postgres_err()?
-        {
-            return Ok(Some(StoredUsageBodyPayload::Json(body.into_bytes())));
-        }
-        Ok(row
-            .try_get::<Option<Vec<u8>>, _>("compressed_body")
-            .map_postgres_err()?
-            .map(StoredUsageBodyPayload::Gzip))
+        Ok(None)
     }
 
     pub async fn resolve_body_ref(&self, body_ref: &str) -> Result<Option<Value>, DataLayerError> {
@@ -5990,7 +5719,7 @@ ORDER BY request_count DESC, group_key ASC
             .fetch(&self.pool);
         let mut items = Vec::new();
         while let Some(row) = rows.try_next().await.map_postgres_err()? {
-            items.push(map_usage_row(&row, false)?);
+            items.push(map_usage_row(&row)?);
         }
         Ok(items)
     }
@@ -8656,21 +8385,11 @@ ORDER BY api_key_id ASC
         &self,
         usage: UpsertUsageRecord,
     ) -> Result<StoredRequestUsageAudit, DataLayerError> {
-        self.upsert_with_storage_scope(usage, SyncUsageStorageScope::Full)
-            .await
-    }
-
-    async fn upsert_with_storage_scope(
-        &self,
-        usage: UpsertUsageRecord,
-        scope: SyncUsageStorageScope,
-    ) -> Result<StoredRequestUsageAudit, DataLayerError> {
         usage.validate()?;
-        let pool = self.pool.clone();
-        storage::ensure_current_usage_week(&pool).await?;
+        storage::ensure_usage_weeks(&self.pool, [usage.created_at_unix_ms]).await?;
         // `usage` is the sanitized accounting projection; prepare the auxiliary capture and
         // snapshots from the original event so typed `none` markers can clear prior facts.
-        let capture_usage = usage.clone();
+        let mut capture_usage = usage.clone();
         let usage = sanitize_usage_for_persistence(usage);
         self.tx_runner
             .run_read_write(|tx| {
@@ -8707,13 +8426,42 @@ ORDER BY api_key_id ASC
                                 &usage.billing_status,
                             )
                         });
+                    keys::claim(tx, [&usage]).await?;
+                    let replace_terminal_snapshots =
+                        matches!(usage.status.as_str(), "completed" | "failed" | "cancelled");
+                    // Fill missing dimensions before computing effective input and context.
+                    if let Some(old) = previous_usage
+                        .as_ref()
+                        .filter(|_| replace_terminal_snapshots)
+                    {
+                        let event = &mut capture_usage;
+                        event.input_tokens.get_or_insert(old.input_tokens);
+                        event.output_tokens.get_or_insert(old.output_tokens);
+                        event
+                            .cache_read_input_tokens
+                            .get_or_insert(old.cache_read_input_tokens);
+                        if event.cache_creation_ephemeral_5m_input_tokens.is_none()
+                            && event.cache_creation_ephemeral_1h_input_tokens.is_none()
+                        {
+                            event
+                                .cache_creation_input_tokens
+                                .get_or_insert(old.cache_creation_input_tokens);
+                        }
+                        event
+                            .cache_creation_ephemeral_5m_input_tokens
+                            .get_or_insert(old.cache_creation_ephemeral_5m_input_tokens);
+                        event
+                            .cache_creation_ephemeral_1h_input_tokens
+                            .get_or_insert(old.cache_creation_ephemeral_1h_input_tokens);
+                        if event.endpoint_api_format.is_none() && event.api_format.is_none() {
+                            event
+                                .endpoint_api_format
+                                .clone_from(&old.endpoint_api_format);
+                            event.api_format.clone_from(&old.api_format);
+                        }
+                    }
                     if recovers_terminal_failure {
                         sqlx::query(RESET_STALE_VOID_USAGE_SQL)
-                            .bind(&usage.request_id)
-                            .execute(&mut **tx)
-                            .await
-                            .map_postgres_err()?;
-                        sqlx::query(RESET_STALE_VOID_USAGE_SETTLEMENT_SNAPSHOT_SQL)
                             .bind(&usage.request_id)
                             .execute(&mut **tx)
                             .await
@@ -8735,7 +8483,6 @@ ORDER BY api_key_id ASC
                         routing_snapshot,
                         settlement_pricing_snapshot,
                         mut request_metadata_value,
-                        mut request_metadata_json,
                         replace_client_request_body_facts,
                         replace_provider_request_body_facts,
                         clear_request_body,
@@ -8750,8 +8497,6 @@ ORDER BY api_key_id ASC
                             }),
                             usage.status.as_str(),
                         );
-                    let replace_terminal_snapshots =
-                        matches!(usage.status.as_str(), "completed" | "failed" | "cancelled");
                     if capture_update_allowed
                         && request_metadata_value.is_none()
                         && (replace_terminal_snapshots
@@ -8783,101 +8528,54 @@ ORDER BY api_key_id ASC
                             )
                             .unwrap_or_else(|| Value::Object(Map::new())),
                         );
-                        request_metadata_json = json_bind_text(request_metadata_value.as_ref())?;
                     }
-                    let row = sqlx::query(UPSERT_SQL)
-                        .bind(Uuid::new_v4().to_string())
-                        .bind(&usage.request_id)
-                        .bind(&usage.user_id)
-                        .bind(&usage.api_key_id)
-                        .bind(&usage.username)
-                        .bind(&usage.api_key_name)
-                        .bind(&usage.provider_name)
-                        .bind(&usage.model)
-                        .bind(&usage.target_model)
-                        .bind(&usage.provider_id)
-                        .bind(&usage.provider_endpoint_id)
-                        .bind(&usage.provider_api_key_id)
-                        .bind(&usage.request_type)
-                        .bind(&usage.api_format)
-                        .bind(&usage.api_family)
-                        .bind(&usage.endpoint_kind)
-                        .bind(&usage.endpoint_api_format)
-                        .bind(&usage.provider_api_family)
-                        .bind(&usage.provider_endpoint_kind)
-                        .bind(usage.has_format_conversion)
-                        .bind(usage.is_stream)
-                        .bind(usage.input_tokens.map(to_i32).transpose()?)
-                        .bind(usage.output_tokens.map(to_i32).transpose()?)
-                        .bind(usage.total_tokens.map(to_i32).transpose()?)
-                        .bind(usage.cache_creation_input_tokens.map(to_i32).transpose()?)
-                        .bind(
-                            usage
-                                .cache_creation_ephemeral_5m_input_tokens
-                                .map(to_i32)
-                                .transpose()?,
-                        )
-                        .bind(
-                            usage
-                                .cache_creation_ephemeral_1h_input_tokens
-                                .map(to_i32)
-                                .transpose()?,
-                        )
-                        .bind(usage.cache_read_input_tokens.map(to_i32).transpose()?)
-                        .bind(usage.cache_creation_cost_usd)
-                        .bind(usage.cache_read_cost_usd)
-                        .bind(None::<f64>)
-                        .bind(usage.total_cost_usd)
-                        .bind(usage.actual_total_cost_usd)
-                        .bind(usage.status_code.map(i32::from))
-                        .bind(&usage.error_message)
-                        .bind(&usage.error_category)
-                        .bind(usage.response_time_ms.map(to_i32).transpose()?)
-                        .bind(usage.first_byte_time_ms.map(to_i32).transpose()?)
-                        .bind(&usage.status)
-                        .bind(&usage.billing_status)
-                        .bind(None::<String>)
-                        .bind(&request_body_storage.inline_json)
-                        .bind(None::<Vec<u8>>)
-                        .bind(None::<String>)
-                        .bind(&provider_request_body_storage.inline_json)
-                        .bind(None::<Vec<u8>>)
-                        .bind(None::<String>)
-                        .bind(&response_body_storage.inline_json)
-                        .bind(None::<Vec<u8>>)
-                        .bind(None::<String>)
-                        .bind(&client_response_body_storage.inline_json)
-                        .bind(None::<Vec<u8>>)
-                        .bind(&request_metadata_json)
-                        .bind(usage.finalized_at_unix_secs.map(|value| value as f64))
-                        .bind(usage.created_at_unix_ms.map(|value| value as f64))
-                        .bind(i64::try_from(usage.updated_at_unix_secs).map_err(|_| {
-                            DataLayerError::InvalidInput(format!(
-                                "usage.updated_at_unix_secs out of range: {}",
-                                usage.updated_at_unix_secs
-                            ))
-                        })?)
-                        .bind(request_body_storage.has_detached_blob() || clear_request_body)
-                        .bind(
-                            provider_request_body_storage.has_detached_blob()
-                                || clear_provider_request_body,
-                        )
-                        .bind(response_body_storage.has_detached_blob() || clear_response_body)
-                        .bind(
-                            client_response_body_storage.has_detached_blob()
-                                || clear_client_response_body,
-                        )
-                        .bind(capture_update_allowed)
-                        .fetch_one(&mut **tx)
-                        .await
-                        .map_postgres_err()?;
-                    let created_at = row.try_get("created_at").map_postgres_err()?;
+                    let mut prices = settlement_pricing_snapshot;
+                    if let Some(previous) = previous_usage
+                        .as_ref()
+                        .filter(|_| replace_terminal_snapshots)
+                    {
+                        // Sparse terminal corrections retain the last known accounting values.
+                        // Explicit zeroes (including free-tier costs) always win.
+                        prices
+                            .billing_total_cost_usd
+                            .get_or_insert(previous.total_cost_usd);
+                        prices
+                            .billing_actual_total_cost_usd
+                            .get_or_insert(previous.actual_total_cost_usd);
+                        prices
+                            .billing_cache_creation_cost_usd
+                            .get_or_insert(previous.cache_creation_cost_usd);
+                        prices
+                            .billing_cache_read_cost_usd
+                            .get_or_insert(previous.cache_read_cost_usd);
+                        if usage.input_tokens.is_none()
+                            && usage.cache_creation_input_tokens.is_none()
+                            && usage.cache_creation_ephemeral_5m_input_tokens.is_none()
+                            && usage.cache_creation_ephemeral_1h_input_tokens.is_none()
+                            && usage.cache_read_input_tokens.is_none()
+                            && prices.billing_dimensions.is_none()
+                        {
+                            prices.billing_effective_input_tokens =
+                                previous.effective_input_tokens.map(|v| v as i64);
+                            prices.billing_total_input_context =
+                                previous.total_input_context.map(|v| v as i64);
+                        }
+                    }
+                    let event = usage_event(&usage, &prices, request_metadata_value.as_ref())?;
+                    write_usage_events(
+                        tx,
+                        vec![event],
+                        UsageWriteMode::Merge {
+                            capture: capture_update_allowed,
+                            terminal: replace_terminal_snapshots,
+                        },
+                    )
+                    .await?;
                     if capture_update_allowed {
                         sync_usage_body_blob_storage(
                             &mut **tx,
                             &usage.request_id,
                             UsageBodyField::RequestBody,
-                            usage.request_body.as_ref(),
                             &request_body_storage,
                             clear_request_body,
                         )
@@ -8886,7 +8584,6 @@ ORDER BY api_key_id ASC
                             &mut **tx,
                             &usage.request_id,
                             UsageBodyField::ProviderRequestBody,
-                            usage.provider_request_body.as_ref(),
                             &provider_request_body_storage,
                             clear_provider_request_body,
                         )
@@ -8895,7 +8592,6 @@ ORDER BY api_key_id ASC
                             &mut **tx,
                             &usage.request_id,
                             UsageBodyField::ResponseBody,
-                            usage.response_body.as_ref(),
                             &response_body_storage,
                             clear_response_body,
                         )
@@ -8904,7 +8600,6 @@ ORDER BY api_key_id ASC
                             &mut **tx,
                             &usage.request_id,
                             UsageBodyField::ClientResponseBody,
-                            usage.client_response_body.as_ref(),
                             &client_response_body_storage,
                             clear_client_response_body,
                         )
@@ -8930,13 +8625,6 @@ ORDER BY api_key_id ASC
                             &mut **tx,
                             &usage.request_id,
                             &routing_snapshot,
-                            replace_terminal_snapshots,
-                        )
-                        .await?;
-                        sync_usage_settlement_pricing_snapshot_storage(
-                            &mut **tx,
-                            &usage.request_id,
-                            &settlement_pricing_snapshot,
                             replace_terminal_snapshots,
                         )
                         .await?;
@@ -9148,13 +8836,6 @@ ORDER BY api_key_id ASC
                         }
                     }
 
-                    storage::sync_usage_storage(
-                        tx,
-                        &pool,
-                        &[(usage.request_id.as_str(), created_at)],
-                        scope,
-                    )
-                    .await?;
                     Ok(stored)
                 }) as BoxFuture<'_, Result<StoredRequestUsageAudit, DataLayerError>>
             })
@@ -9199,7 +8880,11 @@ ORDER BY api_key_id ASC
 
         let mut inserted_requests = BTreeMap::new();
         if !batch_rows.is_empty() {
-            storage::ensure_current_usage_week(&self.pool).await?;
+            storage::ensure_usage_weeks(
+                &self.pool,
+                batch_rows.iter().map(|(_, r)| r.usage.created_at_unix_ms),
+            )
+            .await?;
             let mut tx = self.pool.begin().await.map_postgres_err()?;
             let request_ids = batch_rows
                 .iter()
@@ -9226,8 +8911,6 @@ ORDER BY api_key_id ASC
                 Self::insert_pending_usage_body_blobs_batch(&mut tx, &inserted_rows).await?;
                 Self::insert_pending_usage_http_audits_batch(&mut tx, &inserted_rows).await?;
                 Self::insert_pending_usage_routing_snapshots_batch(&mut tx, &inserted_rows).await?;
-                Self::insert_pending_usage_settlement_snapshots_batch(&mut tx, &inserted_rows)
-                    .await?;
                 Self::insert_pending_usage_counter_deltas_batch(&mut tx, &inserted).await?;
 
                 inserted_requests.extend(
@@ -9236,17 +8919,6 @@ ORDER BY api_key_id ASC
                         .map(|row| (row.request_id, row.created_at)),
                 );
             }
-            let inserted_rows = inserted_requests
-                .iter()
-                .map(|(id, &created_at)| (id.as_str(), created_at))
-                .collect::<Vec<_>>();
-            storage::sync_usage_storage(
-                &mut tx,
-                &self.pool,
-                &inserted_rows,
-                SyncUsageStorageScope::FactsOnly,
-            )
-            .await?;
             tx.commit().await.map_postgres_err()?;
         }
 
@@ -9260,8 +8932,7 @@ ORDER BY api_key_id ASC
         }
         fallback_rows.sort_by_key(|(sequence, _)| *sequence);
         for (_, usage) in fallback_rows {
-            self.upsert_with_storage_scope(usage, SyncUsageStorageScope::FactsOnly)
-                .await?;
+            self.upsert(usage).await?;
         }
 
         Ok(())
@@ -9271,130 +8942,18 @@ ORDER BY api_key_id ASC
         tx: &mut sqlx::Transaction<'_, Postgres>,
         rows: &[&PreparedPendingUsage],
     ) -> Result<Vec<InsertedPendingUsage>, DataLayerError> {
-        if rows.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let mut builder = QueryBuilder::<Postgres>::new(INSERT_PENDING_USAGE_BATCH_PREFIX_SQL);
-        builder.push_values(rows, |mut values, row| {
-            values
-                .push_bind(Uuid::new_v4().to_string())
-                .push_bind(row.usage.request_id.clone())
-                .push_bind(row.usage.user_id.clone())
-                .push_bind(row.usage.api_key_id.clone())
-                .push_bind(None::<String>)
-                .push_bind(None::<String>)
-                .push_bind(row.usage.provider_name.clone())
-                .push_bind(row.usage.model.clone())
-                .push_bind(row.usage.target_model.clone())
-                .push_bind(row.usage.provider_id.clone())
-                .push_bind(row.usage.provider_endpoint_id.clone())
-                .push_bind(row.usage.provider_api_key_id.clone())
-                .push_bind(row.usage.request_type.clone())
-                .push_bind(row.usage.api_format.clone())
-                .push_bind(row.usage.api_family.clone())
-                .push_bind(row.usage.endpoint_kind.clone())
-                .push_bind(row.usage.endpoint_api_format.clone())
-                .push_bind(row.usage.provider_api_family.clone())
-                .push_bind(row.usage.provider_endpoint_kind.clone())
-                .push_bind(row.usage.has_format_conversion.unwrap_or(false))
-                .push_bind(row.usage.is_stream.unwrap_or(false))
-                .push("COALESCE(CASE WHEN (CAST(")
-                .push_bind_unseparated(row.prepared.request_metadata_json.clone())
-                .push_unseparated(
-                    " AS json)->>'upstream_is_stream') IN ('true', 'false') THEN (CAST(",
+        keys::claim(tx, rows.iter().map(|r| &r.usage)).await?;
+        let events = rows
+            .iter()
+            .map(|r| {
+                usage_event(
+                    &r.usage,
+                    &r.prepared.settlement_pricing_snapshot,
+                    r.prepared.request_metadata_value.as_ref(),
                 )
-                .push_bind_unseparated(row.prepared.request_metadata_json.clone())
-                .push_unseparated(" AS json)->>'upstream_is_stream')::boolean ELSE NULL END, ")
-                .push_bind_unseparated(row.usage.is_stream.unwrap_or(false))
-                .push_unseparated(")")
-                .push_bind(row.input_tokens)
-                .push_bind(row.output_tokens)
-                .push_bind(row.total_tokens)
-                .push_bind(row.input_output_total_tokens)
-                .push_bind(row.input_context_tokens)
-                .push_bind(row.cache_creation_input_tokens)
-                .push_bind(row.cache_creation_ephemeral_5m_input_tokens)
-                .push_bind(row.cache_creation_ephemeral_1h_input_tokens)
-                .push_bind(row.cache_read_input_tokens)
-                .push_bind(row.usage.cache_creation_cost_usd.unwrap_or_default())
-                .push_bind(row.usage.cache_read_cost_usd)
-                .push_bind(0.0_f64)
-                .push_bind(row.usage.total_cost_usd.unwrap_or_default())
-                .push_bind(row.usage.actual_total_cost_usd)
-                .push_bind(row.usage.status_code.map(i32::from))
-                .push_bind(row.usage.error_message.clone())
-                .push_bind(row.usage.error_category.clone())
-                .push_bind(row.response_time_ms)
-                .push_bind(row.first_byte_time_ms)
-                .push_bind(row.usage.status.clone())
-                .push_bind(row.usage.billing_status.clone())
-                .push("CAST(NULL AS json)")
-                .push("CAST(")
-                .push_bind_unseparated(row.prepared.request_body_storage.inline_json.clone())
-                .push_unseparated(" AS json)")
-                .push_bind(None::<Vec<u8>>)
-                .push("CAST(NULL AS json)")
-                .push("CAST(")
-                .push_bind_unseparated(
-                    row.prepared
-                        .provider_request_body_storage
-                        .inline_json
-                        .clone(),
-                )
-                .push_unseparated(" AS json)")
-                .push_bind(None::<Vec<u8>>)
-                .push("CAST(NULL AS json)")
-                .push("CAST(")
-                .push_bind_unseparated(row.prepared.response_body_storage.inline_json.clone())
-                .push_unseparated(" AS json)")
-                .push_bind(None::<Vec<u8>>)
-                .push("CAST(NULL AS json)")
-                .push("CAST(")
-                .push_bind_unseparated(
-                    row.prepared
-                        .client_response_body_storage
-                        .inline_json
-                        .clone(),
-                )
-                .push_unseparated(" AS json)")
-                .push_bind(None::<Vec<u8>>)
-                .push("CAST(")
-                .push_bind_unseparated(row.prepared.request_metadata_json.clone())
-                .push_unseparated(" AS json)")
-                .push("CASE WHEN ")
-                .push_bind_unseparated(row.finalized_at_unix_secs)
-                .push_unseparated("::double precision IS NULL THEN NULL ELSE TO_TIMESTAMP(")
-                .push_bind_unseparated(row.finalized_at_unix_secs)
-                .push_unseparated("::double precision) END")
-                .push("COALESCE(TO_TIMESTAMP(")
-                .push_bind_unseparated(row.created_at_unix_ms)
-                .push_unseparated("::double precision), NOW())")
-                .push("COALESCE(NULLIF(")
-                .push_bind_unseparated(row.updated_at_unix_secs)
-                .push_unseparated("::bigint, 0), CAST(EXTRACT(EPOCH FROM COALESCE(TO_TIMESTAMP(")
-                .push_bind_unseparated(row.created_at_unix_ms)
-                .push_unseparated("::double precision), NOW())) AS BIGINT))");
-        });
-        builder.push(
-            r#"
-ON CONFLICT (request_id) DO NOTHING
-RETURNING
-  request_id,
-  provider_api_key_id,
-  created_at,
-  CAST(EXTRACT(EPOCH FROM created_at) AS BIGINT) AS created_at_unix_secs
-"#,
-        );
-
-        let rows = builder
-            .build()
-            .fetch_all(&mut **tx)
-            .await
-            .map_postgres_err()?;
-        rows.into_iter()
-            .map(|row| map_inserted_pending_usage(row, "pending usage"))
-            .collect()
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        write_usage_events(tx, events, UsageWriteMode::Pending).await
     }
 
     async fn insert_pending_usage_body_blobs_batch(
@@ -9626,113 +9185,6 @@ ON CONFLICT (request_id) DO UPDATE SET
         Ok(())
     }
 
-    async fn insert_pending_usage_settlement_snapshots_batch(
-        tx: &mut sqlx::Transaction<'_, Postgres>,
-        rows: &[&PreparedPendingUsage],
-    ) -> Result<(), DataLayerError> {
-        let rows = rows
-            .iter()
-            .copied()
-            .filter(|row| row.prepared.settlement_pricing_snapshot.any_present())
-            .collect::<Vec<_>>();
-        if rows.is_empty() {
-            return Ok(());
-        }
-
-        let mut builder = QueryBuilder::<Postgres>::new(
-            r#"INSERT INTO usage_settlement_snapshots (
-request_id, billing_status, billing_snapshot_schema_version, billing_snapshot_status,
-settlement_snapshot_schema_version, settlement_snapshot, billing_dimensions,
-billing_input_tokens, billing_effective_input_tokens, billing_output_tokens,
-billing_cache_creation_tokens, billing_cache_creation_5m_tokens,
-billing_cache_creation_1h_tokens, billing_cache_read_tokens,
-billing_total_input_context, billing_cache_creation_cost_usd,
-billing_cache_read_cost_usd, billing_total_cost_usd, billing_actual_total_cost_usd,
-billing_pricing_source, billing_rule_id, billing_rule_version, rate_multiplier,
-is_free_tier, input_price_per_1m, output_price_per_1m,
-cache_creation_price_per_1m, cache_read_price_per_1m, price_per_request
-) "#,
-        );
-        builder.push_values(&rows, |mut values, row| {
-            let snapshot = &row.prepared.settlement_pricing_snapshot;
-            values
-                .push_bind(row.usage.request_id.clone())
-                .push_bind(
-                    snapshot
-                        .billing_status
-                        .clone()
-                        .unwrap_or_else(|| "pending".to_string()),
-                )
-                .push_bind(snapshot.billing_snapshot_schema_version.clone())
-                .push_bind(snapshot.billing_snapshot_status.clone())
-                .push_bind(snapshot.settlement_snapshot_schema_version.clone())
-                .push_bind(snapshot.settlement_snapshot.clone())
-                .push_bind(snapshot.billing_dimensions.clone())
-                .push_bind(snapshot.billing_input_tokens)
-                .push_bind(snapshot.billing_effective_input_tokens)
-                .push_bind(snapshot.billing_output_tokens)
-                .push_bind(snapshot.billing_cache_creation_tokens)
-                .push_bind(snapshot.billing_cache_creation_5m_tokens)
-                .push_bind(snapshot.billing_cache_creation_1h_tokens)
-                .push_bind(snapshot.billing_cache_read_tokens)
-                .push_bind(snapshot.billing_total_input_context)
-                .push_bind(snapshot.billing_cache_creation_cost_usd)
-                .push_bind(snapshot.billing_cache_read_cost_usd)
-                .push_bind(snapshot.billing_total_cost_usd)
-                .push_bind(snapshot.billing_actual_total_cost_usd)
-                .push_bind(snapshot.billing_pricing_source.clone())
-                .push_bind(snapshot.billing_rule_id.clone())
-                .push_bind(snapshot.billing_rule_version.clone())
-                .push_bind(snapshot.rate_multiplier)
-                .push_bind(snapshot.is_free_tier)
-                .push_bind(snapshot.input_price_per_1m)
-                .push_bind(snapshot.output_price_per_1m)
-                .push_bind(snapshot.cache_creation_price_per_1m)
-                .push_bind(snapshot.cache_read_price_per_1m)
-                .push_bind(snapshot.price_per_request);
-        });
-        builder.push(
-            r#"
-ON CONFLICT (request_id) DO UPDATE SET
-  billing_status = usage_settlement_snapshots.billing_status,
-  billing_snapshot_schema_version = COALESCE(EXCLUDED.billing_snapshot_schema_version, usage_settlement_snapshots.billing_snapshot_schema_version),
-  billing_snapshot_status = COALESCE(EXCLUDED.billing_snapshot_status, usage_settlement_snapshots.billing_snapshot_status),
-  settlement_snapshot_schema_version = COALESCE(EXCLUDED.settlement_snapshot_schema_version, usage_settlement_snapshots.settlement_snapshot_schema_version),
-  settlement_snapshot = COALESCE(EXCLUDED.settlement_snapshot, usage_settlement_snapshots.settlement_snapshot),
-  billing_dimensions = COALESCE(EXCLUDED.billing_dimensions, usage_settlement_snapshots.billing_dimensions),
-  billing_input_tokens = COALESCE(EXCLUDED.billing_input_tokens, usage_settlement_snapshots.billing_input_tokens),
-  billing_effective_input_tokens = COALESCE(EXCLUDED.billing_effective_input_tokens, usage_settlement_snapshots.billing_effective_input_tokens),
-  billing_output_tokens = COALESCE(EXCLUDED.billing_output_tokens, usage_settlement_snapshots.billing_output_tokens),
-  billing_cache_creation_tokens = COALESCE(EXCLUDED.billing_cache_creation_tokens, usage_settlement_snapshots.billing_cache_creation_tokens),
-  billing_cache_creation_5m_tokens = COALESCE(EXCLUDED.billing_cache_creation_5m_tokens, usage_settlement_snapshots.billing_cache_creation_5m_tokens),
-  billing_cache_creation_1h_tokens = COALESCE(EXCLUDED.billing_cache_creation_1h_tokens, usage_settlement_snapshots.billing_cache_creation_1h_tokens),
-  billing_cache_read_tokens = COALESCE(EXCLUDED.billing_cache_read_tokens, usage_settlement_snapshots.billing_cache_read_tokens),
-  billing_total_input_context = COALESCE(EXCLUDED.billing_total_input_context, usage_settlement_snapshots.billing_total_input_context),
-  billing_cache_creation_cost_usd = COALESCE(EXCLUDED.billing_cache_creation_cost_usd, usage_settlement_snapshots.billing_cache_creation_cost_usd),
-  billing_cache_read_cost_usd = COALESCE(EXCLUDED.billing_cache_read_cost_usd, usage_settlement_snapshots.billing_cache_read_cost_usd),
-  billing_total_cost_usd = COALESCE(EXCLUDED.billing_total_cost_usd, usage_settlement_snapshots.billing_total_cost_usd),
-  billing_actual_total_cost_usd = COALESCE(EXCLUDED.billing_actual_total_cost_usd, usage_settlement_snapshots.billing_actual_total_cost_usd),
-  billing_pricing_source = COALESCE(EXCLUDED.billing_pricing_source, usage_settlement_snapshots.billing_pricing_source),
-  billing_rule_id = COALESCE(EXCLUDED.billing_rule_id, usage_settlement_snapshots.billing_rule_id),
-  billing_rule_version = COALESCE(EXCLUDED.billing_rule_version, usage_settlement_snapshots.billing_rule_version),
-  rate_multiplier = COALESCE(EXCLUDED.rate_multiplier, usage_settlement_snapshots.rate_multiplier),
-  is_free_tier = COALESCE(EXCLUDED.is_free_tier, usage_settlement_snapshots.is_free_tier),
-  input_price_per_1m = COALESCE(EXCLUDED.input_price_per_1m, usage_settlement_snapshots.input_price_per_1m),
-  output_price_per_1m = COALESCE(EXCLUDED.output_price_per_1m, usage_settlement_snapshots.output_price_per_1m),
-  cache_creation_price_per_1m = COALESCE(EXCLUDED.cache_creation_price_per_1m, usage_settlement_snapshots.cache_creation_price_per_1m),
-  cache_read_price_per_1m = COALESCE(EXCLUDED.cache_read_price_per_1m, usage_settlement_snapshots.cache_read_price_per_1m),
-  price_per_request = COALESCE(EXCLUDED.price_per_request, usage_settlement_snapshots.price_per_request),
-  updated_at = NOW()
-"#,
-        );
-        builder
-            .build()
-            .execute(&mut **tx)
-            .await
-            .map_postgres_err()?;
-        Ok(())
-    }
-
     async fn insert_pending_usage_counter_deltas_batch(
         tx: &mut sqlx::Transaction<'_, Postgres>,
         rows: &[InsertedPendingUsage],
@@ -9795,75 +9247,22 @@ removed_last_used_at_unix_secs, usage_created_at_unix_secs
     }
 
     pub async fn upsert_first_byte(&self, usage: UpsertUsageRecord) -> Result<(), DataLayerError> {
-        usage.validate()?;
-        if usage.status != "streaming" || usage.billing_status != "pending" {
-            return Err(DataLayerError::InvalidInput(
-                "first-byte usage upsert requires streaming status with pending billing"
-                    .to_string(),
-            ));
-        }
-
-        let usage = sanitize_usage_for_persistence(usage);
-        let request_metadata_json = json_bind_text(usage.request_metadata.as_ref())?;
-        let response_time_ms = usage.response_time_ms.map(to_i32).transpose()?;
-        let first_byte_time_ms = usage.first_byte_time_ms.map(to_i32).transpose()?;
-        let updated_at_unix_secs = i64::try_from(usage.updated_at_unix_secs).map_err(|_| {
-            DataLayerError::InvalidInput(format!(
-                "usage.updated_at_unix_secs out of range: {}",
-                usage.updated_at_unix_secs
-            ))
-        })?;
-
-        storage::ensure_current_usage_week(&self.pool).await?;
+        let row = PreparedFirstByteUsage::try_from_usage(usage)?;
+        storage::ensure_usage_weeks(&self.pool, [row.usage.created_at_unix_ms]).await?;
         let mut tx = self.pool.begin().await.map_postgres_err()?;
-        let request_ids = vec![usage.request_id.clone()];
-        let mut before =
-            lock_and_find_usage_provider_contributions_in_tx(&mut tx, &request_ids).await?;
-        let before = before.remove(&usage.request_id);
-        let stored = sqlx::query(UPSERT_FIRST_BYTE_SQL)
-            .bind(Uuid::new_v4().to_string())
-            .bind(&usage.request_id)
-            .bind(&usage.user_id)
-            .bind(&usage.api_key_id)
-            .bind(&usage.provider_name)
-            .bind(&usage.model)
-            .bind(&usage.target_model)
-            .bind(&usage.provider_id)
-            .bind(&usage.provider_endpoint_id)
-            .bind(&usage.provider_api_key_id)
-            .bind(&usage.request_type)
-            .bind(&usage.api_format)
-            .bind(&usage.api_family)
-            .bind(&usage.endpoint_kind)
-            .bind(&usage.endpoint_api_format)
-            .bind(&usage.provider_api_family)
-            .bind(&usage.provider_endpoint_kind)
-            .bind(usage.has_format_conversion)
-            .bind(usage.status_code.map(i32::from))
-            .bind(response_time_ms)
-            .bind(first_byte_time_ms)
-            .bind(&request_metadata_json)
-            .bind(usage.created_at_unix_ms.map(|value| value as f64))
-            .bind(updated_at_unix_secs)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_postgres_err()?;
-        if let Some(stored) = stored {
-            let after = map_inserted_pending_usage(stored, "first-byte usage")?;
-            enqueue_first_byte_provider_contribution_transition_in_tx(
-                &mut tx,
-                before.as_ref(),
-                &after,
-            )
-            .await?;
-            storage::sync_usage_storage(
-                &mut tx,
-                &self.pool,
-                &[(after.request_id.as_str(), after.created_at)],
-                SyncUsageStorageScope::FactsOnly,
-            )
-            .await?;
-        }
+        let before = lock_and_find_usage_provider_contributions_in_tx(
+            &mut tx,
+            std::slice::from_ref(&row.usage.request_id),
+        )
+        .await?;
+        let updated = Self::execute_first_byte_batch(
+            &mut tx,
+            &[&row],
+            row.usage.has_format_conversion.is_some(),
+        )
+        .await?;
+        let deltas = prepare_first_byte_provider_contribution_transitions(&before, &updated)?;
+        insert_usage_counter_deltas_batch_in_tx(&mut tx, &deltas).await?;
         tx.commit().await.map_postgres_err()?;
         Ok(())
     }
@@ -9882,7 +9281,11 @@ removed_last_used_at_unix_secs, usage_created_at_unix_secs
         let (batch_rows, mut fallback_rows) = partition_first_byte_usages(usages)?;
 
         if !batch_rows.is_empty() {
-            storage::ensure_current_usage_week(&self.pool).await?;
+            storage::ensure_usage_weeks(
+                &self.pool,
+                batch_rows.iter().map(|r| r.usage.created_at_unix_ms),
+            )
+            .await?;
             let request_ids = batch_rows
                 .iter()
                 .map(|row| row.usage.request_id.clone())
@@ -9902,7 +9305,7 @@ removed_last_used_at_unix_secs, usage_created_at_unix_secs
                     .collect::<Vec<_>>();
                 for chunk in matching.chunks(128) {
                     updated.extend(
-                        Self::execute_first_byte_batch(&mut tx, chunk, !has_format_conversion)
+                        Self::execute_first_byte_batch(&mut tx, chunk, has_format_conversion)
                             .await?,
                     );
                 }
@@ -9910,17 +9313,6 @@ removed_last_used_at_unix_secs, usage_created_at_unix_secs
             let counter_deltas =
                 prepare_first_byte_provider_contribution_transitions(&before, &updated)?;
             insert_usage_counter_deltas_batch_in_tx(&mut tx, &counter_deltas).await?;
-            let updated_rows = updated
-                .iter()
-                .map(|row| (row.request_id.as_str(), row.created_at))
-                .collect::<Vec<_>>();
-            storage::sync_usage_storage(
-                &mut tx,
-                &self.pool,
-                &updated_rows,
-                SyncUsageStorageScope::FactsOnly,
-            )
-            .await?;
             tx.commit().await.map_postgres_err()?;
         }
 
@@ -9934,145 +9326,21 @@ removed_last_used_at_unix_secs, usage_created_at_unix_secs
     async fn execute_first_byte_batch(
         tx: &mut sqlx::Transaction<'_, Postgres>,
         rows: &[&PreparedFirstByteUsage],
-        preserve_existing_format_conversion: bool,
+        has_conversion: bool,
     ) -> Result<Vec<InsertedPendingUsage>, DataLayerError> {
-        if rows.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let mut builder = QueryBuilder::<Postgres>::new(UPSERT_FIRST_BYTE_BATCH_PREFIX_SQL);
-        builder.push_values(rows, |mut values, row| {
-            values
-                .push_bind(Uuid::new_v4().to_string())
-                .push_bind(row.usage.request_id.clone())
-                .push_bind(row.usage.user_id.clone())
-                .push_bind(row.usage.api_key_id.clone())
-                .push_bind(row.usage.provider_name.clone())
-                .push_bind(row.usage.model.clone())
-                .push_bind(row.usage.target_model.clone())
-                .push_bind(row.usage.provider_id.clone())
-                .push_bind(row.usage.provider_endpoint_id.clone())
-                .push_bind(row.usage.provider_api_key_id.clone())
-                .push_bind(row.usage.request_type.clone())
-                .push_bind(row.usage.api_format.clone())
-                .push_bind(row.usage.api_family.clone())
-                .push_bind(row.usage.endpoint_kind.clone())
-                .push_bind(row.usage.endpoint_api_format.clone())
-                .push_bind(row.usage.provider_api_family.clone())
-                .push_bind(row.usage.provider_endpoint_kind.clone())
-                .push("COALESCE(")
-                .push_bind_unseparated(row.usage.has_format_conversion)
-                .push_unseparated(", FALSE)")
-                .push("TRUE")
-                .push("COALESCE(CASE WHEN (CAST(")
-                .push_bind_unseparated(row.request_metadata_json.clone())
-                .push_unseparated(
-                    " AS json)->>'upstream_is_stream') IN ('true', 'false') THEN (CAST(",
-                )
-                .push_bind_unseparated(row.request_metadata_json.clone())
-                .push_unseparated(" AS json)->>'upstream_is_stream')::boolean ELSE NULL END, TRUE)")
-                .push_bind(row.usage.status_code.map(i32::from))
-                .push_bind(row.response_time_ms)
-                .push_bind(row.first_byte_time_ms)
-                .push("'streaming'")
-                .push("'pending'")
-                .push("CAST(")
-                .push_bind_unseparated(row.request_metadata_json.clone())
-                .push_unseparated(" AS json)")
-                .push("COALESCE(TO_TIMESTAMP(")
-                .push_bind_unseparated(row.created_at_unix_ms)
-                .push_unseparated("::double precision), NOW())")
-                .push("COALESCE(NULLIF(")
-                .push_bind_unseparated(row.updated_at_unix_secs)
-                .push_unseparated("::bigint, 0), CAST(EXTRACT(EPOCH FROM COALESCE(TO_TIMESTAMP(")
-                .push_bind_unseparated(row.created_at_unix_ms)
-                .push_unseparated("::double precision), NOW())) AS BIGINT))");
-        });
-        builder.push(
-            r#"
-ON CONFLICT (request_id)
-DO UPDATE SET
-  user_id = COALESCE(EXCLUDED.user_id, "usage".user_id),
-  api_key_id = COALESCE(EXCLUDED.api_key_id, "usage".api_key_id),
-  provider_name = EXCLUDED.provider_name,
-  model = EXCLUDED.model,
-  target_model = COALESCE(EXCLUDED.target_model, "usage".target_model),
-  provider_id = COALESCE(EXCLUDED.provider_id, "usage".provider_id),
-  provider_endpoint_id = COALESCE(EXCLUDED.provider_endpoint_id, "usage".provider_endpoint_id),
-  provider_api_key_id = COALESCE(EXCLUDED.provider_api_key_id, "usage".provider_api_key_id),
-  request_type = COALESCE(EXCLUDED.request_type, "usage".request_type),
-  api_format = COALESCE(EXCLUDED.api_format, "usage".api_format),
-  api_family = COALESCE(EXCLUDED.api_family, "usage".api_family),
-  endpoint_kind = COALESCE(EXCLUDED.endpoint_kind, "usage".endpoint_kind),
-  endpoint_api_format = COALESCE(EXCLUDED.endpoint_api_format, "usage".endpoint_api_format),
-  provider_api_family = COALESCE(EXCLUDED.provider_api_family, "usage".provider_api_family),
-  provider_endpoint_kind = COALESCE(EXCLUDED.provider_endpoint_kind, "usage".provider_endpoint_kind),
-  has_format_conversion =
-"#,
-        );
-        if preserve_existing_format_conversion {
-            builder.push("COALESCE(\"usage\".has_format_conversion, FALSE)");
-        } else {
-            builder.push(
-                "COALESCE(EXCLUDED.has_format_conversion, \"usage\".has_format_conversion, FALSE)",
-            );
-        }
-        builder.push(
-            r#",
-  is_stream = TRUE,
-  upstream_is_stream = COALESCE(
-    CASE
-      WHEN (EXCLUDED.request_metadata->>'upstream_is_stream') IN ('true', 'false')
-      THEN (EXCLUDED.request_metadata->>'upstream_is_stream')::boolean
-      ELSE NULL
-    END,
-    "usage".upstream_is_stream,
-    "usage".is_stream,
-    TRUE
-  ),
-  status_code = COALESCE(EXCLUDED.status_code, "usage".status_code),
-  response_time_ms = CASE
-    WHEN EXCLUDED.response_time_ms IS NULL OR EXCLUDED.response_time_ms = 0
-      THEN "usage".response_time_ms
-    ELSE EXCLUDED.response_time_ms
-  END,
-  first_byte_time_ms = CASE
-    WHEN "usage".first_byte_time_ms IS NOT NULL AND "usage".first_byte_time_ms <> 0
-      THEN "usage".first_byte_time_ms
-    WHEN EXCLUDED.first_byte_time_ms IS NULL OR EXCLUDED.first_byte_time_ms = 0
-      THEN "usage".first_byte_time_ms
-    ELSE EXCLUDED.first_byte_time_ms
-  END,
-  status = 'streaming',
-  request_metadata = COALESCE("usage".request_metadata, EXCLUDED.request_metadata),
-  updated_at_unix_secs = GREATEST(
-    COALESCE(NULLIF("usage".updated_at_unix_secs, 0), 0),
-    COALESCE(NULLIF(EXCLUDED.updated_at_unix_secs, 0), 0),
-    CAST(EXTRACT(EPOCH FROM "usage".created_at) AS BIGINT)
-  )
-  WHERE "usage".billing_status = 'pending'
-  AND ("usage".user_id IS NULL OR "usage".user_id = EXCLUDED.user_id)
-  AND "usage".status IN ('pending', 'streaming')
-  AND "usage".finalized_at IS NULL
-  AND EXCLUDED.updated_at_unix_secs >= COALESCE(
-    NULLIF("usage".updated_at_unix_secs, 0),
-    CAST(EXTRACT(EPOCH FROM "usage".created_at) AS BIGINT)
-  )
-RETURNING
-  request_id,
-  provider_api_key_id,
-  created_at,
-  CAST(EXTRACT(EPOCH FROM created_at) AS BIGINT) AS created_at_unix_secs
-"#,
-        );
-        builder
-            .build()
-            .fetch_all(&mut **tx)
-            .await
-            .map_postgres_err()?
-            .into_iter()
-            .map(|row| map_inserted_pending_usage(row, "first-byte usage"))
-            .collect()
+        keys::claim(tx, rows.iter().map(|r| &r.usage)).await?;
+        let events = rows
+            .iter()
+            .map(|r| {
+                let usage = &r.usage;
+                let snapshot = usage_settlement_pricing_snapshot_from_usage(
+                    usage,
+                    usage.request_metadata.as_ref(),
+                )?;
+                usage_event(usage, &snapshot, usage.request_metadata.as_ref())
+            })
+            .collect::<Result<Vec<_>, DataLayerError>>()?;
+        write_usage_events(tx, events, UsageWriteMode::FirstByte { has_conversion }).await
     }
 
     pub async fn flush_usage_counter_deltas(
@@ -10366,22 +9634,29 @@ RETURNING
             ))
         })?;
 
+        let mut cursor: Option<(DateTime<Utc>, String)> = None;
         loop {
             let mut tx = self.pool.begin().await.map_postgres_err()?;
             let stale_rows = sqlx::query(SELECT_STALE_PENDING_USAGE_BATCH_SQL)
                 .bind(cutoff)
                 .bind(batch_size_i64)
+                .bind(cursor.as_ref().map(|v| v.0))
+                .bind(cursor.as_ref().map(|v| &v.1))
                 .fetch_all(&mut *tx)
                 .await
                 .map_postgres_err()?;
 
-            if stale_rows.is_empty() {
+            let Some(last) = stale_rows.last() else {
                 tx.rollback().await.map_postgres_err()?;
                 break;
-            }
-
+            };
+            cursor = Some((
+                last.try_get("created_at").map_postgres_err()?,
+                last.try_get("request_id").map_postgres_err()?,
+            ));
             let stale_rows = stale_rows
                 .iter()
+                .filter(|row| row.get::<Option<String>, _>("billing_status").is_some())
                 .map(|row| {
                     Ok(StalePendingUsageRow {
                         request_id: row.try_get("request_id").map_postgres_err()?,
@@ -10427,6 +9702,7 @@ RETURNING
                 if completed_request_ids.contains(&row.request_id) {
                     sqlx::query(UPDATE_RECOVERED_STALE_USAGE_SQL)
                         .bind(&row.request_id)
+                        .bind(row.created_at)
                         .execute(&mut *tx)
                         .await
                         .map_postgres_err()?;
@@ -10450,6 +9726,7 @@ RETURNING
                         .bind(now)
                         .bind(status_code_i32)
                         .bind(error_category)
+                        .bind(row.created_at)
                         .execute(&mut *tx)
                         .await
                         .map_postgres_err()?;
@@ -10458,6 +9735,7 @@ RETURNING
                         .bind(&row.request_id)
                         .bind(status_code_i32)
                         .bind(error_category)
+                        .bind(row.created_at)
                         .execute(&mut *tx)
                         .await
                         .map_postgres_err()?;
@@ -10471,17 +9749,6 @@ RETURNING
                 summary.failed += 1;
             }
 
-            let updated_rows = stale_rows
-                .iter()
-                .map(|row| (row.request_id.as_str(), row.created_at))
-                .collect::<Vec<_>>();
-            storage::sync_usage_storage(
-                &mut tx,
-                &self.pool,
-                &updated_rows,
-                SyncUsageStorageScope::Full,
-            )
-            .await?;
             tx.commit().await.map_postgres_err()?;
         }
 
@@ -11019,16 +10286,16 @@ async fn find_usage_by_request_id_in_tx(
     tx: &mut sqlx::Transaction<'_, Postgres>,
     request_id: &str,
 ) -> Result<Option<StoredRequestUsageAudit>, DataLayerError> {
-    sqlx::query(FIND_LEGACY_USAGE_BY_REQUEST_ID_IN_TX_SQL)
+    sqlx::query(FIND_BY_REQUEST_ID_SQL)
         .bind(request_id)
         .fetch_optional(&mut **tx)
         .await
         .map_postgres_err()?
-        .map(|row| map_usage_row(&row, false))
+        .map(|row| map_usage_row(&row))
         .transpose()
 }
 
-async fn lock_usage_request_id_in_tx(
+pub(crate) async fn lock_usage_request_id_in_tx(
     tx: &mut sqlx::Transaction<'_, Postgres>,
     request_id: &str,
 ) -> Result<(), DataLayerError> {
@@ -11192,21 +10459,137 @@ fn prepare_first_byte_provider_contribution_transitions(
     Ok(prepared)
 }
 
-async fn enqueue_first_byte_provider_contribution_transition_in_tx(
-    tx: &mut sqlx::Transaction<'_, Postgres>,
-    before: Option<&InsertedPendingUsage>,
-    after: &InsertedPendingUsage,
-) -> Result<(), DataLayerError> {
-    for transition in first_byte_provider_contribution_transitions(before, after) {
-        enqueue_provider_api_key_usage_delta_in_tx(
-            tx,
-            &transition.request_id,
-            &transition.key_id,
-            &transition.delta,
-        )
-        .await?;
+// One typed event layout for the three write paths. HTTP captures stay in the
+// detached tables. The pricing snapshot has precedence over raw token and cost fields.
+fn usage_event(
+    usage: &UpsertUsageRecord,
+    s: &UsageSettlementPricingSnapshot,
+    metadata: Option<&Value>,
+) -> Result<Value, DataLayerError> {
+    let input = s.billing_input_tokens.unwrap_or_default().max(0);
+    let output = s.billing_output_tokens.unwrap_or_default().max(0);
+    let creation = s.billing_cache_creation_tokens.unwrap_or_default().max(0);
+    let read = s.billing_cache_read_tokens.unwrap_or_default().max(0);
+    let effective = s.billing_effective_input_tokens.unwrap_or_default().max(0);
+    let context = if s.billing_effective_input_tokens.is_some() {
+        effective.saturating_add(creation).saturating_add(read)
+    } else {
+        s.billing_total_input_context
+            .unwrap_or_else(|| input.saturating_add(creation).saturating_add(read))
+            .max(0)
+    };
+    let total =
+        if s.billing_effective_input_tokens.is_some() || s.billing_total_input_context.is_some() {
+            context.checked_add(output)
+        } else {
+            usage
+                .total_tokens
+                .filter(|v| *v > 0)
+                .map(|v| i64::try_from(v).ok())
+                .unwrap_or_else(|| context.checked_add(output))
+        }
+        .ok_or_else(|| DataLayerError::InvalidInput("usage total token overflow".into()))?;
+    let updated = i64::try_from(usage.updated_at_unix_secs)
+        .map_err(|_| DataLayerError::InvalidInput("invalid updated_at_unix_secs".into()))?;
+    let mut event = serde_json::json!({
+        "request_id":usage.request_id,
+        "metadata":metadata,
+        "finalized_at_unix_secs":usage.finalized_at_unix_secs,
+        "is_stream": if usage.status=="streaming" {Some(true)} else {usage.is_stream},
+        "has_format_conversion":usage.has_format_conversion,
+        "user_id": usage.user_id,
+        "api_key_id": usage.api_key_id,
+        "provider_id": usage.provider_id,
+        "provider_name": usage.provider_name,
+        "provider_endpoint_id": usage.provider_endpoint_id,
+        "provider_api_key_id": usage.provider_api_key_id,
+        "model": usage.model,
+        "target_model": usage.target_model,
+        "request_type": usage.request_type,
+        "api_format": usage.api_format,
+        "api_family": usage.api_family,
+        "endpoint_kind": usage.endpoint_kind,
+        "endpoint_api_format": usage.endpoint_api_format,
+        "provider_api_family": usage.provider_api_family,
+        "provider_endpoint_kind": usage.provider_endpoint_kind,
+        "status": usage.status,
+        "status_code": usage.status_code,
+        "error_category": usage.error_category,
+        "error_message": usage.error_message,
+        "response_time_ms": usage.response_time_ms.map(to_i32).transpose()?,
+        "first_byte_time_ms": usage.first_byte_time_ms.map(to_i32).transpose()?,
+        "billing_status": usage.billing_status,
+    });
+    let billing = serde_json::json!({
+        "input_tokens": input,
+        "effective_input_tokens": effective,
+        "output_tokens": output,
+        "cache_creation_input_tokens": creation,
+        "cache_creation_input_tokens_5m": s.billing_cache_creation_5m_tokens.unwrap_or_default(),
+        "cache_creation_input_tokens_1h": s.billing_cache_creation_1h_tokens.unwrap_or_default(),
+        "cache_read_input_tokens": read,
+        "total_tokens": total,
+        "total_input_context": context,
+        "input_price_per_1m": s.input_price_per_1m,
+        "output_price_per_1m": s.output_price_per_1m,
+        "total_cost_usd": s.billing_total_cost_usd.unwrap_or_default(),
+        "actual_total_cost_usd": s.billing_actual_total_cost_usd.unwrap_or_default(),
+        "cache_creation_cost_usd": s.billing_cache_creation_cost_usd.unwrap_or_default(),
+        "cache_read_cost_usd": s.billing_cache_read_cost_usd.unwrap_or_default(),
+        "updated_at_unix_secs": updated,
+        "settlement_snapshot_schema_version": s.settlement_snapshot_schema_version,
+        "settlement_snapshot": s.settlement_snapshot,
+        "billing_dimensions": s.billing_dimensions,
+        "billing_snapshot_schema_version": s.billing_snapshot_schema_version,
+        "billing_snapshot_status": s.billing_snapshot_status,
+        "rate_multiplier": s.rate_multiplier,
+        "is_free_tier": s.is_free_tier,
+        "billing_pricing_source": s.billing_pricing_source,
+        "billing_rule_id": s.billing_rule_id,
+        "billing_rule_version": s.billing_rule_version,
+        "cache_creation_price_per_1m": s.cache_creation_price_per_1m,
+        "cache_read_price_per_1m": s.cache_read_price_per_1m,
+        "price_per_request": s.price_per_request,
+    });
+    if let (Value::Object(fields), Value::Object(prices)) = (&mut event, billing) {
+        fields.extend(prices);
     }
-    Ok(())
+    Ok(event)
+}
+
+enum UsageWriteMode {
+    Pending,
+    FirstByte { has_conversion: bool },
+    Merge { capture: bool, terminal: bool },
+}
+
+async fn write_usage_events(
+    tx: &mut sqlx::Transaction<'_, Postgres>,
+    events: Vec<Value>,
+    mode: UsageWriteMode,
+) -> Result<Vec<InsertedPendingUsage>, DataLayerError> {
+    let has_metadata = events.len() == 1 && !events[0]["metadata"].is_null();
+    let (sql, capture, first_byte, terminal) = match mode {
+        UsageWriteMode::Pending => (INSERT_PENDING_USAGE_SQL, true, false, false),
+        UsageWriteMode::FirstByte { has_conversion } => {
+            (UPSERT_FIRST_BYTE_SQL, has_conversion, true, false)
+        }
+        UsageWriteMode::Merge { capture, terminal } => (UPSERT_SQL, capture, false, terminal),
+    };
+    let data = serde_json::to_string(&events)
+        .map_err(|e| DataLayerError::UnexpectedValue(e.to_string()))?;
+    sqlx::query(sql)
+        .bind(data)
+        .bind(capture)
+        .bind(has_metadata)
+        .bind(first_byte)
+        .bind(terminal)
+        .fetch_all(&mut **tx)
+        .await
+        .map_postgres_err()?
+        .into_iter()
+        .map(|r| map_inserted_pending_usage(r, "usage event"))
+        .collect()
 }
 
 fn map_inserted_pending_usage(
@@ -12056,9 +11439,6 @@ async fn apply_api_key_last_used_delta_in_tx(
 
 // Build the usage read model from the split storage layout.
 //
-// Query projections already prefer the newer audit/snapshot owners and only fall back to
-// deprecated `public.usage` mirror columns for historical rows that predate the split schema.
-//
 // Some read paths intentionally project only the core usage fields. For the newer adjunct
 // audit/snapshot columns, treat a missing projection the same as SQL NULL so older callers and
 // partial rollouts do not fail the whole read.
@@ -12076,10 +11456,7 @@ where
     }
 }
 
-fn map_usage_row(
-    row: &sqlx::postgres::PgRow,
-    resolve_compressed_bodies: bool,
-) -> Result<StoredRequestUsageAudit, DataLayerError> {
+fn map_usage_row(row: &sqlx::postgres::PgRow) -> Result<StoredRequestUsageAudit, DataLayerError> {
     let mut usage = StoredRequestUsageAudit::new(
         row.try_get("id").map_postgres_err()?,
         row.try_get("request_id").map_postgres_err()?,
@@ -12175,44 +11552,14 @@ fn map_usage_row(
         .try_get::<Option<String>, _>("client_family")
         .map_postgres_err()?;
     usage.request_headers = row.try_get("request_headers").map_postgres_err()?;
-    let request_body = usage_json_column(
-        row,
-        "request_body",
-        "request_body_compressed",
-        resolve_compressed_bodies,
-    )?;
     usage.provider_request_headers = row.try_get("provider_request_headers").map_postgres_err()?;
-    let provider_request_body = usage_json_column(
-        row,
-        "provider_request_body",
-        "provider_request_body_compressed",
-        resolve_compressed_bodies,
-    )?;
     usage.response_headers = row.try_get("response_headers").map_postgres_err()?;
-    let response_body = usage_json_column(
-        row,
-        "response_body",
-        "response_body_compressed",
-        resolve_compressed_bodies,
-    )?;
     usage.client_response_headers = row.try_get("client_response_headers").map_postgres_err()?;
-    let client_response_body = usage_json_column(
-        row,
-        "client_response_body",
-        "client_response_body_compressed",
-        resolve_compressed_bodies,
-    )?;
     let mut request_metadata: Option<Value> = row.try_get("request_metadata").map_postgres_err()?;
     if let Some(Value::Object(timings)) = row_try_get_optional(row, "list_timings")? {
         let metadata = request_metadata.get_or_insert_with(|| Value::Object(Map::new()));
         if let Some(metadata) = metadata.as_object_mut() {
             metadata.extend(timings);
-        }
-    }
-    if let Some(snapshot) = row_try_get_optional::<Value>(row, "legacy_billing_snapshot")? {
-        let metadata = request_metadata.get_or_insert_with(|| Value::Object(Map::new()));
-        if let Some(metadata) = metadata.as_object_mut() {
-            metadata.insert("billing_snapshot".to_string(), snapshot);
         }
     }
     let http_audit_refs = UsageHttpAuditRefs {
@@ -12243,41 +11590,29 @@ fn map_usage_row(
     };
     let routing_snapshot = usage_routing_snapshot_from_row(row)?;
     let settlement_pricing_snapshot = usage_settlement_pricing_snapshot_from_row(row)?;
-    usage.request_body = request_body.value;
-    usage.provider_request_body = provider_request_body.value;
-    usage.response_body = response_body.value;
-    usage.client_response_body = client_response_body.value;
     let request_metadata_object = request_metadata.as_ref().and_then(Value::as_object);
     usage.request_body_ref = resolved_read_usage_body_ref(
-        None,
         request_metadata_object,
         &usage.request_id,
         UsageBodyField::RequestBody,
-        request_body.has_compressed_storage,
         http_audit_refs.request_body_ref.as_deref(),
     );
     usage.provider_request_body_ref = resolved_read_usage_body_ref(
-        None,
         request_metadata_object,
         &usage.request_id,
         UsageBodyField::ProviderRequestBody,
-        provider_request_body.has_compressed_storage,
         http_audit_refs.provider_request_body_ref.as_deref(),
     );
     usage.response_body_ref = resolved_read_usage_body_ref(
-        None,
         request_metadata_object,
         &usage.request_id,
         UsageBodyField::ResponseBody,
-        response_body.has_compressed_storage,
         http_audit_refs.response_body_ref.as_deref(),
     );
     usage.client_response_body_ref = resolved_read_usage_body_ref(
-        None,
         request_metadata_object,
         &usage.request_id,
         UsageBodyField::ClientResponseBody,
-        client_response_body.has_compressed_storage,
         http_audit_refs.client_response_body_ref.as_deref(),
     );
     usage.request_body_state = http_audit_states.request_body_state;
@@ -12300,43 +11635,6 @@ fn map_usage_row(
     Ok(usage)
 }
 
-fn shallow_usage_body_projection_sql(sql: &str) -> String {
-    let replacements = [
-        ("legacy.request_body,", "NULL::json AS request_body,"),
-        (
-            "legacy.request_body_compressed,",
-            "CASE WHEN legacy.request_body_compressed IS NULL THEN NULL ELSE ''::bytea END AS request_body_compressed,",
-        ),
-        (
-            "legacy.provider_request_body,",
-            "NULL::json AS provider_request_body,",
-        ),
-        (
-            "legacy.provider_request_body_compressed,",
-            "CASE WHEN legacy.provider_request_body_compressed IS NULL THEN NULL ELSE ''::bytea END AS provider_request_body_compressed,",
-        ),
-        ("legacy.response_body,", "NULL::json AS response_body,"),
-        (
-            "legacy.response_body_compressed,",
-            "CASE WHEN legacy.response_body_compressed IS NULL THEN NULL ELSE ''::bytea END AS response_body_compressed,",
-        ),
-        (
-            "legacy.client_response_body,",
-            "NULL::json AS client_response_body,",
-        ),
-        (
-            "legacy.client_response_body_compressed,",
-            "CASE WHEN legacy.client_response_body_compressed IS NULL THEN NULL ELSE ''::bytea END AS client_response_body_compressed,",
-        ),
-    ];
-
-    replacements
-        .into_iter()
-        .fold(sql.to_string(), |current, (from, to)| {
-            current.replace(from, to)
-        })
-}
-
 fn to_i32(value: u64) -> Result<i32, DataLayerError> {
     i32::try_from(value).map_err(|_| {
         DataLayerError::UnexpectedValue(format!("invalid usage integer value: {value}"))
@@ -12350,7 +11648,6 @@ fn to_u64(value: i32, field_name: &str) -> Result<u64, DataLayerError> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct UsageBodyStorage {
-    inline_json: Option<String>,
     detached_blob_bytes: Option<Vec<u8>>,
 }
 
@@ -12358,12 +11655,6 @@ impl UsageBodyStorage {
     fn has_detached_blob(&self) -> bool {
         self.detached_blob_bytes.is_some()
     }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-struct UsageBodyColumn {
-    value: Option<Value>,
-    has_compressed_storage: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -12456,7 +11747,6 @@ impl UsageRoutingSnapshot {
 
 #[derive(Debug, Clone, Default, PartialEq)]
 struct UsageSettlementPricingSnapshot {
-    billing_status: Option<String>,
     billing_snapshot_schema_version: Option<String>,
     billing_snapshot_status: Option<String>,
     settlement_snapshot_schema_version: Option<String>,
@@ -12488,8 +11778,7 @@ struct UsageSettlementPricingSnapshot {
 
 impl UsageSettlementPricingSnapshot {
     fn any_present(&self) -> bool {
-        self.billing_status.is_some()
-            || self.billing_snapshot_schema_version.is_some()
+        self.billing_snapshot_schema_version.is_some()
             || self.billing_snapshot_status.is_some()
             || self.settlement_snapshot_schema_version.is_some()
             || self.settlement_snapshot.is_some()
@@ -12535,7 +11824,6 @@ struct PreparedUsageUpsert {
     routing_snapshot: UsageRoutingSnapshot,
     settlement_pricing_snapshot: UsageSettlementPricingSnapshot,
     request_metadata_value: Option<Value>,
-    request_metadata_json: Option<String>,
     replace_client_request_body_facts: bool,
     replace_provider_request_body_facts: bool,
     clear_request_body: bool,
@@ -12647,24 +11935,12 @@ fn usage_capture_update_allowed(
 fn prepare_usage_body_storage(value: Option<&Value>) -> Result<UsageBodyStorage, DataLayerError> {
     let Some(value) = value else {
         return Ok(UsageBodyStorage {
-            inline_json: None,
             detached_blob_bytes: None,
         });
     };
     let bytes = serde_json::to_vec(value).map_err(|err| {
         DataLayerError::UnexpectedValue(format!("failed to serialize usage json: {err}"))
     })?;
-    if bytes.len() == MAX_INLINE_USAGE_BODY_BYTES {
-        return Ok(UsageBodyStorage {
-            inline_json: Some(String::from_utf8(bytes).map_err(|err| {
-                DataLayerError::UnexpectedValue(format!(
-                    "failed to encode inline usage body as utf-8: {err}"
-                ))
-            })?),
-            detached_blob_bytes: None,
-        });
-    }
-
     let mut encoder = GzEncoder::new(Vec::new(), Compression::new(6));
     encoder.write_all(&bytes).map_err(|err| {
         DataLayerError::UnexpectedValue(format!("failed to compress usage json: {err}"))
@@ -12673,7 +11949,6 @@ fn prepare_usage_body_storage(value: Option<&Value>) -> Result<UsageBodyStorage,
         DataLayerError::UnexpectedValue(format!("failed to finish usage json compression: {err}"))
     })?;
     Ok(UsageBodyStorage {
-        inline_json: None,
         detached_blob_bytes: Some(detached_blob_bytes),
     })
 }
@@ -12883,7 +12158,6 @@ fn prepare_usage_upsert_context(
         usage_routing_snapshot_from_usage(usage, request_metadata_value.as_ref());
     let settlement_pricing_snapshot =
         usage_settlement_pricing_snapshot_from_usage(usage, request_metadata_value.as_ref())?;
-    let request_metadata_json = json_bind_text(request_metadata_value.as_ref())?;
 
     Ok(PreparedUsageUpsert {
         request_headers_json,
@@ -12900,7 +12174,6 @@ fn prepare_usage_upsert_context(
         routing_snapshot,
         settlement_pricing_snapshot,
         request_metadata_value,
-        request_metadata_json,
         replace_client_request_body_facts,
         replace_provider_request_body_facts,
         clear_request_body,
@@ -12940,20 +12213,13 @@ fn usage_http_audit_body_refs(metadata: Option<&Value>) -> UsageHttpAuditRefs {
 }
 
 fn resolved_read_usage_body_ref(
-    explicit_ref: Option<&str>,
     metadata: Option<&serde_json::Map<String, Value>>,
     request_id: &str,
     field: UsageBodyField,
-    has_compressed_storage: bool,
     http_audit_ref: Option<&str>,
 ) -> Option<String> {
-    explicit_ref
+    http_audit_ref
         .and_then(|body_ref| canonical_usage_body_ref_for(body_ref, request_id, field))
-        .or_else(|| {
-            http_audit_ref
-                .and_then(|body_ref| canonical_usage_body_ref_for(body_ref, request_id, field))
-        })
-        .or_else(|| has_compressed_storage.then(|| usage_body_ref(request_id, field)))
         .or_else(|| metadata_usage_body_ref_value(metadata, request_id, field))
 }
 
@@ -13449,8 +12715,7 @@ fn usage_settlement_pricing_snapshot_from_usage(
                 api_family.as_str(),
             )
         });
-    let snapshot = UsageSettlementPricingSnapshot {
-        billing_status: Some(usage.billing_status.clone()),
+    Ok(UsageSettlementPricingSnapshot {
         billing_snapshot_schema_version: metadata_ref_value(
             object,
             "billing_snapshot_schema_version",
@@ -13507,47 +12772,6 @@ fn usage_settlement_pricing_snapshot_from_usage(
             .or_else(|| billing_snapshot_resolved_number(object, "cache_read_price_per_1m")),
         price_per_request: metadata_number_value(object, "price_per_request")
             .or_else(|| billing_snapshot_resolved_number(object, "price_per_request")),
-    };
-    Ok(if snapshot.any_present() {
-        snapshot
-    } else {
-        UsageSettlementPricingSnapshot::default()
-    })
-}
-
-// Decode deprecated inline/compressed body columns from `public.usage`.
-//
-// New writes keep these columns empty by forcing body storage through `usage_body_blobs` and
-// `usage_http_audits`; this helper exists only so older rows remain readable without backfill.
-fn usage_json_column(
-    row: &sqlx::postgres::PgRow,
-    inline_column: &str,
-    compressed_column: &str,
-    resolve_compressed: bool,
-) -> Result<UsageBodyColumn, DataLayerError> {
-    let inline = row
-        .try_get::<Option<Value>, _>(inline_column)
-        .map_postgres_err()?;
-    if inline.is_some() {
-        return Ok(UsageBodyColumn {
-            value: inline,
-            has_compressed_storage: false,
-        });
-    }
-    let compressed = row
-        .try_get::<Option<Vec<u8>>, _>(compressed_column)
-        .map_postgres_err()?;
-    let has_compressed_storage = compressed.is_some();
-    let value = if resolve_compressed {
-        compressed
-            .map(|bytes| inflate_usage_json_value(&bytes))
-            .transpose()?
-    } else {
-        None
-    };
-    Ok(UsageBodyColumn {
-        value,
-        has_compressed_storage,
     })
 }
 
@@ -13556,51 +12780,6 @@ fn inflate_usage_json_value(bytes: &[u8]) -> Result<Value, DataLayerError> {
     serde_json::from_slice(&json_bytes).map_err(|err| {
         DataLayerError::UnexpectedValue(format!("failed to parse decompressed usage json: {err}"))
     })
-}
-
-#[cfg(test)]
-fn attach_compressed_body_refs(
-    request_id: &str,
-    metadata: Option<Value>,
-    has_request_body_compressed: bool,
-    has_provider_request_body_compressed: bool,
-    has_response_body_compressed: bool,
-    has_client_response_body_compressed: bool,
-) -> Option<Value> {
-    let mut metadata = match metadata {
-        Some(Value::Object(object)) => object,
-        Some(value) => return Some(value),
-        None => Map::new(),
-    };
-    maybe_insert_usage_body_ref(
-        &mut metadata,
-        "request_body_ref",
-        request_id,
-        "request_body",
-        has_request_body_compressed,
-    );
-    maybe_insert_usage_body_ref(
-        &mut metadata,
-        "provider_request_body_ref",
-        request_id,
-        "provider_request_body",
-        has_provider_request_body_compressed,
-    );
-    maybe_insert_usage_body_ref(
-        &mut metadata,
-        "response_body_ref",
-        request_id,
-        "response_body",
-        has_response_body_compressed,
-    );
-    maybe_insert_usage_body_ref(
-        &mut metadata,
-        "client_response_body_ref",
-        request_id,
-        "client_response_body",
-        has_client_response_body_compressed,
-    );
-    (!metadata.is_empty()).then_some(Value::Object(metadata))
 }
 
 #[cfg(test)]
@@ -13724,7 +12903,6 @@ async fn sync_usage_body_blob_storage<'e, E>(
     executor: E,
     request_id: &str,
     field: UsageBodyField,
-    value: Option<&Value>,
     storage: &UsageBodyStorage,
     clear_existing: bool,
 ) -> Result<(), DataLayerError>
@@ -13744,12 +12922,6 @@ where
             .bind(request_id)
             .bind(field.as_storage_field())
             .bind(payload_gzip)
-            .execute(executor)
-            .await
-            .map_postgres_err()?;
-    } else if value.is_some() {
-        sqlx::query(DELETE_USAGE_BODY_BLOB_SQL)
-            .bind(&body_ref)
             .execute(executor)
             .await
             .map_postgres_err()?;
@@ -13841,77 +13013,6 @@ where
     Ok(())
 }
 
-async fn sync_usage_settlement_pricing_snapshot_storage<'e, E>(
-    executor: E,
-    request_id: &str,
-    snapshot: &UsageSettlementPricingSnapshot,
-    replace_existing: bool,
-) -> Result<(), DataLayerError>
-where
-    E: sqlx::Executor<'e, Database = Postgres>,
-{
-    if !snapshot.any_present() && !replace_existing {
-        return Ok(());
-    }
-
-    sqlx::query(UPSERT_USAGE_SETTLEMENT_PRICING_SNAPSHOT_SQL)
-        .bind(request_id)
-        .bind(snapshot.billing_status.as_deref().unwrap_or("pending"))
-        .bind(snapshot.billing_snapshot_schema_version.as_deref())
-        .bind(snapshot.billing_snapshot_status.as_deref())
-        .bind(snapshot.settlement_snapshot_schema_version.as_deref())
-        .bind(snapshot.settlement_snapshot.as_ref())
-        .bind(snapshot.billing_dimensions.as_ref())
-        .bind(snapshot.billing_input_tokens)
-        .bind(snapshot.billing_effective_input_tokens)
-        .bind(snapshot.billing_output_tokens)
-        .bind(snapshot.billing_cache_creation_tokens)
-        .bind(snapshot.billing_cache_creation_5m_tokens)
-        .bind(snapshot.billing_cache_creation_1h_tokens)
-        .bind(snapshot.billing_cache_read_tokens)
-        .bind(snapshot.billing_total_input_context)
-        .bind(snapshot.billing_cache_creation_cost_usd)
-        .bind(snapshot.billing_cache_read_cost_usd)
-        .bind(snapshot.billing_total_cost_usd)
-        .bind(snapshot.billing_actual_total_cost_usd)
-        .bind(snapshot.billing_pricing_source.as_deref())
-        .bind(snapshot.billing_rule_id.as_deref())
-        .bind(snapshot.billing_rule_version.as_deref())
-        .bind(snapshot.rate_multiplier)
-        .bind(snapshot.is_free_tier)
-        .bind(snapshot.input_price_per_1m)
-        .bind(snapshot.output_price_per_1m)
-        .bind(snapshot.cache_creation_price_per_1m)
-        .bind(snapshot.cache_read_price_per_1m)
-        .bind(snapshot.price_per_request)
-        .bind(replace_existing)
-        .execute(executor)
-        .await
-        .map_postgres_err()?;
-
-    Ok(())
-}
-
-#[cfg(test)]
-fn maybe_insert_usage_body_ref(
-    metadata: &mut Map<String, Value>,
-    key: &str,
-    request_id: &str,
-    field: &str,
-    should_insert: bool,
-) {
-    if !should_insert || metadata.contains_key(key) {
-        return;
-    }
-    metadata.insert(
-        key.to_string(),
-        Value::String(usage_body_ref(
-            request_id,
-            UsageBodyField::from_storage_field(field).expect("known usage body field"),
-        )),
-    );
-}
-
 fn maybe_insert_string_value(metadata: &mut Map<String, Value>, key: &str, value: Option<&str>) {
     let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
         return;
@@ -13975,7 +13076,6 @@ fn usage_settlement_pricing_snapshot_from_row(
     let resolved_prices: Option<Value> = row_try_get_optional(row, "settlement_resolved_prices")?;
     let resolved_prices = resolved_prices.as_ref().and_then(Value::as_object);
     Ok(UsageSettlementPricingSnapshot {
-        billing_status: None,
         billing_snapshot_schema_version: row_try_get_optional(
             row,
             "settlement_billing_snapshot_schema_version",
@@ -14111,19 +13211,6 @@ fn attach_usage_settlement_pricing_snapshot_metadata(
         snapshot.price_per_request,
     );
     (!metadata.is_empty()).then_some(Value::Object(metadata))
-}
-
-fn usage_body_sql_columns(field: UsageBodyField) -> (&'static str, &'static str) {
-    match field {
-        UsageBodyField::RequestBody => ("request_body", "request_body_compressed"),
-        UsageBodyField::ProviderRequestBody => {
-            ("provider_request_body", "provider_request_body_compressed")
-        }
-        UsageBodyField::ResponseBody => ("response_body", "response_body_compressed"),
-        UsageBodyField::ClientResponseBody => {
-            ("client_response_body", "client_response_body_compressed")
-        }
-    }
 }
 
 #[cfg(test)]

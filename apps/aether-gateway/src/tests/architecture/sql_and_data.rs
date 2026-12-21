@@ -205,7 +205,7 @@ fn system_driver_database_operations_are_partitioned() {
             for required in [
                 "pg_delete_table",
                 "pg_execute_if_table",
-                "pg_execute_batch_if_table",
+                "cleanup::purge_request_bodies_batch",
                 "pg_table_exists",
                 "purge_postgres_admin_system_data",
                 "purge_postgres_non_admin_users",
@@ -939,7 +939,7 @@ fn settlement_repositories_are_owned_by_contracts_and_driver_adapters() {
         for required in [
             format!("pub struct {repository}"),
             format!("impl SettlementWriteRepository for {repository}"),
-            "usage_settlement_snapshots".to_string(),
+            "usage_audit_payloads".to_string(),
             "sqlx::".to_string(),
         ] {
             assert!(
@@ -1448,14 +1448,61 @@ fn usage_repositories_are_owned_by_contracts_and_driver_adapters() {
             .is_empty(),
         "all PostgreSQL usage SQL fragments should be owned by the adapter crate"
     );
-    let storage = read_workspace_file("crates/aether-data/adapters/postgres/src/usage/storage.rs");
-    assert!(storage.contains("include_str!(\"queries/sync_usage_storage.sql\")"));
-    let sync_sql = read_workspace_file(
-        "crates/aether-data/adapters/postgres/src/usage/queries/sync_usage_storage.sql",
+    let retired = regex::Regex::new(
+        r#"(?i)\b(?:from|join|into|update|truncate|table|analyze)\s+(?:"?public"?\.)?(?:"(?:usage|usage_settlement_snapshots)"|usage|usage_settlement_snapshots)(?:\s|[,;()"]|$)"#,
+    ).unwrap();
+    for sample in [
+        "SELECT count(*) FROM usage)",
+        "JOIN public.usage u",
+        "UPDATE \"usage\" SET",
+        "FROM usage_settlement_snapshots",
+    ] {
+        assert!(retired.is_match(sample));
+    }
+    assert!(!retired.is_match("EXTRACT(EPOCH FROM \"usage\".created_at)"));
+    for path in workspace_files_with_extension(
+        "crates/aether-data/adapters/postgres/src/usage/queries",
+        "sql",
+    )
+    .into_iter()
+    .chain(
+        [
+            "crates/aether-testing/integration/src/bin/usage_counter_hotspot_baseline.rs",
+            "crates/aether-testing/integration/src/bin/usage_settlement_hotspot_baseline.rs",
+            "crates/aether-data/adapters/postgres/src/settlement.rs",
+            "crates/aether-data/adapters/postgres/src/usage/mod.rs",
+            "crates/aether-data/adapters/postgres/src/usage/cleanup.rs",
+            "crates/aether-data/runtime/src/backend/system/postgres.rs",
+            "crates/aether-data/runtime/src/backend/stats/postgres_daily/sql.rs",
+            "crates/aether-data/runtime/src/backend/wallet/postgres.rs",
+        ]
+        .map(std::path::PathBuf::from),
+    ) {
+        let sql = read_workspace_file(path.to_str().unwrap());
+        assert!(
+            !retired.is_match(&sql),
+            "retired usage SQL in {}: {:?}",
+            path.display(),
+            retired.find(&sql)
+        );
+    }
+    let maintenance = read_workspace_file("apps/aether-gateway/src/maintenance/runtime.rs");
+    let tables = maintenance
+        .split_once("const DB_MAINTENANCE_TABLES:")
+        .unwrap()
+        .1
+        .split(';')
+        .next()
+        .unwrap();
+    assert!(tables.contains("\"usage_facts\"") && tables.contains("\"usage_request_keys\""));
+    for name in ["usage", "usage_settlement_snapshots"] {
+        assert!(!tables.contains(&format!("\"{name}\"")));
+    }
+    let write = read_workspace_file(
+        "crates/aether-data/adapters/postgres/src/usage/queries/write_usage.sql",
     );
-    assert!(sync_sql.contains("FROM public.usage AS u"));
-    assert!(sync_sql.contains("LEFT JOIN public.usage_settlement_snapshots AS s"));
-    assert!(!sync_sql.contains("FROM public.usage_billing_facts"));
+    assert!(write.contains("JOIN public.usage_request_keys"));
+    assert!(write.contains("INSERT INTO public.usage_facts"));
 
     let bootstrap_indexes =
         read_workspace_file("crates/aether-data/runtime/schema/bootstrap/postgres/004_indexes.sql");
@@ -1484,7 +1531,7 @@ fn usage_stage_c_reads_use_partitioned_storage() {
         let sql = read_workspace_file(&format!(
             "crates/aether-data/adapters/postgres/src/usage/queries/{query}"
         ));
-        assert!(sql.contains("FROM public.usage_facts AS \"usage\""));
+        assert!(sql.contains("public.usage_facts AS \"usage\""));
         assert_eq!(
             sql.contains("public.usage_audit_payloads"),
             reads_audit_payloads

@@ -3,8 +3,8 @@ SELECT
   "usage".request_id,
   "usage".user_id,
   "usage".api_key_id,
-  COALESCE(u.username, legacy.username) AS username,
-  COALESCE(ak.name, legacy.api_key_name) AS api_key_name,
+  u.username AS username,
+  ak.name AS api_key_name,
   "usage".provider_name,
   "usage".model,
   "usage".target_model,
@@ -42,18 +42,10 @@ SELECT
   "usage".status,
   "usage".billing_status,
   "usage".client_family,
-  COALESCE(usage_http_audits.request_headers, legacy.request_headers) AS request_headers,
-  legacy.request_body,
-  legacy.request_body_compressed,
-  COALESCE(usage_http_audits.provider_request_headers, legacy.provider_request_headers) AS provider_request_headers,
-  legacy.provider_request_body,
-  legacy.provider_request_body_compressed,
-  COALESCE(usage_http_audits.response_headers, legacy.response_headers) AS response_headers,
-  legacy.response_body,
-  legacy.response_body_compressed,
-  COALESCE(usage_http_audits.client_response_headers, legacy.client_response_headers) AS client_response_headers,
-  legacy.client_response_body,
-  legacy.client_response_body_compressed,
+  usage_http_audits.request_headers AS request_headers,
+  usage_http_audits.provider_request_headers AS provider_request_headers,
+  usage_http_audits.response_headers AS response_headers,
+  usage_http_audits.client_response_headers AS client_response_headers,
   CASE
     WHEN jsonb_typeof(audit.request_metadata_ext) <> 'object' THEN audit.request_metadata_ext
     ELSE NULLIF(
@@ -73,7 +65,6 @@ SELECT
       '{}'::jsonb
     )
   END AS request_metadata,
-  legacy.request_metadata->'billing_snapshot' AS legacy_billing_snapshot,
   usage_http_audits.request_body_ref AS http_request_body_ref,
   usage_http_audits.provider_request_body_ref AS http_provider_request_body_ref,
   usage_http_audits.response_body_ref AS http_response_body_ref,
@@ -88,8 +79,8 @@ SELECT
   usage_routing_snapshots.local_execution_runtime_miss_reason AS routing_local_execution_runtime_miss_reason,
   audit.billing_snapshot_schema_version AS settlement_billing_snapshot_schema_version,
   audit.billing_snapshot_status AS settlement_billing_snapshot_status,
-  COALESCE(NULLIF(audit.rate_multiplier, 1), pricing.rate_multiplier,
-           CASE WHEN audit.settlement_snapshot IS NOT NULL THEN audit.rate_multiplier END)::double precision
+  CASE WHEN audit.rate_multiplier <> 1 OR audit.settlement_snapshot IS NOT NULL
+            OR audit.is_free_tier IS NOT NULL OR audit.price_per_request IS NOT NULL THEN audit.rate_multiplier END::double precision
     AS settlement_rate_multiplier,
   audit.is_free_tier AS settlement_is_free_tier,
   "usage".input_price_per_1m::double precision AS settlement_input_price_per_1m,
@@ -98,9 +89,9 @@ SELECT
   audit.settlement_snapshot,
   audit.settlement_snapshot->'resolved_variables' AS settlement_resolved_prices,
   audit.billing_dimensions AS settlement_billing_dimensions,
-  COALESCE(pricing.cache_creation_price_per_1m, legacy.cache_creation_price_per_1m)::double precision AS settlement_cache_creation_price_per_1m,
-  COALESCE(pricing.cache_read_price_per_1m, legacy.cache_read_price_per_1m)::double precision AS settlement_cache_read_price_per_1m,
-  COALESCE(pricing.price_per_request, legacy.price_per_request)::double precision AS settlement_price_per_request,
+  audit.cache_creation_price_per_1m::double precision AS settlement_cache_creation_price_per_1m,
+  audit.cache_read_price_per_1m::double precision AS settlement_cache_read_price_per_1m,
+  audit.price_per_request::double precision AS settlement_price_per_request,
   "usage".created_at,
   EXTRACT(EPOCH FROM "usage".created_at)::bigint AS created_at_unix_ms,
   COALESCE(
@@ -108,14 +99,11 @@ SELECT
     GREATEST(EXTRACT(EPOCH FROM "usage".finalized_at)::bigint, EXTRACT(EPOCH FROM "usage".created_at)::bigint)
   ) AS updated_at_unix_secs,
   EXTRACT(EPOCH FROM "usage".finalized_at)::bigint AS finalized_at_unix_secs
-FROM public.usage_facts AS "usage"
+FROM public.usage_request_keys AS k
+JOIN public.usage_facts AS "usage" USING (created_at,request_id,id)
 LEFT JOIN public.users AS u ON u.id = "usage".user_id
 LEFT JOIN public.api_keys AS ak ON ak.id = "usage".api_key_id
 LEFT JOIN usage_routing_snapshots ON usage_routing_snapshots.request_id = "usage".request_id
 LEFT JOIN public.usage_audit_payloads AS audit
   ON audit.created_at = "usage".created_at AND audit.request_id = "usage".request_id
 LEFT JOIN usage_http_audits ON usage_http_audits.request_id = "usage".request_id
--- Historical inline bodies, the original billing JSON and standalone prices
--- are still sourced by request ID from the rollback tables.
-LEFT JOIN public.usage AS legacy ON legacy.request_id = "usage".request_id
-LEFT JOIN public.usage_settlement_snapshots AS pricing ON pricing.request_id = "usage".request_id

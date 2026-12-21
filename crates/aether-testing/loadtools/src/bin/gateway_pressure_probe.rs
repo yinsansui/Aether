@@ -3849,7 +3849,7 @@ mod tests {
                     ("state", "active"),
                     ("wait_event_type", "Lock"),
                     ("wait_event", "transactionid"),
-                    ("query_prefix", "INSERT INTO usage"),
+                    ("query_prefix", "INSERT INTO public.usage_facts"),
                 ],
                 5,
             ),
@@ -3898,7 +3898,7 @@ mod tests {
         assert_eq!(window.postgres_activity_groups[0].state, "active");
         assert_eq!(
             window.postgres_activity_groups[0].query_prefix,
-            "INSERT INTO usage"
+            "INSERT INTO public.usage_facts"
         );
         assert_eq!(window.postgres_activity_groups[0].connections, 5);
         assert_eq!(window.postgres_activity_groups[0].max_query_age_ms, 44);

@@ -75,10 +75,16 @@ INSERT INTO users (id, username, email, email_verified, password_hash, role, is_
 VALUES ('rollup-test-user', 'rollup-test-user', 'rollup@example.invalid', TRUE, 'x', 'user', TRUE, now(), now()),
        ('rollup-daily-user', 'rollup-daily-user', 'daily@example.invalid', TRUE, 'x', 'user', TRUE, now(), now());
 
-INSERT INTO usage (id, request_id, user_id, provider_name, model, api_format, status, created_at,
-                   input_tokens, output_tokens, total_tokens, cache_read_input_tokens)
+SELECT public.ensure_usage_partition_for_timestamp('2026-11-25 00:30+00');
+INSERT INTO usage_facts (id, request_id, user_id, provider_name, model, api_format, status, created_at,
+        input_tokens,output_tokens,total_tokens,cache_read_input_tokens,created_at_unix_ms,updated_at_unix_secs,
+        billing_status,upstream_is_stream,is_stream,has_format_conversion,effective_input_tokens,
+        cache_creation_input_tokens,cache_creation_input_tokens_5m,cache_creation_input_tokens_1h,
+        total_input_context,total_cost_usd,actual_total_cost_usd,cache_creation_cost_usd,cache_read_cost_usd)
 SELECT request_id, request_id, 'rollup-test-user', provider_name, 'model', 'openai:responses', status,
-       created_at::timestamptz, input_tokens, output_tokens, 0, cache_reads
+        created_at::timestamptz,input_tokens,output_tokens,input_tokens+output_tokens,cache_reads,
+        (extract(epoch from created_at::timestamptz)*1000)::bigint,0,'pending',false,false,false,input_tokens-cache_reads,
+        0,0,0,input_tokens,0,0,0,0
 FROM (VALUES
     ('rollup-legacy', 'provider', 'completed', '2026-11-25 00:30+00', 10, 1, 0),
     ('rollup-openai', 'provider', 'completed', '2026-11-25 01:00+00', 1000, 200, 300),
@@ -157,9 +163,8 @@ UPDATE stats_hourly_user SET total_tokens = NULL WHERE hour_utc = '2026-11-25 00
 
     sqlx::raw_sql(
         r#"
-UPDATE usage SET status = 'completed' WHERE request_id = 'rollup-pending';
-INSERT INTO usage_settlement_snapshots (request_id, billing_status, billing_total_input_context, billing_output_tokens)
-VALUES ('rollup-late-settlement', 'settled', 50, 10);
+UPDATE usage_facts SET status = 'completed' WHERE request_id = 'rollup-pending';
+UPDATE usage_facts SET billing_status='settled',total_input_context=50,output_tokens=10,total_tokens=60 WHERE request_id='rollup-late-settlement';
 "#,
     )
     .execute(&pool)
@@ -185,7 +190,7 @@ VALUES ('rollup-late-settlement', 'settled', 50, 10);
 
     let mut writer = PgConnection::connect(&database_url).await.unwrap();
     let mut in_flight = writer.begin().await.unwrap();
-    sqlx::query("UPDATE usage SET output_tokens = 9 WHERE request_id = 'rollup-tail'")
+    sqlx::query("UPDATE usage_facts SET output_tokens = 9,total_tokens = input_tokens+9 WHERE request_id = 'rollup-tail'")
         .execute(&mut *in_flight)
         .await
         .unwrap();
@@ -226,7 +231,7 @@ VALUES ('rollup-late-settlement', 'settled', 50, 10);
     );
     tokio::time::timeout(
         Duration::from_secs(2),
-        sqlx::query("UPDATE usage SET output_tokens = 10 WHERE request_id = 'rollup-tail'")
+        sqlx::query("UPDATE usage_facts SET output_tokens = 10,total_tokens = input_tokens+10 WHERE request_id = 'rollup-tail'")
             .execute(&mut writer),
     )
     .await
@@ -236,9 +241,8 @@ VALUES ('rollup-late-settlement', 'settled', 50, 10);
 
     sqlx::raw_sql(
         r#"
-UPDATE usage SET status = 'pending' WHERE request_id = 'rollup-pending';
-INSERT INTO usage_settlement_snapshots (request_id, billing_status, billing_output_tokens)
-VALUES ('rollup-openai', 'settled', 200);
+UPDATE usage_facts SET status = 'pending' WHERE request_id = 'rollup-pending';
+UPDATE usage_facts SET billing_status='settled',output_tokens=200 WHERE request_id='rollup-openai';
 "#,
     )
     .execute(&pool)
@@ -249,19 +253,21 @@ VALUES ('rollup-openai', 'settled', 200);
         .unwrap();
 
     let mut purge = pool.begin().await.unwrap();
-    sqlx::query("DELETE FROM usage_settlement_snapshots")
+    sqlx::query("DELETE FROM usage_audit_payloads")
         .execute(&mut *purge)
         .await
         .unwrap();
     tokio::time::timeout(
         Duration::from_secs(2),
-        sqlx::query("UPDATE usage SET status = 'completed' WHERE request_id = 'rollup-pending'")
-            .execute(&mut writer),
+        sqlx::query(
+            "UPDATE usage_facts SET status = 'completed' WHERE request_id = 'rollup-pending'",
+        )
+        .execute(&mut writer),
     )
     .await
     .expect("purging snapshots must not lock the hourly row before deleting usage")
     .unwrap();
-    sqlx::query("DELETE FROM usage WHERE user_id = $1")
+    sqlx::query("DELETE FROM usage_facts WHERE user_id = $1")
         .bind(&user_ids[0])
         .execute(&mut *purge)
         .await
@@ -370,14 +376,21 @@ VALUES ('hb-user-1', 'hb-user-1', 'hb1@example.invalid', TRUE, 'x', 'user', TRUE
        ('hb-user-2', 'hb-user-2', 'hb2@example.invalid', TRUE, 'x', 'user', TRUE, now(), now())
 ON CONFLICT (id) DO NOTHING;
 
-INSERT INTO usage (id, request_id, user_id, provider_name, model, api_format, status, created_at,
-                   input_tokens, output_tokens, total_tokens, total_cost_usd, actual_total_cost_usd, response_time_ms)
-VALUES
+SELECT public.ensure_usage_partition_for_timestamp('2026-12-01 16:30+00');
+INSERT INTO usage_facts(id,request_id,user_id,provider_name,model,api_format,status,created_at,
+    input_tokens,output_tokens,total_tokens,total_cost_usd,actual_total_cost_usd,response_time_ms,
+    created_at_unix_ms,updated_at_unix_secs,billing_status,upstream_is_stream,is_stream,has_format_conversion,
+    effective_input_tokens,cache_creation_input_tokens,cache_creation_input_tokens_5m,cache_creation_input_tokens_1h,
+    cache_read_input_tokens,total_input_context,cache_creation_cost_usd,cache_read_cost_usd)
+SELECT id,req,uid,provider,model,api,status,ts::timestamptz,i,o,t,cost,actual,ms,
+    (extract(epoch from ts::timestamptz)*1000)::bigint,0,'pending',false,false,false,i,0,0,0,0,i,0,0
+FROM (VALUES
     ('hb-r1', 'hb-r1', 'hb-user-1', 'anthropic', 'claude-sonnet-4-6', 'anthropic:messages', 'completed', '2026-12-01 16:30+00', 100, 50, 150, 1.0, 0.8, 200),
     ('hb-r2', 'hb-r2', 'hb-user-2', 'anthropic', 'claude-sonnet-4-6', 'anthropic:messages', 'completed', '2026-12-02 15:30+00', 200, 100, 300, 2.0, 1.6, 400),
     ('hb-r3', 'hb-r3', 'hb-user-1', 'anthropic', 'claude-sonnet-4-6', 'anthropic:messages', 'completed', '2026-12-02 16:30+00', 300, 150, 450, 3.0, 2.4, 300),
     ('hb-r4', 'hb-r4', 'hb-user-1', 'anthropic', 'claude-sonnet-4-6', 'anthropic:messages', 'completed', '2026-12-02 17:15+00', 400, 200, 600, 4.0, 3.2, 500)
-ON CONFLICT (id) DO NOTHING;
+) v(id,req,uid,provider,model,api,status,ts,i,o,t,cost,actual,ms)
+ON CONFLICT(created_at,id) DO NOTHING;
 "#,
     )
     .execute(&pool)

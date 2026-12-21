@@ -68,19 +68,7 @@ const ADMIN_USAGE_CHILD_TABLES: &[&str] = &[
     "usage_body_blobs",
     "usage_http_audits",
     "usage_routing_snapshots",
-    "usage_settlement_snapshots",
     "user_model_usage_counts",
-];
-
-const USAGE_BODY_FIELD_COLUMNS: &[&str] = &[
-    "request_body",
-    "response_body",
-    "provider_request_body",
-    "client_response_body",
-    "request_body_compressed",
-    "response_body_compressed",
-    "provider_request_body_compressed",
-    "client_response_body_compressed",
 ];
 
 const ADMIN_USER_SCOPED_TABLES: &[&str] = &[

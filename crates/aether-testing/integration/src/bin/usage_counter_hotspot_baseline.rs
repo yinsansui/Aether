@@ -238,6 +238,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         std::fs::write(path, format!("{raw}\n"))?;
     }
+    if report.failed_requests != 0 || report.completed_requests != config.requests {
+        return Err("counter hotspot did not write every request".into());
+    }
     Ok(())
 }
 
@@ -518,7 +521,7 @@ fn usage_record(index: usize) -> UpsertUsageRecord {
         local_execution_runtime_miss_reason: None,
         request_metadata: None,
         finalized_at_unix_secs: None,
-        created_at_unix_ms: Some(now_ms),
+        created_at_unix_ms: Some(now_secs),
         updated_at_unix_secs: now_secs,
     }
 }
@@ -565,7 +568,7 @@ async fn read_counters(pool: &PgPool) -> Result<CounterReport, sqlx::Error> {
     let row = sqlx::query(
         r#"
 SELECT
-  (SELECT COUNT(*)::BIGINT FROM usage) AS usage_rows,
+  (SELECT COUNT(*)::BIGINT FROM public.usage_facts) AS usage_rows,
   (SELECT COUNT(*)::BIGINT FROM usage_counter_deltas WHERE processed_at IS NULL) AS outbox_pending_rows,
   (SELECT COUNT(*)::BIGINT FROM usage_counter_deltas WHERE processed_at IS NOT NULL) AS outbox_processed_rows,
   (SELECT COALESCE(total_requests, 0)::BIGINT FROM api_keys WHERE id = 'api-key-hotspot') AS api_key_total_requests,

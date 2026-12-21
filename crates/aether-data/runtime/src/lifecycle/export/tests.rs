@@ -790,15 +790,26 @@ async fn postgres_core_export_reads_migrated_database_rows_when_url_is_set() {
         .execute(&pool)
         .await
         .expect("wallet should seed");
-    sqlx::query(
-            "INSERT INTO \"usage\" (request_id, id, user_id, provider_name, model, status, billing_status, created_at_unix_ms, updated_at_unix_secs) VALUES ($1, $2, $3, 'Provider One', 'provider-model', 'completed', 'settled', 1, 2)",
-        )
-        .bind(&request_id)
-        .bind(&request_id)
-        .bind(&user_id)
-        .execute(&pool)
-        .await
-        .expect("usage should seed");
+    let mut tx = pool.begin().await.unwrap();
+    let legacy = super::ExportRow {
+        id: request_id.clone(),
+        payload: serde_json::json!({
+            "id":request_id,"request_id":request_id,"user_id":user_id,"provider_name":"Provider One",
+            "model":"provider-model","status":"completed","billing_status":"settled",
+            "request_metadata":{"client_ip":"127.0.0.1","private":"do not export"},
+            "created_at":"2001-01-01T12:00:00.123456Z","updated_at_unix_secs":2,
+        }),
+    };
+    super::postgres::import_usage(
+        &mut tx,
+        &legacy,
+        Some(serde_json::json!({"price_per_request":1.25})),
+        2,
+        &mut std::collections::BTreeMap::new(),
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
 
     let encoded = export_postgres_core_jsonl(&pool, 1_700_000_000)
         .await
@@ -843,7 +854,67 @@ async fn postgres_core_export_reads_migrated_database_rows_when_url_is_set() {
     assert!(import_plan
         .rows(ExportDomain::Usage)
         .iter()
-        .any(|row| row.id == request_id));
+        .any(|row| row.id == request_id && row.payload["__audit"]["price_per_request"] == 1.25));
+    let mut tx = pool.begin().await.unwrap();
+    let row = import_plan
+        .rows(ExportDomain::Usage)
+        .iter()
+        .find(|row| row.id == request_id)
+        .unwrap();
+    super::postgres::import_usage(
+        &mut tx,
+        row,
+        None,
+        3,
+        &mut std::collections::BTreeMap::new(),
+    )
+    .await
+    .unwrap();
+    let mut stale = row.clone();
+    stale.payload["billing_status"] = serde_json::json!("pending");
+    assert!(super::postgres::import_usage(
+        &mut tx,
+        &stale,
+        None,
+        3,
+        &mut std::collections::BTreeMap::new()
+    )
+    .await
+    .is_err());
+    stale.payload["id"] = serde_json::json!("different");
+    assert!(super::postgres::import_usage(
+        &mut tx,
+        &stale,
+        None,
+        3,
+        &mut std::collections::BTreeMap::new()
+    )
+    .await
+    .is_err());
+    tx.rollback().await.unwrap();
+
+    let billing =
+        super::postgres::export_postgres_jsonl(&pool, vec![ExportDomain::Billing], 1_700_000_000)
+            .await
+            .unwrap();
+    let billing_plan = build_import_plan(&billing).unwrap();
+    let bill = billing_plan
+        .rows(ExportDomain::Billing)
+        .iter()
+        .find(|row| row.id == format!("usage_audit_payloads:{request_id}"))
+        .unwrap();
+    assert!(bill.payload.get("client_ip").is_none());
+    assert!(bill.payload["__audit"]
+        .get("request_metadata_ext")
+        .is_none());
+    assert_eq!(bill.payload["__audit"]["price_per_request"], 1.25);
+    super::postgres::import_postgres_plan(&pool, &billing_plan)
+        .await
+        .unwrap();
+    let private: String = sqlx::query_scalar(
+        "SELECT request_metadata_ext->>'private' FROM public.usage_audit_payloads WHERE request_id=$1",
+    ).bind(&request_id).fetch_one(&pool).await.unwrap();
+    assert_eq!(private, "do not export");
 }
 
 fn unique_suffix() -> String {
@@ -855,4 +926,123 @@ fn unique_suffix() -> String {
         .as_nanos() as u64;
     let counter = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     format!("{:016x}", nanos ^ counter.rotate_left(17))
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated migrated PostgreSQL database in AETHER_TEST_POSTGRES_URL"]
+async fn live_stage_d_restore_checks_identity_cutover_and_domain_order() {
+    use super::{
+        postgres::{export_postgres_jsonl, import_postgres_plan},
+        DataImportPlan,
+    };
+    use ExportDomain::{Auxiliary, Billing, Usage};
+    let pool = sqlx::PgPool::connect(&std::env::var("AETHER_TEST_POSTGRES_URL").unwrap())
+        .await
+        .unwrap();
+    let mut plan = DataImportPlan {
+        manifest: DataExportManifest::new(1, Some(DatabaseDriver::Postgres), vec![Auxiliary]),
+        rows_by_domain: BTreeMap::new(),
+    };
+    let request = "restore";
+    let child = ExportRow {
+        id: r#"usage_http_audits:["restore"]"#.into(),
+        payload: json!({
+            "__table":"usage_http_audits","request_id":request,"body_capture_mode":"none",
+            "created_at":"2001-01-01T00:00:00Z","updated_at":"2001-01-01T00:00:00Z",
+            "__usage_id":"id","__usage_created_at":"2001-01-01T00:00:00Z"
+        }),
+    };
+    plan.rows_by_domain.insert(Auxiliary, vec![child.clone()]);
+    let state = "UPDATE usage_storage_migration_state SET status=$1 WHERE migration_key='stage_d'";
+    sqlx::query(state)
+        .bind("pending")
+        .execute(&pool)
+        .await
+        .unwrap();
+    for domain in [Usage, Billing, Auxiliary] {
+        assert!(export_postgres_jsonl(&pool, vec![domain], 1)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("cutover pending"));
+    }
+    assert!(import_postgres_plan(&pool, &plan)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("cutover pending"));
+    sqlx::query(state)
+        .bind("fresh")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(import_postgres_plan(&pool, &plan)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("orphan"));
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM usage_http_audits")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        0
+    );
+    let legacy = ExportRow {
+        id: request.into(),
+        payload: json!({"request_id":request,"id":"id",
+        "created_at":"2001-01-01T00:00:00Z","model":"model","provider_name":"provider",
+        "status":"completed","billing_status":"settled","actual_total_cost_usd":2}),
+    };
+    plan.manifest.format_version = 2;
+    plan.manifest.domains = vec![Usage];
+    plan.rows_by_domain.clear();
+    plan.rows_by_domain.insert(Usage, vec![legacy]);
+    assert!(import_postgres_plan(&pool, &plan)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("Usage and Billing together"));
+    plan.manifest.domains = vec![Auxiliary, Usage, Billing];
+    plan.rows_by_domain.insert(Auxiliary, vec![child.clone()]);
+    plan.rows_by_domain.insert(Billing,vec![ExportRow{id:"usage_settlement_snapshots:restore".into(),
+        payload:json!({"__table":"usage_settlement_snapshots","request_id":request,"wallet_id":"wallet",
+        "billing_status":"settled","billing_actual_total_cost_usd":2})}]);
+    assert_eq!(import_postgres_plan(&pool, &plan).await.unwrap(), 3);
+    assert_eq!(
+        sqlx::query_scalar::<_, String>(
+            "SELECT wallet_id FROM usage_facts WHERE request_id='restore'"
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap(),
+        "wallet"
+    );
+    let backup = export_postgres_jsonl(&pool, vec![Auxiliary], 1)
+        .await
+        .unwrap();
+    let mut restored = build_import_plan(&backup).unwrap();
+    restored
+        .rows_by_domain
+        .get_mut(&Auxiliary)
+        .unwrap()
+        .retain(|r| r.id == child.id);
+    assert_eq!(import_postgres_plan(&pool, &restored).await.unwrap(), 1);
+    let bad = &mut restored.rows_by_domain.get_mut(&Auxiliary).unwrap()[0].payload;
+    bad["__usage_id"] = json!("wrong");
+    bad["body_capture_mode"] = json!("full");
+    assert!(import_postgres_plan(&pool, &restored)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("conflicting"));
+    assert_eq!(
+        sqlx::query_scalar::<_, String>(
+            "SELECT body_capture_mode FROM usage_http_audits WHERE request_id='restore'"
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap(),
+        "none"
+    );
 }

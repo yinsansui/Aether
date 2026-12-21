@@ -1,10 +1,40 @@
 use super::*;
 
+// Keep a billing-only backup independent of request metadata, IPs and errors.
+// Use the same allowlist on restore to preserve the target's non-billing fields.
+const BILLING_FACT_FIELDS: &[&str] = &[
+    "billing_status",
+    "wallet_id",
+    "finalized_at",
+    "input_tokens",
+    "effective_input_tokens",
+    "output_tokens",
+    "cache_creation_input_tokens",
+    "cache_creation_input_tokens_5m",
+    "cache_creation_input_tokens_1h",
+    "cache_read_input_tokens",
+    "total_tokens",
+    "total_input_context",
+    "input_price_per_1m",
+    "output_price_per_1m",
+    "total_cost_usd",
+    "actual_total_cost_usd",
+    "cache_creation_cost_usd",
+    "cache_read_cost_usd",
+];
+
 pub async fn export_postgres_core_jsonl(
     pool: &crate::driver::postgres::PostgresPool,
     created_at_unix_secs: u64,
 ) -> Result<String, DataLayerError> {
     export_postgres_jsonl(pool, postgres_core_export_domains(), created_at_unix_secs).await
+}
+
+fn usage_child(name: &str) -> bool {
+    matches!(
+        name,
+        "usage_body_blobs" | "usage_http_audits" | "usage_routing_snapshots"
+    )
 }
 
 pub async fn export_postgres_jsonl(
@@ -17,6 +47,14 @@ pub async fn export_postgres_jsonl(
         .execute(&mut *tx)
         .await
         .map_sql_err()?;
+    if domains.iter().any(|d| {
+        matches!(
+            d,
+            ExportDomain::Usage | ExportDomain::Billing | ExportDomain::Auxiliary
+        )
+    }) {
+        crate::driver::postgres::ensure_usage_cutover_ready(&mut *tx).await?;
+    }
     let manifest = DataExportManifest::new(
         created_at_unix_secs,
         Some(DatabaseDriver::Postgres),
@@ -24,6 +62,7 @@ pub async fn export_postgres_jsonl(
     );
     let mut records = vec![DataExportRecord::manifest(manifest)];
 
+    let billing_only = !domains.contains(&ExportDomain::Usage);
     for domain in domains {
         if domain == ExportDomain::Auxiliary {
             export_postgres_auxiliary_records(&mut tx, &mut records).await?;
@@ -31,6 +70,26 @@ pub async fn export_postgres_jsonl(
         }
         if domain == ExportDomain::Billing {
             export_postgres_billing_records(&mut tx, &mut records).await?;
+            if billing_only {
+                let fields = BILLING_FACT_FIELDS.join(", f.");
+                let sql = format!(
+                    "SELECT f.request_id, to_jsonb(b) || jsonb_build_object(
+                         '__table','usage_audit_payloads','__audit',to_jsonb(a) - 'request_metadata_ext'
+                     ) AS payload
+                     FROM public.usage_facts f JOIN public.usage_audit_payloads a USING(created_at,request_id)
+                     CROSS JOIN LATERAL (SELECT f.id, f.request_id, f.created_at, f.{fields}) b
+                     ORDER BY f.request_id"
+                );
+                let rows = sqlx::query(&sql).fetch_all(&mut *tx).await.map_sql_err()?;
+                for row in rows {
+                    let id: String = row.try_get("request_id").map_sql_err()?;
+                    records.push(DataExportRecord::row(
+                        domain,
+                        format!("usage_audit_payloads:{id}"),
+                        row.try_get("payload").map_sql_err()?,
+                    ));
+                }
+            }
             continue;
         }
         if domain == ExportDomain::Wallets {
@@ -40,9 +99,13 @@ pub async fn export_postgres_jsonl(
         let (table_name, id_column) = postgres_domain_table(domain)?;
         let export_id_sql = postgres_export_id_sql(domain, id_column);
         let order_by = export_order_by(domain, id_column);
-        let sql = format!(
-            "SELECT {export_id_sql} AS export_id, to_jsonb(t) AS payload FROM {table_name} AS t ORDER BY {order_by}"
-        );
+        let sql = if domain == ExportDomain::Usage {
+            "SELECT f.request_id::text AS export_id, to_jsonb(f) || jsonb_build_object('__audit',to_jsonb(a)) AS payload
+             FROM public.usage_facts f LEFT JOIN public.usage_audit_payloads a USING(created_at,request_id)
+             ORDER BY f.request_id".to_owned()
+        } else {
+            format!("SELECT {export_id_sql} AS export_id, to_jsonb(t) AS payload FROM {table_name} AS t ORDER BY {order_by}")
+        };
         let rows = sqlx::query(&sql).fetch_all(&mut *tx).await.map_sql_err()?;
         for row in rows {
             let id = row.try_get::<String, _>("export_id").map_sql_err()?;
@@ -85,10 +148,88 @@ async fn import_postgres_plan_with_options(
 ) -> Result<usize, DataLayerError> {
     let identity_scope = IdentityImportScope::from_plan(plan)?;
     let mut tx = pool.begin().await.map_sql_err()?;
+    let mut children = Vec::new();
+    for row in plan.rows(ExportDomain::Auxiliary) {
+        let name = row.payload["__table"].as_str().unwrap_or_default();
+        if usage_child(name) {
+            let request = row.payload["request_id"]
+                .as_str()
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| {
+                    DataLayerError::InvalidInput("missing auxiliary request_id".into())
+                })?;
+            if auxiliary_row_id(auxiliary_table(name)?, &row.payload)? != row.id {
+                return Err(DataLayerError::InvalidInput(
+                    "conflicting auxiliary row identity".into(),
+                ));
+            }
+            children.push(
+                serde_json::json!({"request_id":request, "id":row.payload["__usage_id"],
+                "created_at":row.payload["__usage_created_at"]}),
+            );
+        }
+    }
+    if plan.imports_domain(ExportDomain::Usage)
+        || plan.imports_domain(ExportDomain::Billing)
+        || !children.is_empty()
+    {
+        crate::driver::postgres::ensure_usage_cutover_ready(&mut *tx).await?;
+    }
     let identity_state = capture_postgres_identity_import_state(&mut tx, &identity_scope).await?;
     let mut imported = 0usize;
     let mut column_cache = BTreeMap::<String, PostgresImportColumns>::new();
+    // Legacy settlement records may appear before or after their usage domain.
+    let mut old_billing = BTreeMap::new();
+    let mut audit_only = Vec::new();
+    for row in plan.rows(ExportDomain::Billing) {
+        let (name, payload) = billing_payload_table(row)?;
+        if name == "usage_audit_payloads" {
+            let id = payload["request_id"]
+                .as_str()
+                .ok_or_else(|| DataLayerError::InvalidInput("missing audit request_id".into()))?
+                .to_owned();
+            audit_only.push(ExportRow { id, payload });
+        } else if name == "usage_settlement_snapshots" {
+            let key = payload["request_id"]
+                .as_str()
+                .ok_or_else(|| DataLayerError::InvalidInput("missing billing request_id".into()))?
+                .to_owned();
+            if old_billing.insert(key, payload).is_some() {
+                return Err(DataLayerError::InvalidInput(
+                    "duplicate billing request".into(),
+                ));
+            }
+        }
+    }
+    if !plan.rows(ExportDomain::Usage).is_empty()
+        || !old_billing.is_empty()
+        || !audit_only.is_empty()
+        || !children.is_empty()
+    {
+        // Restore is exclusive. Do not interleave conflicting row order with live writers.
+        sqlx::query(
+            "LOCK TABLE public.usage_request_keys,public.usage_facts IN EXCLUSIVE MODE NOWAIT",
+        )
+        .execute(&mut *tx)
+        .await
+        .map_sql_err()?;
+    }
     for domain in &plan.manifest.domains {
+        if *domain == ExportDomain::Usage {
+            for row in plan.rows(*domain) {
+                let snapshot = old_billing.remove(&row.id);
+                import_usage(
+                    &mut tx,
+                    row,
+                    snapshot,
+                    plan.manifest.format_version,
+                    &mut column_cache,
+                )
+                .await?;
+                imported += 1;
+            }
+            continue;
+        }
         if *domain == ExportDomain::Auxiliary {
             for row in plan.rows(*domain) {
                 import_postgres_auxiliary_row(&mut tx, row, &mut column_cache, options).await?;
@@ -98,7 +239,12 @@ async fn import_postgres_plan_with_options(
         }
         if *domain == ExportDomain::Billing {
             for row in plan.rows(*domain) {
-                import_postgres_billing_row(&mut tx, row, &mut column_cache).await?;
+                if !matches!(
+                    billing_payload_table(row)?.0.as_str(),
+                    "usage_settlement_snapshots" | "usage_audit_payloads"
+                ) {
+                    import_postgres_billing_row(&mut tx, row, &mut column_cache).await?;
+                }
                 imported = imported.saturating_add(1);
             }
             continue;
@@ -130,6 +276,82 @@ async fn import_postgres_plan_with_options(
             )
             .await?;
             imported = imported.saturating_add(1);
+        }
+    }
+    for row in audit_only {
+        let mut payload: Value = sqlx::query_scalar(
+            "SELECT to_jsonb(f) || jsonb_build_object('__audit',to_jsonb(a))
+             FROM public.usage_request_keys k JOIN public.usage_facts f USING(created_at,request_id,id)
+             LEFT JOIN public.usage_audit_payloads a USING(created_at,request_id)
+             WHERE k.request_id=$1 AND k.id=$2 AND k.created_at=$3::text::timestamptz",
+        )
+        .bind(&row.id)
+        .bind(row.payload["id"].as_str())
+        .bind(row.payload["created_at"].as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_sql_err()?
+        .ok_or_else(|| DataLayerError::InvalidInput(
+            "billing import requires a matching usage request".into(),
+        ))?;
+        for &field in BILLING_FACT_FIELDS {
+            if let Some(value) = row.payload.get(field) {
+                payload[field] = value.clone();
+            }
+        }
+        let mut audit = row.payload["__audit"].clone();
+        if !audit.is_object()
+            || audit["request_id"] != row.payload["request_id"]
+            || audit["created_at"] != row.payload["created_at"]
+        {
+            return Err(DataLayerError::InvalidInput(
+                "conflicting billing audit".into(),
+            ));
+        }
+        audit["created_at"] = payload["created_at"].clone();
+        audit["request_metadata_ext"] = payload["__audit"]["request_metadata_ext"].clone();
+        payload["__audit"] = audit;
+        import_usage(
+            &mut tx,
+            &ExportRow {
+                id: row.id,
+                payload,
+            },
+            None,
+            3,
+            &mut column_cache,
+        )
+        .await?;
+    }
+    for (id, snapshot) in old_billing {
+        let payload:Value=sqlx::query_scalar("SELECT to_jsonb(f) || COALESCE(to_jsonb(a),'{}'::jsonb) || jsonb_build_object('id',f.id,'request_metadata',a.request_metadata_ext)
+                FROM public.usage_request_keys k JOIN public.usage_facts f USING (created_at,request_id,id)
+                LEFT JOIN public.usage_audit_payloads a USING(created_at,request_id) WHERE k.request_id=$1")
+            .bind(&id).fetch_one(&mut *tx).await.map_sql_err()?;
+        import_usage(
+            &mut tx,
+            &ExportRow { id, payload },
+            Some(snapshot),
+            2,
+            &mut column_cache,
+        )
+        .await?;
+    }
+    // Domain order is arbitrary. Check imported side rows only after all usage rows exist.
+    for batch in children.chunks(1000) {
+        let invalid: bool=sqlx::query_scalar(
+            "SELECT EXISTS (
+                SELECT FROM jsonb_to_recordset($1::jsonb) b(request_id text,id text,created_at timestamptz)
+                LEFT JOIN public.usage_request_keys k ON k.request_id=b.request_id
+                LEFT JOIN public.usage_facts f ON (f.id,f.created_at,f.request_id)=(k.id,k.created_at,k.request_id)
+                WHERE f.id IS NULL OR (b.id IS NOT NULL AND b.id<>k.id)
+                    OR (b.created_at IS NOT NULL AND b.created_at<>k.created_at))")
+            .bind(sqlx::types::Json(batch)).fetch_one(&mut *tx).await.map_sql_err()?;
+        if invalid {
+            return Err(DataLayerError::InvalidInput(
+                "orphan or conflicting usage child. Restore the matching Usage domain together"
+                    .into(),
+            ));
         }
     }
     enforce_postgres_identity_import_invariants(&mut tx, &identity_scope, identity_state).await?;
@@ -402,7 +624,7 @@ fn postgres_domain_table(
             "postgres wallet export uses multiple tables and must be handled as a domain"
                 .to_string(),
         )),
-        ExportDomain::Usage => Ok(("public.usage", "request_id")),
+        ExportDomain::Usage => Ok(("public.usage_facts", "request_id")),
         ExportDomain::Billing => Err(DataLayerError::InvalidInput(
             "postgres billing export uses multiple tables and must be handled as a domain"
                 .to_string(),
@@ -426,12 +648,16 @@ async fn export_postgres_auxiliary_records(
             .map(|column| postgres_quote_identifier(column).map(|column| format!("{column} ASC")))
             .collect::<Result<Vec<_>, _>>()?
             .join(", ");
-        let rows = sqlx::query(&format!(
-            "SELECT to_jsonb(t) AS payload FROM public.{table_sql} AS t ORDER BY {order_sql}"
-        ))
-        .fetch_all(&mut **tx)
-        .await
-        .map_sql_err()?;
+        let sql = if usage_child(table.name) {
+            format!("SELECT to_jsonb(t) || jsonb_build_object('__usage_id',k.id,'__usage_created_at',k.created_at) AS payload
+                     FROM public.{table_sql} t LEFT JOIN public.usage_request_keys k USING(request_id)
+                     ORDER BY {order_sql}")
+        } else {
+            format!(
+                "SELECT to_jsonb(t) AS payload FROM public.{table_sql} AS t ORDER BY {order_sql}"
+            )
+        };
+        let rows = sqlx::query(&sql).fetch_all(&mut **tx).await.map_sql_err()?;
         for row in rows {
             let mut payload = row.try_get::<Value, _>("payload").map_sql_err()?;
             if let (Some(column), Some(object)) = (
@@ -560,11 +786,6 @@ async fn export_postgres_billing_records(
     for (table_name, export_table, id_column) in [
         ("public.billing_rules", "billing_rules", "id"),
         ("public.dimension_collectors", "dimension_collectors", "id"),
-        (
-            "public.usage_settlement_snapshots",
-            "usage_settlement_snapshots",
-            "request_id",
-        ),
     ] {
         let sql = format!(
             "SELECT {id_column}::text AS export_id, to_jsonb(t) || jsonb_build_object('__table', '{export_table}') AS payload FROM {table_name} AS t ORDER BY {id_column} ASC"
@@ -901,6 +1122,29 @@ async fn import_postgres_auxiliary_row(
 ) -> Result<(), DataLayerError> {
     let (table_name, mut payload) = domain_payload_table(row, "auxiliary", None)?;
     let table = auxiliary_table(&table_name)?;
+    if usage_child(table.name) {
+        if let Some(object) = payload.as_object_mut() {
+            object.remove("__usage_id");
+            object.remove("__usage_created_at");
+        }
+        if table.name == "usage_body_blobs" {
+            let conflict: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT FROM public.usage_body_blobs
+                WHERE body_ref=$1 AND (request_id,body_field) IS DISTINCT FROM ($2,$3))",
+            )
+            .bind(payload["body_ref"].as_str())
+            .bind(payload["request_id"].as_str())
+            .bind(payload["body_field"].as_str())
+            .fetch_one(&mut **tx)
+            .await
+            .map_sql_err()?;
+            if conflict {
+                return Err(DataLayerError::InvalidInput(
+                    "conflicting usage blob owner".into(),
+                ));
+            }
+        }
+    }
     if let (Some(column), Some(object)) = (
         local_hourly_user_totals_column(table.name),
         payload.as_object_mut(),
@@ -931,7 +1175,6 @@ fn postgres_billing_table_name(
     match table_name {
         "billing_rules" => Ok(("public.billing_rules", "id")),
         "dimension_collectors" => Ok(("public.dimension_collectors", "id")),
-        "usage_settlement_snapshots" => Ok(("public.usage_settlement_snapshots", "request_id")),
         other => Err(DataLayerError::InvalidInput(format!(
             "unsupported postgres billing export table '{other}'"
         ))),
@@ -992,16 +1235,126 @@ fn postgres_wallet_table_name(
         })
 }
 
-#[cfg(test)]
-mod billing_table_tests {
-    use super::postgres_billing_table_name;
-
-    #[test]
-    fn settlement_snapshot_import_uses_request_id_conflict_key() {
-        assert_eq!(
-            postgres_billing_table_name("usage_settlement_snapshots")
-                .expect("settlement snapshot table should be supported"),
-            ("public.usage_settlement_snapshots", "request_id")
-        );
+pub(super) async fn import_usage(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    row: &ExportRow,
+    snapshot: Option<Value>,
+    version: u32,
+    cache: &mut BTreeMap<String, PostgresImportColumns>,
+) -> Result<(), DataLayerError> {
+    let mut fact = row.payload.clone();
+    if fact["request_id"].as_str() != Some(row.id.as_str()) {
+        return Err(DataLayerError::InvalidInput(
+            "usage request_id mismatch".into(),
+        ));
     }
+    if version < 3 {
+        if snapshot.is_none() && fact["billing_status"] == "settled" && fact["wallet_id"].is_null()
+        {
+            return Err(DataLayerError::InvalidInput(
+                "Restore legacy settled Usage and Billing together in one import before restoring any rows".into()));
+        }
+        if [
+            "request_headers",
+            "response_headers",
+            "provider_request_headers",
+            "client_response_headers",
+        ]
+        .iter()
+        .any(|name| !fact[*name].is_null())
+        {
+            return Err(DataLayerError::InvalidInput(
+                "legacy inline headers require conversion before usage import".into(),
+            ));
+        }
+        if USAGE_REQUEST_BODY_DETAIL_COLUMNS
+            .iter()
+            .any(|column| !fact[*column].is_null())
+        {
+            return Err(DataLayerError::InvalidInput(
+                "strip legacy inline bodies before usage import".into(),
+            ));
+        }
+        if fact["created_at"].is_null() {
+            fact["created_at"] = fact["created_at_unix_ms"].clone();
+        }
+        let mut billing = snapshot.unwrap_or_else(|| serde_json::json!({}));
+        for field in ["created_at", "finalized_at"] {
+            fact[field] = normalize_postgres_timestamp_value("usage", field, &fact[field])?;
+        }
+        billing["finalized_at"] =
+            normalize_postgres_timestamp_value("usage", "finalized_at", &billing["finalized_at"])?;
+        fact = sqlx::query_scalar(include_str!("import_legacy_usage.sql"))
+            .bind(&fact)
+            .bind(billing)
+            .fetch_one(&mut **tx)
+            .await
+            .map_sql_err()?;
+    }
+    let mut audit = fact
+        .as_object_mut()
+        .and_then(|m| m.remove("__audit"))
+        .unwrap_or(Value::Null);
+    let created = fact["created_at"]
+        .as_str()
+        .ok_or_else(|| DataLayerError::InvalidInput("missing created_at".into()))?;
+    let id = fact["id"]
+        .as_str()
+        .ok_or_else(|| DataLayerError::InvalidInput("missing usage id".into()))?;
+    let key=sqlx::query("INSERT INTO public.usage_request_keys AS k(request_id,id,created_at) VALUES($1,$2,$3::text::timestamptz)
+        ON CONFLICT(request_id) DO UPDATE SET id=excluded.id WHERE k.id=excluded.id AND k.created_at=excluded.created_at")
+        .bind(&row.id).bind(id).bind(created).execute(&mut **tx).await.map_sql_err()?;
+    if key.rows_affected() != 1 {
+        return Err(DataLayerError::InvalidInput(
+            "conflicting usage identity".into(),
+        ));
+    }
+    // Restoring stale pre-settlement data must not make an already charged
+    // request eligible for a second debit.
+    let conflict:bool=sqlx::query_scalar("SELECT EXISTS (SELECT FROM public.usage_facts
+        WHERE request_id=$1 AND created_at=$2::text::timestamptz
+          AND billing_status IN ('settled','void','insufficient_quota')
+          AND ROW(billing_status,wallet_id,actual_total_cost_usd) IS DISTINCT FROM
+              ROW($3::jsonb->>'billing_status',$3::jsonb->>'wallet_id',($3::jsonb->>'actual_total_cost_usd')::numeric))")
+        .bind(&row.id).bind(created).bind(&fact).fetch_one(&mut **tx).await.map_sql_err()?;
+    if conflict {
+        return Err(DataLayerError::InvalidInput(
+            "cannot replace finalized usage billing".into(),
+        ));
+    }
+    sqlx::query("SELECT public.ensure_usage_partition_for_timestamp($1::text::timestamptz)")
+        .bind(created)
+        .execute(&mut **tx)
+        .await
+        .map_sql_err()?;
+    if !audit.is_null()
+        && (audit["request_id"] != fact["request_id"] || audit["created_at"] != fact["created_at"])
+    {
+        return Err(DataLayerError::InvalidInput(
+            "conflicting usage audit".into(),
+        ));
+    }
+    if audit.is_null() {
+        audit = serde_json::json!({"request_id":row.id,"created_at":created,"updated_at":created});
+    }
+    for (table, payload) in [
+        ("public.usage_facts", fact),
+        ("public.usage_audit_payloads", audit),
+    ] {
+        let columns = postgres_import_columns_cached(tx, cache, table).await?;
+        import_postgres_row(
+            tx,
+            table,
+            &["created_at", "request_id"],
+            ExportDomain::Usage,
+            &ExportRow {
+                id: row.id.clone(),
+                payload,
+            },
+            &columns,
+            DataImportOptions::default(),
+        )
+        .await?;
+    }
+    Ok(())
 }

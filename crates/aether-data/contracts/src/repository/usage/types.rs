@@ -247,18 +247,14 @@ pub fn extract_provider_cache_ttl_minutes_from_metadata(value: Option<&Value>) -
 /// Joined usage read model assembled from the accounting row plus the newer audit/snapshot
 /// satellite tables.
 ///
-/// The canonical owners are split across `public.usage`, `public.usage_http_audits`,
-/// `public.usage_body_blobs`, `public.usage_routing_snapshots`, and
-/// `public.usage_settlement_snapshots`. Fallback reads from deprecated `public.usage.*` mirror
-/// columns still exist for historical rows, but those columns are compatibility-only.
+/// Facts own accounting, audit payloads own pricing, and HTTP and routing stores own capture data.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct StoredRequestUsageAudit {
     pub id: String,
     pub request_id: String,
     pub user_id: Option<String>,
     pub api_key_id: Option<String>,
-    // Legacy display-cache mirrors from `public.usage`. New writes intentionally avoid treating
-    // them as authoritative fields.
+    // Display names are resolved from the current identity records.
     pub username: Option<String>,
     pub api_key_name: Option<String>,
     pub provider_name: String,
@@ -301,12 +297,8 @@ pub struct StoredRequestUsageAudit {
     pub response_time_ms: Option<u64>,
     pub first_byte_time_ms: Option<u64>,
     pub status: String,
-    // Settlement state prefers `public.usage_settlement_snapshots` and only falls back to the
-    // deprecated `public.usage.billing_status` mirror for older rows.
     pub billing_status: String,
-    // HTTP capture read model. Canonical owners are `public.usage_http_audits` plus
-    // `public.usage_body_blobs`; deprecated `public.usage.*headers/*body*` columns are historical
-    // fallback only.
+    // HTTP capture is resolved through usage_http_audits and usage_body_blobs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_headers: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2012,15 +2004,13 @@ pub trait UsageReadRepository: Send + Sync {
 /// Repository write model for a single usage aggregate.
 ///
 /// Request/response headers and bodies here are capture inputs that the repository persists into
-/// the dedicated HTTP audit/body stores. Deprecated mirror columns on `public.usage` remain in the
-/// schema for compatibility only and are not the intended long-term destination for new writes.
+/// the dedicated HTTP audit and body stores.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct UpsertUsageRecord {
     pub request_id: String,
     pub user_id: Option<String>,
     pub api_key_id: Option<String>,
-    // Legacy display-cache mirrors on `public.usage`. Repository write paths strip these so new
-    // values do not keep populating the deprecated columns.
+    // Display names are stripped before persistence.
     pub username: Option<String>,
     pub api_key_name: Option<String>,
     pub provider_name: String,
@@ -2056,11 +2046,8 @@ pub struct UpsertUsageRecord {
     pub response_time_ms: Option<u64>,
     pub first_byte_time_ms: Option<u64>,
     pub status: String,
-    // Settlement state is also projected into `public.usage_settlement_snapshots`; the base usage
-    // row mirror exists for compatibility and indexing until a later schema cleanup.
     pub billing_status: String,
-    // HTTP capture payload. Canonical persistence goes through `usage_http_audits` and
-    // `usage_body_blobs`; any remaining `public.usage` body/header columns are compatibility-only.
+    // HTTP capture uses usage_http_audits and usage_body_blobs.
     pub request_headers: Option<Value>,
     pub request_body: Option<Value>,
     pub request_body_ref: Option<String>,
