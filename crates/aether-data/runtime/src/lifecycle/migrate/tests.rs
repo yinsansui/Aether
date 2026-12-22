@@ -3126,7 +3126,8 @@ async fn live_stage_d_upgrade_cutover_and_retire() {
         UPDATE public.usage SET wallet_balance_before=5,wallet_balance_after=4,rate_multiplier=0.75 WHERE request_id='missing';
         INSERT INTO public.usage_settlement_snapshots(request_id,billing_status,price_per_request,
             cache_creation_price_per_1m,cache_read_price_per_1m,settlement_snapshot)
-        VALUES ('v4','pending',0,2,3,'{"schema_version":"4.0","resolved_variables":{"cache_creation_price_per_1m":2,"cache_read_price_per_1m":3.0,"price_per_request":0}}')"#)
+        VALUES ('v4','pending',0,0.08333333,0.00666667,'{"schema_version":"4.0","resolved_variables":{
+            "cache_creation_price_per_1m":0.08333333333333333,"cache_read_price_per_1m":0.006666666666666667,"price_per_request":0}}')"#)
         .execute(&pool).await.unwrap();
     project_legacy_usage_fixtures(&pool).await;
     prepare_and_apply_clean_postgres_database(&pool).await;
@@ -3229,6 +3230,33 @@ async fn live_stage_d_upgrade_cutover_and_retire() {
     );
     assert_eq!(checks.len(), 11);
     assert!(checks.values().all(|v| *v == 0), "{checks:?}");
+    // A quoted price must fail verification until cutover supplies the numeric column.
+    query(
+        r#"UPDATE public.usage_audit_payloads SET settlement_snapshot=jsonb_set(
+        settlement_snapshot,'{resolved_variables,cache_creation_price_per_1m}','"0.08333333"')
+        WHERE request_id='v4'"#,
+    )
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+    let checks = verify(
+        sqlx::raw_sql(&script("verify"))
+            .fetch_all(&mut *conn)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(checks["mismatched_billing"], 1);
+    sqlx::raw_sql(&script("cutover"))
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    assert!(query_scalar::<_, bool>(
+        "SELECT cache_creation_price_per_1m = 0.08333333
+         FROM public.usage_audit_payloads WHERE request_id='v4'"
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .unwrap());
     sqlx::raw_sql(
         "INSERT INTO public.usage_http_audits(request_id) VALUES('orphan');
         UPDATE public.usage_facts SET billing_status='settled' WHERE request_id='d'",

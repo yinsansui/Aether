@@ -31,14 +31,26 @@ IS DISTINCT FROM ROW(COALESCE(s.billing_status,u.billing_status),COALESCE(s.wall
     COALESCE(s.billing_actual_total_cost_usd,u.actual_total_cost_usd,0),
     COALESCE(s.billing_total_cost_usd,u.total_cost_usd,0),COALESCE(s.finalized_at,u.finalized_at))
        OR (COALESCE(s.cache_creation_price_per_1m,u.cache_creation_price_per_1m) IS NOT NULL AND
-           to_jsonb(COALESCE(s.cache_creation_price_per_1m,u.cache_creation_price_per_1m)) IS DISTINCT FROM
-           COALESCE(to_jsonb(a.cache_creation_price_per_1m),a.settlement_snapshot #> '{resolved_variables,cache_creation_price_per_1m}'))
+           CASE WHEN a.cache_creation_price_per_1m IS NOT NULL
+                THEN a.cache_creation_price_per_1m IS DISTINCT FROM COALESCE(s.cache_creation_price_per_1m,u.cache_creation_price_per_1m)
+                WHEN jsonb_typeof(a.settlement_snapshot #> '{resolved_variables,cache_creation_price_per_1m}') = 'number'
+                THEN COALESCE(s.cache_creation_price_per_1m,u.cache_creation_price_per_1m) IS DISTINCT FROM
+                     round((a.settlement_snapshot #>> '{resolved_variables,cache_creation_price_per_1m}')::numeric, 8)
+                ELSE true END)
        OR (COALESCE(s.cache_read_price_per_1m,u.cache_read_price_per_1m) IS NOT NULL AND
-           to_jsonb(COALESCE(s.cache_read_price_per_1m,u.cache_read_price_per_1m)) IS DISTINCT FROM
-           COALESCE(to_jsonb(a.cache_read_price_per_1m),a.settlement_snapshot #> '{resolved_variables,cache_read_price_per_1m}'))
+           CASE WHEN a.cache_read_price_per_1m IS NOT NULL
+                THEN a.cache_read_price_per_1m IS DISTINCT FROM COALESCE(s.cache_read_price_per_1m,u.cache_read_price_per_1m)
+                WHEN jsonb_typeof(a.settlement_snapshot #> '{resolved_variables,cache_read_price_per_1m}') = 'number'
+                THEN COALESCE(s.cache_read_price_per_1m,u.cache_read_price_per_1m) IS DISTINCT FROM
+                     round((a.settlement_snapshot #>> '{resolved_variables,cache_read_price_per_1m}')::numeric, 8)
+                ELSE true END)
        OR (COALESCE(s.price_per_request,u.price_per_request) IS NOT NULL AND
-           to_jsonb(COALESCE(s.price_per_request,u.price_per_request)) IS DISTINCT FROM
-           COALESCE(to_jsonb(a.price_per_request),a.settlement_snapshot #> '{resolved_variables,price_per_request}'))
+           CASE WHEN a.price_per_request IS NOT NULL
+                THEN a.price_per_request IS DISTINCT FROM COALESCE(s.price_per_request,u.price_per_request)
+                WHEN jsonb_typeof(a.settlement_snapshot #> '{resolved_variables,price_per_request}') = 'number'
+                THEN COALESCE(s.price_per_request,u.price_per_request) IS DISTINCT FROM
+                     round((a.settlement_snapshot #>> '{resolved_variables,price_per_request}')::numeric, 8)
+                ELSE true END)
        OR CASE WHEN NULLIF(a.settlement_snapshot,'null') IS NULL
                THEN NULLIF((regexp_replace(u.request_metadata::text,$re$(?<!\\)((?:\\\\)*)\\u0000$re$,$re$\1$re$,'g')::jsonb)->'billing_snapshot','null') IS NOT NULL
                ELSE false END
