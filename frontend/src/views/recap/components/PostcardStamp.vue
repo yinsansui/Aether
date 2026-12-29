@@ -2,8 +2,7 @@
   <div class="stamp-cluster">
     <div class="postmark-wrap">
       <svg
-        width="108"
-        height="72"
+        class="postmark-svg"
         viewBox="0 0 108 72"
         fill="none"
       >
@@ -159,8 +158,7 @@
           :style="{ background: portraitBg }"
         >
           <svg
-            width="16"
-            height="16"
+            class="stamp-thanks-star"
             viewBox="0 0 24 24"
             fill="none"
           >
@@ -170,10 +168,7 @@
               opacity="0.82"
             />
           </svg>
-          <span
-            class="stamp-corp-sub"
-            style="font-size: 6.8px; letter-spacing: 0.04em"
-          >{{ year }}→{{ year + 1 }}</span>
+          <span class="stamp-corp-sub stamp-corp-sub-thanks">{{ year }}→{{ year + 1 }}</span>
         </div>
 
         <div

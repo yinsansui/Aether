@@ -109,16 +109,16 @@
       alt="DeepSeek 伙伴"
       :height-px="112"
       :show-dots="true"
-      :wrap-style="{ left: '42px', bottom: '16px' }"
-      :note-style="{ top: '-22px', left: '68px', '--rot': '2.5deg', transform: 'rotate(2.5deg)', '--tape-color': 'rgba(75, 143, 176, 0.45)' }"
+      :wrap-style="{ left: 'calc(42px * var(--card-scale, 1))', bottom: 'calc(16px * var(--card-scale, 1))' }"
+      :note-style="{ top: 'calc(-22px * var(--card-scale, 1))', left: 'calc(68px * var(--card-scale, 1))', '--rot': '2.5deg', transform: 'rotate(2.5deg)', '--tape-color': 'rgba(75, 143, 176, 0.45)' }"
     />
 
     <CornerFigurine
       :poses="cycles.c2Gpt"
       alt="GPT 伙伴"
       :height-px="118"
-      :wrap-style="{ right: '44px', bottom: '18px' }"
-      :note-style="{ top: '-24px', right: '54px', '--rot': '-2.5deg', transform: 'rotate(-2.5deg)', '--tape-color': 'rgba(223, 145, 88, 0.48)' }"
+      :wrap-style="{ right: 'calc(44px * var(--card-scale, 1))', bottom: 'calc(18px * var(--card-scale, 1))' }"
+      :note-style="{ top: 'calc(-24px * var(--card-scale, 1))', right: 'calc(54px * var(--card-scale, 1))', '--rot': '-2.5deg', transform: 'rotate(-2.5deg)', '--tape-color': 'rgba(223, 145, 88, 0.48)' }"
     />
   </article>
 </template>

@@ -106,19 +106,101 @@ export interface NewYearCrewMember {
 }
 
 export const NEWYEAR_CREW: readonly NewYearCrewMember[] = [
-  { key: 'nyGpt', family: 'GPT', name: 'GPT-Astra', src: gptAstraNewyear, wish: '编译一把过！' },
-  { key: 'nyDs', family: 'DeepSeek', name: 'DeepSeek', src: dsNewyear, wish: '2027 零 P0！' },
-  { key: 'nyClaude', family: 'Claude', name: 'Claude', src: claudeNewyear, wish: '早点下班呀！' },
-  { key: 'nyGemini', family: 'Gemini', name: 'Gemini', src: geminiNewyear, wish: '新年快乐 ✨' },
+  { key: 'nyGpt', family: 'GPT', name: 'GPT-Astra', src: gptAstraNewyear, wish: '新年万事胜意！' },
+  { key: 'nyDs', family: 'DeepSeek', name: 'DeepSeek', src: dsNewyear, wish: '新岁平安喜乐！' },
+  { key: 'nyClaude', family: 'Claude', name: 'Claude', src: claudeNewyear, wish: '愿 ABC 蒸蒸日上！' },
+  { key: 'nyGemini', family: 'Gemini', name: 'Gemini', src: geminiNewyear, wish: '所行皆坦途 ✨' },
 ] as const
 
+export interface BuiltinAiDanmaku {
+  id: string
+  family: RecapFamily
+  avatar: string
+  avatarBg: string
+  content: string
+}
+
+/**
+ * 内置默认祝福弹幕（8 条定稿文案）：
+ * 固定使用 4 个主力 AI 模型形象圆形头像 + 祝福语（无文字名前缀，零加班/编译梗），
+ * 4 大家族交替排布，与真人同事单字头像弹幕视觉清晰统一。
+ */
+export function buildBuiltinAiDanmaku(year: number): BuiltinAiDanmaku[] {
+  const nextYear = year + 1
+  return [
+    {
+      id: `builtin_${year}_gpt_1`,
+      family: 'GPT',
+      avatar: gptAstraNewyear,
+      avatarBg: '#FBF0E4',
+      content: `祝 ABC ${nextYear} 越做越好，蒸蒸日上！`,
+    },
+    {
+      id: `builtin_${year}_ds_1`,
+      family: 'DeepSeek',
+      avatar: dsNewyear,
+      avatarBg: '#E8F4FA',
+      content: `${nextYear} 新年快乐，ABC 一起迈向新高度！`,
+    },
+    {
+      id: `builtin_${year}_claude_1`,
+      family: 'Claude',
+      avatar: claudeNewyear,
+      avatarBg: '#FAECE8',
+      content: '愿 ABC 产品越来越好，温暖更多用户 ✨',
+    },
+    {
+      id: `builtin_${year}_gemini_1`,
+      family: 'Gemini',
+      avatar: geminiNewyear,
+      avatarBg: '#EEF0FA',
+      content: '新的一年灵感常在，和 ABC 一起更进一步！',
+    },
+    {
+      id: `builtin_${year}_gpt_2`,
+      family: 'GPT',
+      avatar: gptHappy,
+      avatarBg: '#FBF0E4',
+      content: '新年快乐！愿新的一年顺心顺意 ✨',
+    },
+    {
+      id: `builtin_${year}_ds_2`,
+      family: 'DeepSeek',
+      avatar: dsHappy,
+      avatarBg: '#E8F4FA',
+      content: '祝每一位 ABC 伙伴平安喜乐、万事胜意',
+    },
+    {
+      id: `builtin_${year}_claude_2`,
+      family: 'Claude',
+      avatar: claudeIdle,
+      avatarBg: '#FAECE8',
+      content: `${nextYear} 万象更新，所愿皆所得，所行皆坦途`,
+    },
+    {
+      id: `builtin_${year}_gemini_2`,
+      family: 'Gemini',
+      avatar: geminiHappy,
+      avatarBg: '#EEF0FA',
+      content: `${nextYear} 新年快乐，工作舒心，生活有光 ✨`,
+    },
+  ]
+}
+
 export function orderNewYearCrewForPrimary(
-  topFamily: RecapFamily | null | undefined
+  topFamily: RecapFamily | null | undefined,
+  year?: number
 ): NewYearCrewMember[] {
-  if (!topFamily) return [...NEWYEAR_CREW]
-  const primary = NEWYEAR_CREW.find(item => item.family === topFamily)
-  if (!primary) return [...NEWYEAR_CREW]
-  return [primary, ...NEWYEAR_CREW.filter(item => item.family !== topFamily)]
+  const crew = NEWYEAR_CREW.map((item) => {
+    if (item.key === 'nyGpt' && typeof year === 'number' && Number.isFinite(year)) {
+      return { ...item, wish: `${year + 1} 万事胜意！` }
+    }
+    return { ...item }
+  })
+  if (!topFamily) return crew
+  const primary = crew.find(item => item.family === topFamily)
+  if (!primary) return crew
+  return [primary, ...crew.filter(item => item.family !== topFamily)]
 }
 
 export interface FigurinePose {

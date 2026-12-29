@@ -511,6 +511,7 @@ pub(crate) fn public_support_local_requires_buffered_body(
                         "api_keys_create"
                             | "api_key_install_session_create"
                             | "management_tokens_create"
+                            | "recap_blessing_create"
                             | "vscodex_pairing_create"
                             | "vscodex_ws_ticket_create",
                     ),

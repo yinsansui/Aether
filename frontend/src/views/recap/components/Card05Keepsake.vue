@@ -113,8 +113,8 @@
                   class="dot-svg-wrap"
                 >
                   <svg
-                    :width="heatmap.svgWidth"
-                    :height="heatmap.svgHeight"
+                    :width="scaledSvgWidth"
+                    :height="scaledSvgHeight"
                     :viewBox="`0 0 ${heatmap.svgWidth} ${heatmap.svgHeight}`"
                     shape-rendering="geometricPrecision"
                     style="display: block"
@@ -125,7 +125,7 @@
                       :x="heatmap.startX + ml.col * heatmap.pitch - 8"
                       y="14"
                       :fill="svgLabelColor"
-                      font-size="11"
+                      font-size="12"
                       font-weight="600"
                       font-family="-apple-system, PingFang SC, sans-serif"
                     >
@@ -139,7 +139,7 @@
                       :y="heatmap.startY + dow.row * heatmap.pitch + 4"
                       text-anchor="middle"
                       :fill="svgDowColor"
-                      font-size="10"
+                      font-size="11"
                       font-family="-apple-system, PingFang SC, sans-serif"
                     >
                       {{ dow.label }}
@@ -247,8 +247,8 @@
             :override-note="sharedNoteOverride"
             alt="DeepSeek 伙伴"
             :height-px="108"
-            :wrap-style="{ right: '122px', bottom: '20px' }"
-            :note-style="{ top: '-24px', left: '26px', '--rot': '-2.5deg', transform: 'rotate(-2.5deg)', '--tape-color': 'rgba(224, 125, 90, 0.45)' }"
+            :wrap-style="{ right: 'calc(122px * var(--card-scale, 1))', bottom: 'calc(20px * var(--card-scale, 1))' }"
+            :note-style="{ top: 'calc(-24px * var(--card-scale, 1))', left: 'calc(26px * var(--card-scale, 1))', '--rot': '-2.5deg', transform: 'rotate(-2.5deg)', '--tape-color': 'rgba(224, 125, 90, 0.45)' }"
             @cycle="handleFigurineCycle"
           />
           <CornerFigurine
@@ -256,7 +256,7 @@
             :alt="`${primaryName} 伙伴`"
             :height-px="114"
             :show-note="false"
-            :wrap-style="{ right: '30px', bottom: '20px' }"
+            :wrap-style="{ right: 'calc(30px * var(--card-scale, 1))', bottom: 'calc(20px * var(--card-scale, 1))' }"
             @cycle="handleFigurineCycle"
           />
         </article>
@@ -327,7 +327,7 @@
               <div class="migration-box">
                 <div class="mig-title">
                   <span>{{ companyMigrationTitle }}</span>
-                  <span style="font-size: 10px; color: var(--ks-muted)">GPT · DS · Claude · Gemini</span>
+                  <span class="mig-legend-text">GPT · DS · Claude · Gemini</span>
                 </div>
 
                 <div
@@ -470,9 +470,11 @@ import CornerFigurine from './CornerFigurine.vue'
 const props = withDefaults(defineProps<{
   recap: AnnualRecapResponse
   cycles: RecapFigurineCycles
+  canvasScale?: number
   flipped?: boolean
   forceBackOnly?: boolean
 }>(), {
+  canvasScale: 1,
   flipped: false,
   forceBackOnly: false,
 })
@@ -574,15 +576,19 @@ const heatmap = computed(() =>
 )
 
 const activeHeatmapCells = computed(() => heatmap.value.cells.filter(cell => !cell.isPadding))
+const effectiveScale = computed(() => (props.canvasScale > 0 && Number.isFinite(props.canvasScale) ? props.canvasScale : 1))
+const scaledSvgWidth = computed(() => Math.round(heatmap.value.svgWidth * effectiveScale.value))
+const scaledSvgHeight = computed(() => Math.round(heatmap.value.svgHeight * effectiveScale.value))
 
-// Heatmap hover tooltip: automatically flips below dot on top two rows (Mon/Tue)
+// Heatmap hover tooltip: automatically flips below dot on top two rows (Mon/Tue),
+// scales dot coordinates natively with canvasScale (900x540 -> 1680x1008),
 // and clamps center X against actual rendered tooltip width so left/right edges never clip.
 const hoveredCell = ref<HeatmapCell | null>(null)
 const tooltipBelow = ref(false)
 const tooltipPos = ref({ left: 0, top: 0 })
 
 function clampTooltipCenterX(rawLeft: number, panelWidth: number, tipWidth: number, pad = 10): number {
-  const half = tipWidth > 0 ? Math.ceil(tipWidth / 2) + pad : 160
+  const half = tipWidth > 0 ? Math.ceil(tipWidth / 2) + pad : Math.ceil(160 * effectiveScale.value)
   if (half * 2 >= panelWidth) {
     return Math.round(panelWidth / 2)
   }
@@ -598,16 +604,19 @@ function handleDotHover(cell: HeatmapCell) {
   const panel = hmPanelRef.value
   const wrap = svgWrapRef.value
   if (!panel || !wrap) return
-  const cx = heatmap.value.startX + cell.col * heatmap.value.pitch
-  const cy = heatmap.value.startY + cell.row * heatmap.value.pitch
+  const scale = effectiveScale.value
+  const cx = (heatmap.value.startX + cell.col * heatmap.value.pitch) * scale
+  const cy = (heatmap.value.startY + cell.row * heatmap.value.pitch) * scale
+  const radius = heatmap.value.radius * scale
+  const pad = Math.round(10 * scale)
   const rawLeft = wrap.offsetLeft + cx
-  const panelWidth = panel.offsetWidth || 656
+  const panelWidth = panel.offsetWidth || Math.round(656 * scale)
   const top = isTopRows
-    ? wrap.offsetTop + cy + heatmap.value.radius + 8
-    : wrap.offsetTop + cy - heatmap.value.radius - 6
+    ? wrap.offsetTop + cy + radius + Math.round(8 * scale)
+    : wrap.offsetTop + cy - radius - Math.round(6 * scale)
 
   tooltipPos.value = {
-    left: clampTooltipCenterX(rawLeft, panelWidth, tipRef.value?.offsetWidth ?? 0),
+    left: clampTooltipCenterX(rawLeft, panelWidth, tipRef.value?.offsetWidth ?? 0, pad),
     top,
   }
 
@@ -617,7 +626,7 @@ function handleDotHover(cell: HeatmapCell) {
     const measuredPanelWidth = hmPanelRef.value?.offsetWidth || panelWidth
     if (measuredTipWidth > 0) {
       tooltipPos.value = {
-        left: clampTooltipCenterX(rawLeft, measuredPanelWidth, measuredTipWidth),
+        left: clampTooltipCenterX(rawLeft, measuredPanelWidth, measuredTipWidth, pad),
         top,
       }
     }

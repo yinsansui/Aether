@@ -3,6 +3,7 @@
     class="recap-page"
     data-i18n-skip
     :data-theme="activeTheme"
+    :style="pageStyle"
   >
     <!-- Top Glass Pill Bar -->
     <header class="top-bar-wrap">
@@ -86,7 +87,6 @@
       <section
         v-else-if="recap && !recap.has_data"
         class="single-stage"
-        :class="{ 'is-spacious': canvasLayout.isSpacious }"
         :style="stageStyle"
       >
         <div
@@ -143,6 +143,7 @@
           </button>
 
           <div
+            ref="viewportRef"
             class="card-viewport"
             :style="viewportStyle"
           >
@@ -164,11 +165,14 @@
                   v-else-if="emptySlide === 'company' && figurineCycles"
                   :recap="recap"
                   :cycles="figurineCycles"
+                  :canvas-scale="canvasLayout.canvasScale"
                   :force-back-only="true"
                 />
                 <Card06Gratitude
                   v-else
                   :recap="recap"
+                  :current-user-name="currentSenderName"
+                  :current-user-id="currentSenderId"
                   @replay="goToEmptySlide('welcome')"
                 />
               </div>
@@ -206,7 +210,6 @@
       <section
         v-else-if="recap && figurineCycles"
         class="single-stage"
-        :class="{ 'is-spacious': canvasLayout.isSpacious }"
         :style="stageStyle"
       >
         <!-- Card 05 External Control Strip (2 clean symmetrical actions) -->
@@ -325,11 +328,14 @@
                   v-else-if="activeIndex === 4"
                   :recap="recap"
                   :cycles="figurineCycles"
+                  :canvas-scale="canvasLayout.canvasScale"
                   :flipped="card5Flipped"
                 />
                 <Card06Gratitude
                   v-else
                   :recap="recap"
+                  :current-user-name="currentSenderName"
+                  :current-user-id="currentSenderId"
                   @replay="goToCard(0)"
                 />
 
@@ -398,7 +404,9 @@ import {
   canScrollableElementConsumeWheel,
   computePostcardCanvasLayout,
   createWheelPagerGuard,
+  getUserDisplayLabel,
   hasOpenRecapDialog,
+  isRecapInputFocused,
   normalizeWheelDelta,
   parseRecapYear,
   type PostcardCanvasLayout,
@@ -442,6 +450,18 @@ const emptySlide = ref<EmptySlideKey>('welcome')
 
 const emptySlideIndex = computed(() => EMPTY_SLIDES.indexOf(emptySlide.value))
 const figurineCycles = computed(() => (recap.value ? buildRecapFigurineCycles(recap.value) : null))
+
+const currentSenderName = computed(() => {
+  const user = authStore.user
+  const display = user?.display_name?.trim()
+  if (display) return display
+  const username = user?.username?.trim()
+  if (username) return username
+  if (recap.value) return getUserDisplayLabel(recap.value.identity)
+  return 'ABC 伙伴'
+})
+
+const currentSenderId = computed(() => authStore.user?.id ?? recap.value?.identity.user_id ?? '')
 
 const activeTheme = computed(() => {
   if (!recap.value) return '0'
@@ -564,13 +584,13 @@ watch(
   }
 )
 
-// Native 5:3 integer-pixel postcard canvas sizing (transform: none on desktop for Retina crispness)
+// Native 5:3 integer-pixel postcard canvas sizing (transform: none on desktop for Retina/4K crispness)
 const viewportRef = ref<HTMLElement | null>(null)
 const canvasLayout = ref<PostcardCanvasLayout>({
   width: 1040,
   height: 624,
   scale: 1,
-  isSpacious: true,
+  canvasScale: 1,
 })
 const isEntering = ref(false)
 let enterTimer: ReturnType<typeof setTimeout> | null = null
@@ -580,9 +600,14 @@ function updateCanvasLayout() {
   canvasLayout.value = computePostcardCanvasLayout(window.innerWidth, window.innerHeight)
 }
 
+const pageStyle = computed<CSSProperties>(() => ({
+  '--card-scale': String(canvasLayout.value.canvasScale),
+} as CSSProperties))
+
 const stageStyle = computed<CSSProperties>(() => ({
   '--card-w': `${canvasLayout.value.width}px`,
   '--card-h': `${canvasLayout.value.height}px`,
+  '--card-scale': String(canvasLayout.value.canvasScale),
 } as CSSProperties))
 
 const viewportStyle = computed<CSSProperties>(() => ({
@@ -614,7 +639,7 @@ const glareStyle = computed<CSSProperties>(() => ({
 } as CSSProperties))
 
 function handleViewportMouseMove(e: MouseEvent) {
-  if (activeIndex.value === 4) return
+  if (activeIndex.value >= 4) return
   const el = viewportRef.value
   if (!el) return
   const rect = el.getBoundingClientRect()
@@ -655,6 +680,7 @@ function goToCard(idx: number) {
 }
 
 function goToEmptySlide(slide: EmptySlideKey) {
+  if (hasOpenRecapDialog(viewportRef.value)) return
   if (slide === emptySlide.value) return
   emptySlide.value = slide
   triggerCardEnter()
@@ -725,8 +751,12 @@ function handleKeydown(e: KeyboardEvent) {
   if (!recap.value || loading.value) return
   const target = e.target as HTMLElement | null
   if (
-    target
-    && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable)
+    isRecapInputFocused()
+    || hasOpenRecapDialog(viewportRef.value)
+    || (
+      target
+      && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable)
+    )
   ) {
     return
   }

@@ -17,7 +17,7 @@
         :class="{ hop: hopping }"
         :src="displayedSrc"
         :alt="alt"
-        :style="{ height: `${heightPx}px` }"
+        :style="{ height: `calc(${heightPx}px * var(--card-scale, 1))` }"
         title="点击切换动作与便签"
         @click.stop="handleClick"
       >

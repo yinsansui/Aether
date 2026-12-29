@@ -3,19 +3,30 @@ import { createApp, defineComponent, h, nextTick, type App } from 'vue'
 import {
   buildRecapRequestParams,
   normalizeRecapQueryValue,
+  parseRecapBlessingSseEvent,
   type AnnualRecapResponse,
+  type RecapBlessing,
   type RecapModelBill,
 } from '@/api/recap'
-import { buildRecapFigurineCycles, orderNewYearCrewForPrimary } from '@/views/recap/recapAssets'
+import {
+  buildBuiltinAiDanmaku,
+  buildRecapFigurineCycles,
+  NEWYEAR_CREW,
+  orderNewYearCrewForPrimary,
+} from '@/views/recap/recapAssets'
 import { truncateCanvasText } from '@/views/recap/recapExport'
 import {
   buildHeatmapCalendar,
   buildModelBillDisplay,
   buildSeasonColumns,
   canScrollableElementConsumeWheel,
+  computeDanmakuViewportProfile,
   computePostcardCanvasLayout,
+  countBlessingChars,
+  createDanmakuDealer,
   createWheelPagerGuard,
   describeMaxContext,
+  extractBlessingAvatarChar,
   fmtCacheHitPct,
   fmtDiscountZhe,
   fmtLatestLateNightHour,
@@ -23,19 +34,33 @@ import {
   fmtUsd,
   formatBookCountLabel,
   formatRankDisplay,
+  getQuickBlessingPresets,
   hasOpenRecapDialog,
+  isRecapInputFocused,
+  MAX_BLESSING_CHARS,
+  mergeUniqueBlessings,
+  normalizeBlessingContent,
   normalizeWheelDelta,
   parseRecapYear,
   pickClassicsForOutput,
   resolveCompanionKey,
   summarizeOutputBookMilestone,
+  validateBlessingDraft,
 } from '@/views/recap/recapModel'
 import AnnualRecapView from '@/views/recap/AnnualRecapView.vue'
 import Card05Keepsake from '@/views/recap/components/Card05Keepsake.vue'
 import Card06Gratitude from '@/views/recap/components/Card06Gratitude.vue'
 
-const { mockGetMyAnnualRecap } = vi.hoisted(() => ({
+const {
+  mockGetMyAnnualRecap,
+  mockGetRecapBlessings,
+  mockCreateRecapBlessing,
+  mockStreamRecapBlessings,
+} = vi.hoisted(() => ({
   mockGetMyAnnualRecap: vi.fn(),
+  mockGetRecapBlessings: vi.fn(),
+  mockCreateRecapBlessing: vi.fn(),
+  mockStreamRecapBlessings: vi.fn(),
 }))
 
 vi.mock('vue-router', () => ({
@@ -45,7 +70,7 @@ vi.mock('vue-router', () => ({
 vi.mock('@/stores/auth', () => ({
   useAuthStore: () => ({
     canAccessAdmin: false,
-    user: { id: 'u1', role: 'user' },
+    user: { id: 'u1', username: 'alice', display_name: 'Alice', role: 'user' },
   }),
 }))
 
@@ -54,16 +79,23 @@ vi.mock('@/api/recap', async (importOriginal) => {
   return {
     ...actual,
     getMyAnnualRecap: (...args: unknown[]) => mockGetMyAnnualRecap(...args),
+    getRecapBlessings: (...args: unknown[]) => mockGetRecapBlessings(...args),
+    createRecapBlessing: (...args: unknown[]) => mockCreateRecapBlessing(...args),
+    streamRecapBlessings: (...args: unknown[]) => mockStreamRecapBlessings(...args),
   }
 })
 
 const mountedApps: Array<{ app: App; root: HTMLElement }> = []
 
 afterEach(() => {
+  vi.useRealTimers()
   for (const { app, root } of mountedApps.splice(0)) {
     app.unmount()
     root.remove()
   }
+  mockGetRecapBlessings.mockReset()
+  mockCreateRecapBlessing.mockReset()
+  mockStreamRecapBlessings.mockReset()
 })
 
 function makeSampleRecap(overrides?: Partial<AnnualRecapResponse>): AnnualRecapResponse {
@@ -278,51 +310,60 @@ describe('recapModel — zero official price, NaN/Infinity guards & privacy dete
     expect(fmtLatestLateNightHour('2026-12-28T04:00:00+08:00')).toBe('12-28 凌晨 4 点')
   })
 
-  it('computes 5:3 integer desktop postcard canvas dimensions without CSS scale blur', () => {
-    // 1440p & 1080p desktop -> wide cap 1080x648 at 1:1 scale
+  it('computes 5:3 integer desktop postcard canvas dimensions up to 1680x1008 (4K) with zero vertical overflow at 1280x720 and 1040x624', () => {
+    // 4K external monitor logical viewports -> 1680x1008 max cap at 1:1 scale
     expect(computePostcardCanvasLayout(2560, 1440)).toEqual({
-      width: 1080,
-      height: 648,
+      width: 1680,
+      height: 1008,
       scale: 1,
-      isSpacious: true,
+      canvasScale: 1.6154,
     })
-    expect(computePostcardCanvasLayout(1920, 960)).toEqual({
-      width: 1080,
-      height: 648,
+    expect(computePostcardCanvasLayout(3008, 1692)).toEqual({
+      width: 1680,
+      height: 1008,
       scale: 1,
-      isSpacious: true,
-    })
-
-    // MacBook 14" / 13" -> standard 1040x624 at 1:1 scale
-    expect(computePostcardCanvasLayout(1512, 850)).toEqual({
-      width: 1040,
-      height: 624,
-      scale: 1,
-      isSpacious: true,
-    })
-    expect(computePostcardCanvasLayout(1440, 800)).toEqual({
-      width: 1040,
-      height: 624,
-      scale: 1,
-      isSpacious: true,
+      canvasScale: 1.6154,
     })
 
-    // Tighter 1280x720 laptop -> integer 5:3 that fits strictly within 720px (reserveY=169) at scale=1
+    // 4K default 2x / 1080p (1920x1080) -> fits cleanly to 1380x828 at 1:1 scale
+    const fhd = computePostcardCanvasLayout(1920, 1080)
+    expect(fhd).toEqual({
+      width: 1380,
+      height: 828,
+      scale: 1,
+      canvasScale: 1.3269,
+    })
+    expect(fhd.height + 175).toBeLessThanOrEqual(1080)
+
+    // 14" laptop (1440x900) -> smoothly fits without overflow at 1:1 scale
+    const laptop14 = computePostcardCanvasLayout(1440, 900)
+    expect(laptop14.scale).toBe(1)
+    expect(laptop14.width).toBe(1150)
+    expect(laptop14.height).toBe(690)
+    expect(laptop14.height + 175).toBeLessThanOrEqual(900)
+
+    // Tighter 1280x720 laptop -> integer 5:3 that fits strictly within 720px (reserveY=175) at scale=1
     const tight = computePostcardCanvasLayout(1280, 720)
     expect(tight).toEqual({
-      width: 915,
-      height: 549,
+      width: 905,
+      height: 543,
       scale: 1,
-      isSpacious: false,
+      canvasScale: 0.8702,
     })
-    expect(tight.height + 169).toBeLessThanOrEqual(720)
+    expect(tight.height + 175).toBeLessThanOrEqual(720)
+
+    // Compact 1040x624 viewport -> graceful scale fallback that fits strictly within 624px (reserveY=175)
+    const compact = computePostcardCanvasLayout(1040, 624)
+    expect(compact.width).toBe(900)
+    expect(compact.height).toBe(540)
+    expect(compact.scale).toBeLessThan(1)
+    expect(Math.round(compact.height * compact.scale) + 175).toBeLessThanOrEqual(624)
 
     // Small viewport -> graceful scale fallback on 900x540 base
     const small = computePostcardCanvasLayout(640, 500)
     expect(small.width).toBe(900)
     expect(small.height).toBe(540)
     expect(small.scale).toBeLessThan(1)
-    expect(small.isSpacious).toBe(false)
   })
 
   it('normalizes WheelEvent.deltaMode across pixel, line, and page modes', () => {
@@ -632,7 +673,7 @@ describe('Card05Keepsake — locked warm cream paper, ABC copy, tooltip avoidanc
     expect(backText).not.toContain('ABCer')
   })
 
-  it('positions heatmap tooltip below dot on Monday/Tuesday rows to avoid overlapping month labels', async () => {
+  it('positions heatmap tooltip accurately across 900x540, 1040x624, 1380x828 and 1680x1008 canvas scales', async () => {
     const recap = makeSampleRecap()
     // 2026-09-21 is Monday (row 0), 2026-09-22 is Tuesday (row 1), 2026-09-23 is Wednesday (row 2)
     recap.personal.daily_curve = [
@@ -641,46 +682,54 @@ describe('Card05Keepsake — locked warm cream paper, ABC copy, tooltip avoidanc
       { date: '2026-09-23', requests: 50, tokens: 500_000 },
     ]
     const cycles = buildRecapFigurineCycles(recap)
-    const root = document.createElement('div')
-    document.body.appendChild(root)
 
-    const app = createApp({
-      setup: () => () => h(Card05Keepsake, {
-        recap,
-        cycles,
-        flipped: false,
-      }),
-    })
-    app.mount(root)
-    mountedApps.push({ app, root })
+    for (const width of [900, 1040, 1380, 1680]) {
+      const canvasScale = Number((width / 1040).toFixed(4))
+      const root = document.createElement('div')
+      document.body.appendChild(root)
 
-    const dots = root.querySelectorAll<SVGCircleElement>('.hm-svg-dot')
-    expect(dots.length).toBeGreaterThanOrEqual(3)
+      const app = createApp({
+        setup: () => () => h(Card05Keepsake, {
+          recap,
+          cycles,
+          canvasScale,
+          flipped: false,
+        }),
+      })
+      app.mount(root)
+      mountedApps.push({ app, root })
 
-    // Hover Monday (row 0) -> flips below and clamps safely against long tooltip width
-    const panel = root.querySelector<HTMLElement>('.dot-hm-panel')!
-    Object.defineProperty(panel, 'offsetWidth', { value: 656, configurable: true })
+      const dots = root.querySelectorAll<SVGCircleElement>('.hm-svg-dot')
+      expect(dots.length).toBeGreaterThanOrEqual(3)
 
-    dots[0].dispatchEvent(new MouseEvent('mouseenter'))
-    await nextTick()
-    const tipEl = root.querySelector<HTMLElement>('.hm-paper-tip')!
-    expect(tipEl.classList.contains('is-below')).toBe(true)
-    Object.defineProperty(tipEl, 'offsetWidth', { value: 310, configurable: true })
+      const panel = root.querySelector<HTMLElement>('.dot-hm-panel')!
+      const panelWidth = Math.round(656 * canvasScale)
+      Object.defineProperty(panel, 'offsetWidth', { value: panelWidth, configurable: true })
 
-    dots[0].dispatchEvent(new MouseEvent('mouseenter'))
-    await nextTick()
-    await nextTick()
-    expect(parseFloat(tipEl.style.left)).toBeGreaterThanOrEqual(165)
+      dots[0].dispatchEvent(new MouseEvent('mouseenter'))
+      await nextTick()
+      const tipEl = root.querySelector<HTMLElement>('.hm-paper-tip')!
+      expect(tipEl.classList.contains('is-below')).toBe(true)
+      const tipWidth = Math.round(310 * canvasScale)
+      Object.defineProperty(tipEl, 'offsetWidth', { value: tipWidth, configurable: true })
 
-    // Hover Tuesday (row 1) -> flips below
-    dots[1].dispatchEvent(new MouseEvent('mouseenter'))
-    await nextTick()
-    expect(root.querySelector('.hm-paper-tip')?.classList.contains('is-below')).toBe(true)
+      dots[0].dispatchEvent(new MouseEvent('mouseenter'))
+      await nextTick()
+      await nextTick()
+      const leftPx = parseFloat(tipEl.style.left)
+      expect(leftPx).toBeGreaterThanOrEqual(Math.ceil(tipWidth / 2))
+      expect(leftPx).toBeLessThanOrEqual(panelWidth - Math.ceil(tipWidth / 2))
 
-    // Hover Wednesday (row 2) -> stays above
-    dots[2].dispatchEvent(new MouseEvent('mouseenter'))
-    await nextTick()
-    expect(root.querySelector('.hm-paper-tip')?.classList.contains('is-below')).toBe(false)
+      // Hover Tuesday (row 1) -> flips below
+      dots[1].dispatchEvent(new MouseEvent('mouseenter'))
+      await nextTick()
+      expect(root.querySelector('.hm-paper-tip')?.classList.contains('is-below')).toBe(true)
+
+      // Hover Wednesday (row 2) -> stays above
+      dots[2].dispatchEvent(new MouseEvent('mouseenter'))
+      await nextTick()
+      expect(root.querySelector('.hm-paper-tip')?.classList.contains('is-below')).toBe(false)
+    }
   })
 
   it('cycles DeepSeek figurine poses smoothly on repeated clicks without resetting index', async () => {
@@ -719,10 +768,237 @@ describe('Card05Keepsake — locked warm cream paper, ABC copy, tooltip avoidanc
   })
 })
 
-describe('Card06Gratitude — ABC copy & clickable New Year blessing guidance', () => {
-  it('places primary model first with default guide bubble and tracks 4/4 lit progress', async () => {
+describe('recapModel & api/recap — blessing 20-char Unicode validation, single-queue dealer, anonymous & SSE stream', () => {
+  it('enforces 20 Unicode character limit with backend control-char normalization and verifies finalized copy without hardcoded 2027', () => {
+    expect(MAX_BLESSING_CHARS).toBe(20)
+    expect(countBlessingChars('🎉'.repeat(20))).toBe(20)
+    expect(normalizeBlessingContent(' \r新\n年\u2028好\t ')).toBe('新 年 好')
+    expect(normalizeBlessingContent('\n \0\t')).toBe('')
+    expect(validateBlessingDraft('   ').valid).toBe(false)
+    expect(validateBlessingDraft('\n \0\t').valid).toBe(false)
+    expect(validateBlessingDraft(`  ${'🎉'.repeat(20)}  `)).toEqual({
+      valid: true,
+      trimmed: '🎉'.repeat(20),
+      length: 20,
+      error: null,
+    })
+    expect(validateBlessingDraft('🎉'.repeat(21)).valid).toBe(false)
+    expect(validateBlessingDraft('祝各位伙伴新年快乐万事胜意一路绿灯零告警冲').valid).toBe(false)
+
+    const forbidden = /编译|加班|下班|P0|告警|ABCer|Grok|Kimi|GLM/i
+
+    const presets = getQuickBlessingPresets(2026)
+    expect(presets).toHaveLength(5)
+    for (const preset of presets) {
+      expect(validateBlessingDraft(preset).valid).toBe(true)
+      expect(preset).not.toMatch(forbidden)
+    }
+
+    const aiDanmaku = buildBuiltinAiDanmaku(2026)
+    expect(aiDanmaku).toHaveLength(8)
+    for (const item of aiDanmaku) {
+      expect(item.content).not.toMatch(forbidden)
+      expect(item.content).not.toMatch(/^(GPT|DeepSeek|Claude|Gemini|Aether)[：:]/)
+    }
+
+    for (const member of NEWYEAR_CREW) {
+      expect(member.wish).not.toMatch(forbidden)
+      expect(member.wish).not.toContain('2027')
+    }
+    expect(orderNewYearCrewForPrimary('GPT', 2027)[0].wish).toBe('2028 万事胜意！')
+
+    // Avatar char extraction for named & anonymous users
+    expect(extractBlessingAvatarChar('尹啸扬', false)).toBe('尹')
+    expect(extractBlessingAvatarChar('尹啸扬', false, '章')).toBe('章')
+    expect(extractBlessingAvatarChar('alice', false)).toBe('A')
+    expect(extractBlessingAvatarChar('尹啸扬', true)).toBe('匿')
+    expect(extractBlessingAvatarChar('', false)).toBe('伙')
+  })
+
+  it('adaptive single-queue dealer enforces 4K 5-lane 8-cap / normal 4-lane 6-cap, strict per-id uniqueness, and >=42% anti-rear-end headway', () => {
+    const profile4k = computeDanmakuViewportProfile(2560)
+    expect(profile4k.laneCount).toBe(5)
+    expect(profile4k.maxActive).toBe(8)
+
+    const profileStd = computeDanmakuViewportProfile(1440)
+    expect(profileStd.laneCount).toBe(4)
+    expect(profileStd.maxActive).toBe(6)
+
+    // Tiny pool of 1 item: dealing twice must NEVER spawn a 2nd copy while active!
+    const dealer = createDanmakuDealer<{ id: string }>({
+      laneCount: 4,
+      maxActive: 6,
+      maxPerLane: 2,
+      minHeadwayRatio: 0.42,
+      laneDurationsMs: [16_000, 17_000, 18_000, 16_500],
+    })
+    dealer.syncPool([{ id: 'only_one' }])
+    expect(dealer.dealNext(0)?.item.id).toBe('only_one')
+    expect(dealer.dealNext(1000)).toBeNull()
+    expect(dealer.enqueuePriority({ id: 'only_one' })).toBe(false)
+    expect(dealer.getActiveCount()).toBe(1)
+
+    dealer.markFinished('only_one')
+    expect(dealer.getActiveCount()).toBe(0)
+    expect(dealer.dealNext(2000)?.item.id).toBe('only_one')
+    dealer.clearActive()
+
+    // Anti-rear-end physics on 4-lane standard profile:
+    // Launch 4 items across 4 distinct lanes at t=0..300ms
+    const largePool = Array.from({ length: 40 }, (_, i) => ({ id: `colleague_${i + 1}` }))
+    dealer.syncPool(largePool)
+
+    const initialLanes = [
+      dealer.dealNext(0),
+      dealer.dealNext(100),
+      dealer.dealNext(200),
+      dealer.dealNext(300),
+    ]
+    expect(new Set(initialLanes.map(d => d?.lane)).size).toBe(4)
+    expect(dealer.getActiveCount()).toBe(4)
+
+    // At t=4000ms (< 42% of 16,000ms = 6,720ms): NO lane has cleared safe headway -> blocked!
+    expect(dealer.dealNext(4000)).toBeNull()
+
+    // At t=7500ms (>= 42% of lane 0's 16,000ms AND lane 3's 16,500ms): safe to launch 5th & 6th without collision
+    const fifth = dealer.dealNext(7500)
+    const sixth = dealer.dealNext(7600)
+    expect(fifth).not.toBeNull()
+    expect(sixth).not.toBeNull()
+    expect(dealer.getActiveCount()).toBe(6)
+
+    // 7th is strictly blocked by maxActive=6 even after headway clears!
+    expect(dealer.dealNext(9000)).toBeNull()
+
+    // Switch to 4K 5-lane 8-cap dynamically -> allows up to 8 simultaneous without ever duplicating an active id
+    dealer.configure({
+      laneCount: 5,
+      maxActive: 8,
+      maxPerLane: 2,
+      minHeadwayRatio: 0.42,
+      laneDurationsMs: [18_000, 19_000, 20_000, 18_500, 19_500],
+    })
+    const seventh = dealer.dealNext(9500)
+    const eighth = dealer.dealNext(9600)
+    expect(seventh).not.toBeNull()
+    expect(eighth).not.toBeNull()
+    expect(dealer.getActiveCount()).toBe(8)
+    expect(dealer.dealNext(12_000)).toBeNull()
+  })
+
+  it('deduplicates blessings strictly by id across POST response and SSE broadcast', () => {
+    const b1: RecapBlessing = {
+      id: 'bl_1',
+      year: 2026,
+      user_id: 'u1',
+      author_name: '尹啸扬',
+      avatar_char: '尹',
+      is_anonymous: false,
+      content: '2027 新年快乐，平安喜乐！',
+      created_at: '2026-12-29T10:00:00Z',
+    }
+    const b2: RecapBlessing = {
+      id: 'bl_2',
+      year: 2026,
+      user_id: null,
+      author_name: '匿名伙伴',
+      avatar_char: '匿',
+      is_anonymous: true,
+      content: '祝 ABC 越做越好！',
+      created_at: '2026-12-29T10:01:00Z',
+    }
+
+    const first = mergeUniqueBlessings([], [b1, b1])
+    expect(first.list).toHaveLength(1)
+    expect(first.added).toHaveLength(1)
+
+    // SSE echoes bl_1 and sends new bl_2 -> only bl_2 is added
+    const second = mergeUniqueBlessings(first.list, [b1, b2])
+    expect(second.list.map(x => x.id)).toEqual(['bl_1', 'bl_2'])
+    expect(second.added.map(x => x.id)).toEqual(['bl_2'])
+  })
+
+  it('parses named & anonymous blessing SSE blocks and streams via fetch with Bearer auth + graceful 404 stop', async () => {
+    const valid = parseRecapBlessingSseEvent(
+      'event: blessing\ndata: {"id":"b9","year":2026,"user_id":"u9","author_name":"陈晨","avatar_char":"陈","is_anonymous":false,"content":"平安喜乐","created_at":"2026-12-29T12:00:00Z"}'
+    )
+    expect(valid).toMatchObject({ id: 'b9', avatar_char: '陈', is_anonymous: false })
+
+    const validAnon = parseRecapBlessingSseEvent(
+      'event: blessing\ndata: {"id":"b10","year":2026,"user_id":null,"author_name":"","avatar_char":"匿","is_anonymous":true,"content":"万事胜意","created_at":"2026-12-29T12:00:01Z"}'
+    )
+    expect(validAnon).toMatchObject({ id: 'b10', author_name: '匿名伙伴', avatar_char: '匿', is_anonymous: true, user_id: null })
+
+    expect(parseRecapBlessingSseEvent(': keepalive')).toBeNull()
+    expect(parseRecapBlessingSseEvent('event: ping\ndata: {}')).toBeNull()
+    expect(parseRecapBlessingSseEvent('event: blessing\ndata: not-json')).toBeNull()
+
+    // Test real fetch-based stream with Authorization header
+    const received: RecapBlessing[] = []
+    const controller = new AbortController()
+    const encoder = new TextEncoder()
+    const stream = new ReadableStream<Uint8Array>({
+      start(ctrl) {
+        ctrl.enqueue(encoder.encode(
+          'event: blessing\ndata: {"id":"sse_1","year":2026,"user_id":"u2","author_name":"尹啸扬","avatar_char":"尹","is_anonymous":false,"content":"2027 新年快乐","created_at":"2026-12-29T12:00:00Z"}\n\n'
+        ))
+        ctrl.close()
+      },
+    })
+
+    let capturedAuth: string | undefined
+    const fakeFetch = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+      capturedAuth = (init?.headers as Record<string, string> | undefined)?.Authorization
+      setTimeout(() => controller.abort(), 5)
+      return new Response(stream, {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream' },
+      })
+    }) as unknown as typeof fetch
+
+    const { streamRecapBlessings: realStreamRecapBlessings } =
+      await vi.importActual<typeof import('@/api/recap')>('@/api/recap')
+
+    const onReady = vi.fn()
+    await realStreamRecapBlessings({
+      year: 2026,
+      signal: controller.signal,
+      onReady,
+      onBlessing: b => received.push(b),
+      fetchImpl: fakeFetch,
+      getToken: () => 'test-bearer-token',
+      reconnectDelayMs: 5,
+    })
+
+    expect(capturedAuth).toBe('Bearer test-bearer-token')
+    expect(onReady).toHaveBeenCalledTimes(1)
+    expect(received).toHaveLength(1)
+    expect(received[0].author_name).toBe('尹啸扬')
+    expect(received[0].avatar_char).toBe('尹')
+
+    // 404 gracefully stops without throwing or retrying
+    const controller404 = new AbortController()
+    const fetch404 = vi.fn(async () => new Response('Not Found', { status: 404 })) as unknown as typeof fetch
+    await realStreamRecapBlessings({
+      year: 2026,
+      signal: controller404.signal,
+      onBlessing: vi.fn(),
+      fetchImpl: fetch404,
+      getToken: () => 'token',
+      reconnectDelayMs: 5,
+    })
+    expect(fetch404).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('Card06Gratitude — restored figurine unboxing, full-sky danmaku layering, single-queue dealing & anonymous confirm', () => {
+  it('restores 4-figurine 2027 blessing unboxing with 4/4 progress, delays first sky danmaku by 1.5s, and toggles danmaku on/off', async () => {
+    vi.useFakeTimers()
     const recap = makeSampleRecap()
     recap.personal.top_family = 'DeepSeek'
+
+    mockGetRecapBlessings.mockResolvedValueOnce([])
+    mockStreamRecapBlessings.mockImplementationOnce(() => new Promise(() => {}))
 
     expect(orderNewYearCrewForPrimary('DeepSeek')[0].family).toBe('DeepSeek')
 
@@ -730,40 +1006,248 @@ describe('Card06Gratitude — ABC copy & clickable New Year blessing guidance', 
     document.body.appendChild(root)
 
     const app = createApp({
-      setup: () => () => h(Card06Gratitude, { recap }),
+      setup: () => () => h(Card06Gratitude, {
+        recap,
+        currentUserName: '尹啸扬',
+        currentUserId: 'u1',
+      }),
     })
     app.mount(root)
     mountedApps.push({ app, root })
+    await nextTick()
 
+    // B1 finalized copy + layered structure (paper-bg + full-viewport danmaku-sky + foreground letter veil)
     const text = root.textContent ?? ''
-    expect(text).toContain('ABC 的 142 位伙伴一起在 Aether 留下了')
-    expect(text).toContain('致每一位认真工作的 ABC 伙伴')
+    expect(text).toContain('这一年，辛苦了')
+    expect(text).toContain('这一年，ABC 的 142 位伙伴一起把')
+    expect(text).toContain('思考变成了现实。')
+    expect(text).toContain('2027 年，愿工作更顺手、烦恼少一点，生活有光、所求皆如愿，所行皆坦途。')
+    expect(text).toContain('致并肩走过 2026 的每一位 ABC 伙伴')
     expect(text).toContain('轻点小伙伴，拆开 2027 新年祝福')
     expect(text).toContain('已点亮 0 / 4')
     expect(text).not.toContain('ABCer')
+    expect(root.querySelector('.card06-paper-bg')).not.toBeNull()
+    expect(root.querySelector('.card06-danmaku-sky')).not.toBeNull()
+    expect(root.querySelector('.thanks-letter-block')).not.toBeNull()
+    expect(root.querySelector('.thanks-letter-veil')).toBeNull()
 
-    // First figurine is primary model (DeepSeek) with clickable breathing guide bubble
+    // Input removes native maxlength so 20 emojis (40 UTF-16 units) are accepted cleanly
+    const inputEl = root.querySelector<HTMLInputElement>('.blessing-input')!
+    expect(inputEl.getAttribute('maxlength')).toBeNull()
+    inputEl.value = '🎉'.repeat(20)
+    inputEl.dispatchEvent(new Event('input'))
+    await nextTick()
+    expect(root.querySelector('.blessing-counter')?.textContent?.trim()).toBe('20 / 20')
+    expect(root.querySelector<HTMLButtonElement>('.blessing-send-btn')?.disabled).toBe(false)
+
+    // 1. Restored figurine unboxing: primary model wears clickable breathing guide bubble
     const pets = root.querySelectorAll<HTMLButtonElement>('.party-pet')
     expect(pets).toHaveLength(4)
     expect(pets[0].textContent).toContain('DeepSeek')
     const guideBubble = pets[0].querySelector<HTMLElement>('.party-guide-bubble')
     expect(guideBubble?.textContent?.trim()).toBe('点我拆 2027 祝福 ✨')
 
-    // Clicking the guide bubble directly triggers figurine blessing & updates lit progress 1 / 4
     guideBubble!.click()
     await nextTick()
     expect(root.querySelector('.party-guide-bubble')).toBeNull()
-    expect(pets[0].querySelector('.party-wish-note.show')?.textContent?.trim()).toBe('2027 零 P0！')
+    expect(pets[0].querySelector('.party-wish-note.show')?.textContent?.trim()).toBe('新岁平安喜乐！')
     expect(root.querySelectorAll('.pet-progress-dot.lit')).toHaveLength(1)
     expect(root.querySelector('.pet-progress-text')?.textContent?.trim()).toBe('已点亮 1 / 4')
 
-    // Click remaining 3 figurines -> 4 / 4 lit
     pets[1].click()
     pets[2].click()
     pets[3].click()
     await nextTick()
     expect(root.querySelectorAll('.pet-progress-dot.lit')).toHaveLength(4)
     expect(root.querySelector('.pet-progress-text')?.textContent?.trim()).toBe('已点亮 4 / 4 ✨')
+
+    // 2. Danmaku starts gently after 1.8s delay (0 pills at t=0ms, 1st AI avatar pill at t=1800ms)
+    expect(root.querySelectorAll('.danmaku-pill')).toHaveLength(0)
+    vi.advanceTimersByTime(1800)
+    await nextTick()
+    const firstPills = root.querySelectorAll<HTMLElement>('.danmaku-pill.is-ai')
+    expect(firstPills).toHaveLength(1)
+    expect(firstPills[0].querySelector('.dm-avatar-ai img')).not.toBeNull()
+    expect(firstPills[0].textContent?.trim()).not.toMatch(/^(GPT|DeepSeek|Claude|Gemini|Aether)[：:]/)
+
+    // 3. Top-right "弹幕 开 / 关" toggle switches to quiet mode and clears flying pills
+    const toggleBtn = root.querySelector<HTMLButtonElement>('.danmaku-toggle-btn')!
+    expect(toggleBtn.textContent?.trim()).toContain('弹幕 开')
+    toggleBtn.click()
+    await nextTick()
+    expect(toggleBtn.textContent?.trim()).toContain('弹幕 关')
+    expect(root.querySelector('.card06-danmaku-sky')).toBeNull()
+
+    toggleBtn.click()
+    await nextTick()
+    expect(toggleBtn.textContent?.trim()).toContain('弹幕 开')
+    expect(root.querySelectorAll('.danmaku-pill')).toHaveLength(1)
+  })
+
+  it('manages confirm focus, refetches on SSE ready, handles anonymous toggle, and leaves zero ghost timers when unmounted mid-POST', async () => {
+    vi.useFakeTimers()
+    const recap = makeSampleRecap()
+    const sseCapture: {
+      onBlessing?: (b: RecapBlessing) => void
+      onReady?: () => void
+      signal?: AbortSignal
+    } = {}
+
+    mockGetRecapBlessings.mockResolvedValue([])
+    mockStreamRecapBlessings.mockImplementationOnce((opts: {
+      signal: AbortSignal
+      onReady?: () => void
+      onBlessing: (b: RecapBlessing) => void
+    }) => {
+      sseCapture.signal = opts.signal
+      sseCapture.onReady = opts.onReady
+      sseCapture.onBlessing = opts.onBlessing
+      return new Promise(() => {})
+    })
+
+    const createdAnon: RecapBlessing = {
+      id: 'bl_anon_1',
+      year: 2026,
+      user_id: null,
+      author_name: '匿名伙伴',
+      avatar_char: '匿',
+      is_anonymous: true,
+      content: '2027 新年快乐，平安喜乐！',
+      created_at: '2026-12-29T12:00:00Z',
+    }
+    mockCreateRecapBlessing.mockResolvedValueOnce(createdAnon)
+
+    const root = document.createElement('div')
+    document.body.appendChild(root)
+
+    const app = createApp({
+      setup: () => () => h(Card06Gratitude, {
+        recap,
+        currentUserName: '尹啸扬',
+        currentUserId: 'u1',
+      }),
+    })
+    app.mount(root)
+    mountedApps.push({ app, root })
+    await Promise.resolve()
+    await nextTick()
+
+    // SSE onReady refetches list to close connect/reconnect gap windows
+    expect(mockGetRecapBlessings).toHaveBeenCalledTimes(1)
+    sseCapture.onReady?.()
+    await Promise.resolve()
+    expect(mockGetRecapBlessings).toHaveBeenCalledTimes(2)
+
+    // 1. Clicking preset chip opens confirm dialog (never sends directly) and moves focus into confirm button
+    const presetBtn = root.querySelector<HTMLButtonElement>('.blessing-preset-chip')!
+    presetBtn.focus()
+    presetBtn.click()
+    await nextTick()
+    await nextTick()
+
+    expect(mockCreateRecapBlessing).not.toHaveBeenCalled()
+    const dialog = root.querySelector<HTMLElement>('[role="dialog"]')!
+    expect(dialog).not.toBeNull()
+    const confirmPrimary = dialog.querySelector<HTMLButtonElement>('.confirm-btn.primary')!
+    expect(document.activeElement).toBe(confirmPrimary)
+    expect(dialog.querySelector('.confirm-preview-pill .dm-avatar-human')?.textContent?.trim()).toBe('尹')
+    expect(dialog.querySelector('.confirm-preview-pill .dm-text')?.textContent?.trim()).toBe('2027 新年快乐，平安喜乐！')
+    expect(dialog.textContent).toContain('发送后将以你的姓氏头像向 ABC 全体伙伴实时展示。')
+
+    // 2. Check "匿名发送" -> switches preview immediately to [匿] and updates privacy notice
+    const anonCheckbox = dialog.querySelector<HTMLInputElement>('.confirm-anon-checkbox')!
+    expect(anonCheckbox.checked).toBe(false)
+    anonCheckbox.checked = true
+    anonCheckbox.dispatchEvent(new Event('change'))
+    await nextTick()
+
+    expect(dialog.querySelector('.confirm-preview-pill .dm-avatar-anon')?.textContent?.trim()).toBe('匿')
+    expect(dialog.textContent).toContain('发送后将以匿名头像向 ABC 全体伙伴实时展示（不公开你的身份）。')
+
+    // Confirm sends with is_anonymous = true + AbortSignal and launches exactly 1 anonymous pill
+    confirmPrimary.click()
+    await Promise.resolve()
+    await nextTick()
+
+    expect(mockCreateRecapBlessing).toHaveBeenCalledTimes(1)
+    expect(mockCreateRecapBlessing.mock.calls[0].slice(0, 3)).toEqual([2026, '2027 新年快乐，平安喜乐！', true])
+    expect(mockCreateRecapBlessing.mock.calls[0][3]).toBeInstanceOf(AbortSignal)
+    const anonPills = root.querySelectorAll<HTMLElement>('.danmaku-pill.is-anon')
+    expect(anonPills).toHaveLength(1)
+    expect(anonPills[0].getAttribute('title')).toBe('匿名伙伴')
+    expect(anonPills[0].querySelector('.dm-avatar-anon')?.textContent?.trim()).toBe('匿')
+    expect(anonPills[0].querySelector('.dm-text')?.textContent?.trim()).toBe('2027 新年快乐，平安喜乐！')
+
+    // 3. SSE echoes the exact same id -> strictly deduplicated (still 1 pill!)
+    sseCapture.onBlessing?.(createdAnon)
+    await nextTick()
+    expect(root.querySelectorAll('.danmaku-pill.is-anon')).toHaveLength(1)
+
+    // Named colleague blessing arriving via SSE shows single-char coral avatar (no full name inside pill), full name in title
+    const namedSse: RecapBlessing = {
+      id: 'bl_named_2',
+      year: 2026,
+      user_id: 'u2',
+      author_name: '章思远',
+      avatar_char: '章',
+      is_anonymous: false,
+      content: '祝 ABC 越做越好！',
+      created_at: '2026-12-29T12:00:05Z',
+    }
+    sseCapture.onBlessing?.(namedSse)
+    vi.advanceTimersByTime(1900)
+    await nextTick()
+
+    const humanPills = root.querySelectorAll<HTMLElement>('.danmaku-pill.is-human')
+    expect(humanPills).toHaveLength(1)
+    expect(humanPills[0].getAttribute('title')).toBe('章思远')
+    expect(humanPills[0].querySelector('.dm-avatar-human')?.textContent?.trim()).toBe('章')
+    expect(humanPills[0].textContent).not.toContain('章思远')
+    expect(humanPills[0].querySelector('.dm-text')?.textContent?.trim()).toBe('祝 ABC 越做越好！')
+
+    // 4. Late POST resolving AFTER unmount must abort signal and create ZERO ghost timers!
+    let resolveLatePost!: (v: RecapBlessing) => void
+    let capturedPostSignal: AbortSignal | undefined
+    mockCreateRecapBlessing.mockImplementationOnce((_y: number, _c: string, _a: boolean, sig?: AbortSignal) => {
+      capturedPostSignal = sig
+      return new Promise<RecapBlessing>((resolve) => {
+        resolveLatePost = resolve
+      })
+    })
+    presetBtn.click()
+    await nextTick()
+    root.querySelector<HTMLButtonElement>('.confirm-btn.primary')!.click()
+    await nextTick()
+
+    expect(sseCapture.signal?.aborted).toBe(false)
+    expect(capturedPostSignal?.aborted).toBe(false)
+    const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout')
+    const setIntervalSpy = vi.spyOn(globalThis, 'setInterval')
+    app.unmount()
+    root.remove()
+    mountedApps.pop()
+    expect(sseCapture.signal?.aborted).toBe(true)
+    expect(capturedPostSignal?.aborted).toBe(true)
+    vi.advanceTimersByTime(0)
+    expect(vi.getTimerCount()).toBe(0)
+
+    const timersBeforeLateResolve = setTimeoutSpy.mock.calls.length + setIntervalSpy.mock.calls.length
+    resolveLatePost({
+      id: 'bl_late_ghost',
+      year: 2026,
+      user_id: 'u1',
+      author_name: '尹啸扬',
+      avatar_char: '尹',
+      is_anonymous: false,
+      content: '迟到响应',
+      created_at: '2026-12-29T12:01:00Z',
+    })
+    await Promise.resolve()
+    await nextTick()
+    expect(setTimeoutSpy.mock.calls.length + setIntervalSpy.mock.calls.length).toBe(timersBeforeLateResolve)
+    expect(vi.getTimerCount()).toBe(0)
+    setTimeoutSpy.mockRestore()
+    setIntervalSpy.mockRestore()
   })
 })
 
@@ -861,5 +1345,46 @@ describe('AnnualRecapView — minimalist topbar, Card 03 dialog nav lock & Card 
     topbarBtns[0].click()
     await nextTick()
     expect(topbarBtns[0].textContent?.trim()).toBe('返回个人纪念卡')
+
+    // 4. Navigate to Card 06 and verify teleported 100vw sky outside card-scale-box, input focus & confirm dialog nav lock
+    mockGetRecapBlessings.mockResolvedValueOnce([])
+    mockStreamRecapBlessings.mockImplementationOnce(() => new Promise(() => {}))
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight' }))
+    await nextTick()
+    await nextTick()
+    expect(root.querySelector('.pc-thanks')).not.toBeNull()
+    const teleportedSky = root.querySelector('.recap-page > .card06-danmaku-sky.is-teleported')
+    expect(teleportedSky).not.toBeNull()
+    expect(root.querySelector('.card-scale-box .card06-danmaku-sky')).toBeNull()
+
+    const blessingInput = root.querySelector<HTMLInputElement>('.blessing-input')!
+    blessingInput.focus()
+    expect(isRecapInputFocused()).toBe(true)
+    expect(canScrollableElementConsumeWheel(blessingInput, root, 0, -40)).toBe(true)
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft' }))
+    await nextTick()
+    expect(root.querySelector('.pc-thanks')).not.toBeNull()
+    blessingInput.blur()
+
+    // Open Card 06 public confirm dialog via preset click -> blocks ArrowLeft, nav arrow, and wheel
+    root.querySelector<HTMLButtonElement>('.blessing-preset-chip')!.click()
+    await nextTick()
+    expect(hasOpenRecapDialog(root.querySelector('.card-viewport'))).toBe(true)
+    expect(canScrollableElementConsumeWheel(root.querySelector('.pc-thanks'), root, 0, -40)).toBe(true)
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft' }))
+    await nextTick()
+    expect(root.querySelector('.pc-thanks')).not.toBeNull()
+    const [prevArrowOn06] = Array.from(root.querySelectorAll<HTMLButtonElement>('.nav-arrow'))
+    prevArrowOn06.click()
+    await nextTick()
+    expect(root.querySelector('.pc-thanks')).not.toBeNull()
+
+    // Escape closes confirm dialog and restores navigation back to Card 05
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+    await nextTick()
+    expect(hasOpenRecapDialog(root.querySelector('.card-viewport'))).toBe(false)
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft' }))
+    await nextTick()
+    expect(root.querySelector('.pc-keepsake')).not.toBeNull()
   })
 })

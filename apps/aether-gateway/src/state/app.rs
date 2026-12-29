@@ -425,6 +425,9 @@ pub struct AppState {
     pub(crate) scheduler_affinity_epoch: Arc<AtomicU64>,
     pub(crate) dashboard_response_cache: Arc<DashboardResponseCache>,
     pub(crate) recap_cache: Arc<crate::annual_recap::RecapCache>,
+    pub(crate) recap_blessings: tokio::sync::broadcast::Sender<
+        aether_data_contracts::repository::usage::recap::RecapBlessing,
+    >,
     pub(crate) system_config_cache: Arc<SystemConfigCache>,
     pub(crate) endpoint_response_header_rules_cache: Arc<JsonValueCache<String>>,
     pub(crate) candidate_row_page_cache: Arc<super::super::cache::CandidateRowPageCache>,

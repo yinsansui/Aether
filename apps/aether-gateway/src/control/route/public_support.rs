@@ -626,6 +626,39 @@ pub(super) fn classify_public_support_route(
             "user:self",
             false,
         ))
+    } else if matches!(*method, http::Method::GET | http::Method::POST)
+        && has_single_nested_suffix_after_prefix(
+            normalized_path,
+            "/api/users/me/recap/",
+            "blessings",
+        )
+    {
+        let kind = if method == http::Method::POST {
+            "recap_blessing_create"
+        } else {
+            "recap_blessings"
+        };
+        Some(classified(
+            "public_support",
+            "users_me",
+            kind,
+            "user:self",
+            false,
+        ))
+    } else if method == http::Method::GET
+        && has_single_nested_suffix_after_prefix(
+            normalized_path,
+            "/api/users/me/recap/",
+            "blessings/stream",
+        )
+    {
+        Some(classified(
+            "public_support",
+            "users_me",
+            "recap_blessings_stream",
+            "user:self",
+            false,
+        ))
     } else if method == http::Method::GET
         && has_single_segment_after_prefix(normalized_path, "/api/users/me/recap/")
     {

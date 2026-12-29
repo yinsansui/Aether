@@ -1,5 +1,6 @@
 import type {
   AnnualRecapResponse,
+  RecapBlessing,
   RecapCost,
   RecapDailyPoint,
   RecapFamily,
@@ -113,7 +114,8 @@ export interface PostcardCanvasLayout {
   width: number
   height: number
   scale: number
-  isSpacious: boolean
+  /** 相对 1040×624 设计基准的原生矢量等比放大系数（用于驱动 --card-scale，零 transform 放大模糊） */
+  canvasScale: number
 }
 
 export interface WheelPagerGuardOptions {
@@ -133,8 +135,9 @@ export interface WheelPagerGuard {
 }
 
 const POSTCARD_BASE_UNIT = 180 // 900 x 540
-const POSTCARD_STANDARD_UNIT = 208 // 1040 x 624
-const POSTCARD_WIDE_UNIT = 216 // 1080 x 648
+const POSTCARD_MAX_UNIT = 336 // 1680 x 1008
+export const POSTCARD_DESIGN_WIDTH = 1040 // 1040 x 624 design baseline for --card-scale = 1
+export const MAX_BLESSING_CHARS = 20
 
 /**
  * 归一化 WheelEvent.deltaMode（0=px, 1=line*32, 2=page*viewportSize），
@@ -218,8 +221,8 @@ export function createWheelPagerGuard(options: WheelPagerGuardOptions = {}): Whe
 
 /**
  * 计算明信片 5:3 整数像素画布尺寸：
- * - 桌面端目标 1040×624（宽屏/高屏上限 1080×648），静止态 1:1 整数像素渲染（scale = 1）；
- * - 中等笔记本视口按 5:3 整数倍自适应收缩至不低于 900×540，依然保持 scale = 1 零模糊；
+ * - 桌面端上限提升至 1680×1008（4K 外接屏自然铺满），静止态 1:1 整数像素渲染（scale = 1，零模糊）；
+ * - 4K 2x / 1080p（1920×1080）贴合至约 1380×828；13"/14" 笔记本平滑贴合不溢出（1280×720 总高 ≤ 720）；
  * - 仅在小屏视口低于 900×540 可用空间时优雅降级使用 scale 缩放。
  */
 export function computePostcardCanvasLayout(
@@ -229,23 +232,22 @@ export function computePostcardCanvasLayout(
   const vw = Math.max(320, Math.floor(safeNonNegative(viewportWidth)))
   const vh = Math.max(320, Math.floor(safeNonNegative(viewportHeight)))
 
-  const padX = vw < 720 ? 96 : 156
-  const reserveY = 169
+  const padX = vw < 720 ? 96 : 176
+  const reserveY = Math.max(175, Math.min(252, Math.round(vh * 0.2333)))
   const availW = Math.max(240, vw - padX)
   const availH = Math.max(180, vh - reserveY)
 
-  const maxUnit = vw >= 1680 && vh >= 880 ? POSTCARD_WIDE_UNIT : POSTCARD_STANDARD_UNIT
   const fitUnit = Math.floor(Math.min(availW / 5, availH / 3))
 
   if (fitUnit >= POSTCARD_BASE_UNIT) {
-    const unit = Math.min(maxUnit, fitUnit)
+    const unit = Math.min(POSTCARD_MAX_UNIT, fitUnit)
     const width = unit * 5
     const height = unit * 3
     return {
       width,
       height,
       scale: 1,
-      isSpacious: width >= 1000,
+      canvasScale: Number((width / POSTCARD_DESIGN_WIDTH).toFixed(4)),
     }
   }
 
@@ -256,23 +258,37 @@ export function computePostcardCanvasLayout(
     width: baseW,
     height: baseH,
     scale,
-    isSpacious: false,
+    canvasScale: Number((baseW / POSTCARD_DESIGN_WIDTH).toFixed(4)),
   }
 }
 
 /**
- * 判断给定容器内是否存在打开的对话框或弹层（如 Card 03 其他模型弹层）。
+ * 判断给定容器内是否存在打开的对话框或弹层（如 Card 03 其他模型弹层、Card 06 公开祝福确认层）。
  */
 export function hasOpenRecapDialog(container: EventTarget | null): boolean {
   return (
     typeof Element !== 'undefined'
     && container instanceof Element
-    && container.querySelector('[role="dialog"], .others-popover-backdrop') !== null
+    && container.querySelector('[role="dialog"], .others-popover-backdrop, .blessing-confirm-backdrop') !== null
   )
 }
 
 /**
- * 判断滚轮事件是否应由页面弹层、管理员展开抽屉或内部可滚动容器消费，避免翻页抢占滚动条。
+ * 判断当前是否处于文本输入焦点态（如 Card 06 祝福输入框），避免打字时误触翻页。
+ */
+export function isRecapInputFocused(doc: Document | null | undefined = typeof document !== 'undefined' ? document : null): boolean {
+  const active = doc?.activeElement as HTMLElement | null | undefined
+  if (!active) return false
+  return (
+    active.tagName === 'INPUT'
+    || active.tagName === 'TEXTAREA'
+    || active.tagName === 'SELECT'
+    || active.isContentEditable
+  )
+}
+
+/**
+ * 判断滚轮事件是否应由页面弹层、输入框、管理员展开抽屉或内部可滚动容器消费，避免翻页抢占。
  */
 export function canScrollableElementConsumeWheel(
   target: EventTarget | null,
@@ -280,7 +296,7 @@ export function canScrollableElementConsumeWheel(
   deltaX: number,
   deltaY: number
 ): boolean {
-  if (hasOpenRecapDialog(boundary)) {
+  if (hasOpenRecapDialog(boundary) || isRecapInputFocused()) {
     return true
   }
 
@@ -294,6 +310,8 @@ export function canScrollableElementConsumeWheel(
     if (
       node.getAttribute('role') === 'dialog'
       || node.classList.contains('others-popover-backdrop')
+      || node.classList.contains('blessing-confirm-backdrop')
+      || node.classList.contains('blessing-composer')
       || node.classList.contains('admin-drawer')
     ) {
       return true
@@ -1122,4 +1140,365 @@ export function formatRankDisplay(rank: RecapRank, showExactRank = false): RankD
     primary: `超越 ${percentileText}% ABC 伙伴`,
     percentileText,
   }
+}
+
+export interface BlessingValidationResult {
+  valid: boolean
+  trimmed: string
+  length: number
+  error: string | null
+}
+
+/**
+ * 按 Unicode 码点严格计算真实字符数（emoji 等代理对按 1 字计）。
+ */
+export function countBlessingChars(raw: string): number {
+  return Array.from(raw).length
+}
+
+/**
+ * 对齐后端 user_me_recap_blessings.rs 的控制字符归一化规则：
+ * 将 Unicode 控制字符（Cc）及 U+2028 / U+2029 替换为空格后再去除首尾空白。
+ */
+export function normalizeBlessingContent(raw: string): string {
+  return raw
+    .replace(/[\p{Cc}\u2028\u2029]/gu, ' ')
+    .trim()
+}
+
+/**
+ * 校验祝福语内容：按后端同口径归一化后须在 1..20 个真实 Unicode 字符内。
+ */
+export function validateBlessingDraft(raw: string): BlessingValidationResult {
+  const trimmed = normalizeBlessingContent(raw)
+  const length = countBlessingChars(trimmed)
+  if (length === 0) {
+    return {
+      valid: false,
+      trimmed,
+      length: 0,
+      error: '先写一句祝福再发送吧',
+    }
+  }
+  if (length > MAX_BLESSING_CHARS) {
+    return {
+      valid: false,
+      trimmed,
+      length,
+      error: `祝福最多 ${MAX_BLESSING_CHARS} 个字哦`,
+    }
+  }
+  return {
+    valid: true,
+    trimmed,
+    length,
+    error: null,
+  }
+}
+
+/**
+ * 提取同事弹幕单字圆形头像字符（实名取后端 avatar_char 或姓名首字，匿名固定为「匿」）。
+ */
+export function extractBlessingAvatarChar(
+  authorName: string | null | undefined,
+  isAnonymous = false,
+  explicitAvatarChar?: string | null
+): string {
+  if (isAnonymous) return '匿'
+  const explicit = explicitAvatarChar?.trim()
+  if (explicit) {
+    const ch = Array.from(explicit)[0]
+    if (ch) return /[a-z]/.test(ch) ? ch.toUpperCase() : ch
+  }
+  const name = authorName?.trim()
+  if (name) {
+    const ch = Array.from(name)[0]
+    if (ch) return /[a-z]/.test(ch) ? ch.toUpperCase() : ch
+  }
+  return '伙'
+}
+
+/**
+ * Card 06 底部 5 枚快选内置祝福词（定稿温暖新年 + ABC 风格，零编译/加班梗，严格 <= 20 Unicode 字符）。
+ */
+export function getQuickBlessingPresets(year: number): string[] {
+  const nextYear = year + 1
+  return [
+    `${nextYear} 新年快乐，平安喜乐！`,
+    '祝 ABC 越做越好，更上一层楼！',
+    '新的一年万事胜意，所念皆成 ✨',
+    `感谢${year}并肩同行，${nextYear}一起加油！`,
+    '愿 ABC 产品大卖，团队越来越好！',
+  ]
+}
+
+export interface DanmakuViewportProfile {
+  laneCount: number
+  laneTops: readonly number[]
+  maxActive: number
+  dealIntervalMs: number
+  laneDurationsSec: readonly number[]
+}
+
+/**
+ * 按视口宽度自适应弹幕轨道与密度：
+ * - 4K / 宽屏（>= 1800px）：5 条错峰轨道，同屏上限 8 条（常态 7–8 条）；
+ * - 普通桌面 / 笔记本（< 1800px）：4 条错峰轨道，同屏上限 6 条（常态 5–6 条）。
+ * 同轨道采用恒定巡航时长（速度一致），配合 >=42% 视口追尾间距从物理上彻底杜绝后车追尾重叠。
+ */
+export function computeDanmakuViewportProfile(viewportWidth: number): DanmakuViewportProfile {
+  if (safeNonNegative(viewportWidth) >= 1800) {
+    return {
+      laneCount: 5,
+      laneTops: [4, 24, 44, 64, 84],
+      maxActive: 8,
+      dealIntervalMs: 1850,
+      laneDurationsSec: [18.4, 19.6, 20.8, 19.0, 20.2],
+    }
+  }
+  return {
+    laneCount: 4,
+    laneTops: [6, 30, 55, 80],
+    maxActive: 6,
+    dealIntervalMs: 2200,
+    laneDurationsSec: [16.2, 17.4, 18.4, 16.8],
+  }
+}
+
+export interface DanmakuDealerItem {
+  id: string
+}
+
+export interface DanmakuDealerOptions {
+  /** 错峰轨道数（4K 宽屏 5 轨，普通屏 4 轨） */
+  laneCount?: number
+  /** 同屏同时在飘硬上限（4K 宽屏 8 条，普通屏 6 条） */
+  maxActive?: number
+  /** 单条轨道最多同时在飘条数（默认 2 条，前后错开） */
+  maxPerLane?: number
+  /** 同轨道发下一条前，上一条至少已滑过的视口比例（默认 0.42，杜绝首尾碰撞） */
+  minHeadwayRatio?: number
+  /** 各轨道恒定巡航时长（ms），确保同轨后车速度绝不快于前车 */
+  laneDurationsMs?: readonly number[]
+}
+
+export interface DealtDanmaku<T extends DanmakuDealerItem> {
+  item: T
+  lane: number
+  durationMs: number
+}
+
+export interface DanmakuDealer<T extends DanmakuDealerItem> {
+  configure: (options: DanmakuDealerOptions) => void
+  syncPool: (items: readonly T[]) => void
+  enqueuePriority: (item: T) => boolean
+  dealNext: (nowMs?: number) => DealtDanmaku<T> | null
+  markFinished: (id: string) => void
+  clearActive: () => void
+  getActiveCount: () => number
+}
+
+/**
+ * 单队列防追尾弹幕发牌机调度器：
+ * - 同一时刻同一条 id 在屏幕上严格最多只存在 1 份（池子共 N 条则同屏 <= min(maxActive, N)）；
+ * - 适配 4K 5 轨 7–8 条 / 普通屏 4 轨 5–6 条，允许单轨前后错开 1–2 条；
+ * - 同轨道仅当上一条已滑过 >= 42% 视口宽度且后车巡航时长 >= 前车（不追尾）时才允许发牌，彻底杜绝首尾碰撞；
+ * - 刚发出的自己祝福或 SSE 新收到的同事祝福优先进入下一安全轨道单独飘出 1 次，飘完离屏后再回轮播池排队。
+ */
+export function createDanmakuDealer<T extends DanmakuDealerItem>(
+  initialOptions: DanmakuDealerOptions = {}
+): DanmakuDealer<T> {
+  let laneCount = Math.max(1, initialOptions.laneCount ?? 4)
+  let maxActive = Math.max(1, initialOptions.maxActive ?? 6)
+  let maxPerLane = Math.max(1, initialOptions.maxPerLane ?? 2)
+  let minHeadwayRatio = Math.min(0.95, Math.max(0.2, initialOptions.minHeadwayRatio ?? 0.42))
+  let laneDurationsMs: number[] = Array.from(
+    { length: laneCount },
+    (_, i) => Math.max(4000, initialOptions.laneDurationsMs?.[i] ?? (16_200 + (i % 4) * 900))
+  )
+
+  interface LaneFlight {
+    id: string
+    launchedAt: number
+    durationMs: number
+  }
+
+  const byId = new Map<string, T>()
+  let poolOrder: string[] = []
+  let poolCursor = 0
+  const priorityQueue: string[] = []
+  const activeIds = new Set<string>()
+  let laneFlights: LaneFlight[][] = Array.from({ length: laneCount }, () => [])
+
+  function isLaneSafe(lane: number, nowMs: number, nextDurationMs: number): boolean {
+    const flights = laneFlights[lane]
+    if (!flights || flights.length >= maxPerLane) return false
+    if (flights.length === 0) return true
+    const prev = flights[flights.length - 1]
+    // Ensure trailing pill is never faster than leading pill AND leading pill has cleared >= minHeadwayRatio
+    if (nextDurationMs < prev.durationMs) return false
+    const elapsed = nowMs - prev.launchedAt
+    return elapsed >= prev.durationMs * minHeadwayRatio
+  }
+
+  function pickSafeLane(nowMs: number): number {
+    let bestLane = -1
+    let bestCount = Number.POSITIVE_INFINITY
+    let oldestLaunch = Number.POSITIVE_INFINITY
+
+    for (let i = 0; i < laneCount; i++) {
+      const durationMs = laneDurationsMs[i] ?? 17_000
+      if (!isLaneSafe(i, nowMs, durationMs)) continue
+      const flights = laneFlights[i]
+      const count = flights.length
+      const lastLaunch = count > 0 ? flights[count - 1].launchedAt : Number.NEGATIVE_INFINITY
+      // Prefer emptier lanes first, then least-recently-launched lane
+      if (count < bestCount || (count === bestCount && lastLaunch < oldestLaunch)) {
+        bestCount = count
+        oldestLaunch = lastLaunch
+        bestLane = i
+      }
+    }
+    return bestLane
+  }
+
+  return {
+    configure(next) {
+      const nextLaneCount = Math.max(1, next.laneCount ?? laneCount)
+      laneCount = nextLaneCount
+      maxActive = Math.max(1, next.maxActive ?? maxActive)
+      maxPerLane = Math.max(1, next.maxPerLane ?? maxPerLane)
+      if (next.minHeadwayRatio !== undefined) {
+        minHeadwayRatio = Math.min(0.95, Math.max(0.2, next.minHeadwayRatio))
+      }
+      laneDurationsMs = Array.from(
+        { length: laneCount },
+        (_, i) => Math.max(4000, next.laneDurationsMs?.[i] ?? laneDurationsMs[i] ?? (16_200 + (i % 4) * 900))
+      )
+      const resized: LaneFlight[][] = Array.from({ length: laneCount }, (_, i) => laneFlights[i] ?? [])
+      laneFlights = resized
+    },
+
+    syncPool(items) {
+      const nextOrder: string[] = []
+      const seen = new Set<string>()
+      for (const item of items) {
+        const id = item?.id?.trim()
+        if (!id || seen.has(id)) continue
+        seen.add(id)
+        byId.set(id, item)
+        nextOrder.push(id)
+      }
+      poolOrder = nextOrder
+      if (poolOrder.length === 0) {
+        poolCursor = 0
+      } else {
+        poolCursor = poolCursor % poolOrder.length
+      }
+    },
+
+    enqueuePriority(item) {
+      const id = item?.id?.trim()
+      if (!id) return false
+      byId.set(id, item)
+      if (!poolOrder.includes(id)) {
+        poolOrder.push(id)
+      }
+      if (activeIds.has(id) || priorityQueue.includes(id)) {
+        return false
+      }
+      priorityQueue.push(id)
+      return true
+    },
+
+    dealNext(nowMs = Date.now()) {
+      if (activeIds.size >= maxActive) {
+        return null
+      }
+      const lane = pickSafeLane(nowMs)
+      if (lane === -1) {
+        return null
+      }
+      const durationMs = laneDurationsMs[lane] ?? 17_000
+
+      // 1. Drain priority queue first
+      while (priorityQueue.length > 0) {
+        const nextId = priorityQueue.shift()
+        if (!nextId || activeIds.has(nextId)) continue
+        const item = byId.get(nextId)
+        if (!item) continue
+        activeIds.add(nextId)
+        laneFlights[lane].push({ id: nextId, launchedAt: nowMs, durationMs })
+        return { item, lane, durationMs }
+      }
+
+      // 2. Regular pool rotation (strictly non-active id)
+      if (poolOrder.length === 0) {
+        return null
+      }
+
+      const len = poolOrder.length
+      for (let step = 0; step < len; step++) {
+        const idx = (poolCursor + step) % len
+        const candidateId = poolOrder[idx]
+        if (activeIds.has(candidateId)) continue
+        const item = byId.get(candidateId)
+        if (!item) continue
+        poolCursor = (idx + 1) % len
+        activeIds.add(candidateId)
+        laneFlights[lane].push({ id: candidateId, launchedAt: nowMs, durationMs })
+        return { item, lane, durationMs }
+      }
+
+      return null
+    },
+
+    markFinished(id) {
+      activeIds.delete(id)
+      for (const flights of laneFlights) {
+        const idx = flights.findIndex(f => f.id === id)
+        if (idx !== -1) {
+          flights.splice(idx, 1)
+        }
+      }
+    },
+
+    clearActive() {
+      activeIds.clear()
+      priorityQueue.length = 0
+      laneFlights = Array.from({ length: laneCount }, () => [])
+    },
+
+    getActiveCount() {
+      return activeIds.size
+    },
+  }
+}
+
+/**
+ * 按 id 严格去重合并同事弹幕（防止 POST 返回与 SSE 广播重复飘出同一条）。
+ */
+export function mergeUniqueBlessings(
+  existing: readonly RecapBlessing[],
+  incoming: readonly RecapBlessing[]
+): { list: RecapBlessing[]; added: RecapBlessing[] } {
+  const seen = new Set<string>()
+  const list: RecapBlessing[] = []
+  for (const item of existing) {
+    const id = item?.id?.trim()
+    if (!id || seen.has(id)) continue
+    seen.add(id)
+    list.push(item)
+  }
+
+  const added: RecapBlessing[] = []
+  for (const item of incoming) {
+    const id = item?.id?.trim()
+    if (!id || seen.has(id)) continue
+    seen.add(id)
+    list.push(item)
+    added.push(item)
+  }
+
+  return { list, added }
 }

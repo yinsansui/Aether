@@ -20,22 +20,36 @@ fn parse_year(path: &str) -> Option<i32> {
     year.parse().ok().filter(|y| (2024..=2030).contains(y))
 }
 
-pub(super) async fn get(
+#[path = "user_me_recap_blessings.rs"]
+mod blessings;
+
+pub(super) async fn handle(
     state: &AppState,
     context: &GatewayPublicRequestContext,
     headers: &HeaderMap,
+    kind: &str,
+    request_body: Option<&axum::body::Bytes>,
 ) -> Response {
     let auth = match resolve_authenticated_local_user(state, context, headers).await {
         Ok(auth) => auth,
         Err(response) => return response,
     };
-    let Some(year) = parse_year(&context.request_path) else {
+    let path = context.request_path.trim_end_matches('/');
+    let recap_path = match kind {
+        "recap_blessings_stream" => path.strip_suffix("/blessings/stream"),
+        "recap_blessings" | "recap_blessing_create" => path.strip_suffix("/blessings"),
+        _ => Some(path),
+    };
+    let Some(year) = recap_path.and_then(parse_year) else {
         return build_auth_error_response(
             StatusCode::BAD_REQUEST,
             "年份应在 2024 至 2030 之间",
             false,
         );
     };
+    if kind != "recap" {
+        return blessings::handle(state, &auth.user, year as i16, kind, request_body).await;
+    }
     authenticated_recap(
         &state.data,
         &state.recap_cache,

@@ -148,8 +148,8 @@
       :poses="cycles.c4Primary"
       :alt="`${primaryName} 伙伴`"
       :height-px="120"
-      :wrap-style="{ right: '36px', bottom: '22px' }"
-      :note-style="{ top: '-26px', right: '2px', '--rot': '-2deg', transform: 'rotate(-2deg)', '--tape-color': 'rgba(138, 118, 194, 0.45)' }"
+      :wrap-style="{ right: 'calc(36px * var(--card-scale, 1))', bottom: 'calc(22px * var(--card-scale, 1))' }"
+      :note-style="{ top: 'calc(-26px * var(--card-scale, 1))', right: 'calc(2px * var(--card-scale, 1))', '--rot': '-2deg', transform: 'rotate(-2deg)', '--tape-color': 'rgba(138, 118, 194, 0.45)' }"
     />
   </article>
 </template>

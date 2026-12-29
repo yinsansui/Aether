@@ -2160,6 +2160,10 @@ impl UpsertUsageRecord {
 
 #[async_trait]
 pub trait UsageWriteRepository: Send + Sync {
+    fn recap_blessings(&self) -> Option<&dyn super::recap::RecapBlessingRepository> {
+        None
+    }
+
     /// Whether lightweight first-byte upserts avoid backend-wide counter rebuilds.
     fn supports_first_byte_usage_fast_path(&self) -> bool {
         false

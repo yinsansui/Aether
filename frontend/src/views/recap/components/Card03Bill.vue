@@ -22,10 +22,7 @@
         <span>·</span>
         <span>OFFICIAL PRICE VS AETHER</span>
       </div>
-      <h2
-        class="pc-title"
-        style="font-size: 28px; margin-top: 5px;"
-      >
+      <h2 class="pc-title pc-title-bill">
         透明算力账单 · 官网直连 vs Aether
       </h2>
 
@@ -187,8 +184,8 @@
       :poses="cycles.c3Ds"
       alt="DeepSeek 伙伴"
       :height-px="110"
-      :wrap-style="{ right: '34px', bottom: '20px' }"
-      :note-style="{ top: '-25px', right: '2px', '--rot': '-2.5deg', transform: 'rotate(-2.5deg)', '--tape-color': 'rgba(88, 152, 118, 0.45)' }"
+      :wrap-style="{ right: 'calc(34px * var(--card-scale, 1))', bottom: 'calc(20px * var(--card-scale, 1))' }"
+      :note-style="{ top: 'calc(-25px * var(--card-scale, 1))', right: 'calc(2px * var(--card-scale, 1))', '--rot': '-2.5deg', transform: 'rotate(-2.5deg)', '--tape-color': 'rgba(88, 152, 118, 0.45)' }"
     />
   </article>
 </template>

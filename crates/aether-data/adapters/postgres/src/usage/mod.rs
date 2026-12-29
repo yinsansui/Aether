@@ -10145,6 +10145,12 @@ impl UsageReadRepository for SqlxUsageReadRepository {
 
 #[async_trait]
 impl UsageWriteRepository for SqlxUsageReadRepository {
+    fn recap_blessings(
+        &self,
+    ) -> Option<&dyn aether_data_contracts::repository::usage::recap::RecapBlessingRepository> {
+        Some(self)
+    }
+
     fn supports_first_byte_usage_fast_path(&self) -> bool {
         true
     }

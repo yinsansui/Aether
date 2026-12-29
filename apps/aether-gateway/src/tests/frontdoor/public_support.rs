@@ -54,6 +54,8 @@ const TEST_EMAIL_VERIFICATION_TOKEN: &str =
 mod auth_cookie;
 #[path = "public_support/dashboard.rs"]
 mod dashboard;
+#[path = "public_support/recap_blessings.rs"]
+mod recap_blessings;
 #[path = "public_support/vscodex.rs"]
 mod vscodex;
 

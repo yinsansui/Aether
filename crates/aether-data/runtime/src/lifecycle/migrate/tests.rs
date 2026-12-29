@@ -1601,6 +1601,7 @@ fn pending_migrations_from_applied_skips_versions_already_applied() {
             20261222000100,
             20261222000200,
             20261222000300,
+            20261229000000,
         ]
     );
 }
@@ -1660,6 +1661,7 @@ async fn postgres_migrations_create_core_config_tables_when_url_is_set() {
 
     for table_name in [
         "users",
+        "annual_recap_blessings",
         "user_preferences",
         "user_sessions",
         "api_keys",

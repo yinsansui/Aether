@@ -1,12 +1,110 @@
 use aether_data_contracts::repository::usage::recap::{
-    AdminStats, CompanyRows, Day, ModelUsage, Night, PersonalRows, Provider, RecapReader,
-    RecentSample,
+    AdminStats, BlessingResult, CompanyRows, Day, ModelUsage, Night, PersonalRows, Provider,
+    RecapBlessing, RecapBlessingRepository, RecapReader, RecentSample,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use sqlx::PgPool;
+use uuid::Uuid;
 
 use super::{DataLayerError, SqlxResultExt, SqlxUsageReadRepository};
+
+#[async_trait]
+impl RecapBlessingRepository for SqlxUsageReadRepository {
+    async fn latest(&self, year: i16) -> Result<Vec<RecapBlessing>, DataLayerError> {
+        let rows = sqlx::query_as(
+            "SELECT id::text, user_id::text, author_name, is_anonymous, content, created_at
+             FROM annual_recap_blessings WHERE year = $1
+             ORDER BY created_at DESC, id DESC LIMIT 100",
+        )
+        .bind(year)
+        .fetch_all(&self.pool)
+        .await
+        .map_postgres_err()?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(id, user_id, author_name, is_anonymous, content, created_at)| {
+                    RecapBlessing::from_record(
+                        id,
+                        year,
+                        user_id,
+                        author_name,
+                        is_anonymous,
+                        content,
+                        created_at,
+                    )
+                },
+            )
+            .collect())
+    }
+
+    async fn create(
+        &self,
+        year: i16,
+        user_id: Uuid,
+        author_name: String,
+        is_anonymous: bool,
+        content: String,
+    ) -> Result<BlessingResult, DataLayerError> {
+        let user_id = user_id.to_string();
+        self.tx_runner
+            .run_read_write(move |tx| {
+                Box::pin(async move {
+                    // Even the first send has no row to lock. Read the quota in a
+                    // separate statement so it sees the previous sender's commit.
+                    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+                        .bind(format!("recap-blessings:{year}:{user_id}"))
+                        .execute(&mut **tx)
+                        .await
+                        .map_postgres_err()?;
+                    let (count, too_recent): (i64, bool) = sqlx::query_as(
+                        "SELECT count(*), COALESCE(max(created_at) > statement_timestamp()
+                             - interval '10 seconds', false)
+                         FROM annual_recap_blessings WHERE year = $1 AND user_id = $2::uuid",
+                    )
+                    .bind(year)
+                    .bind(&user_id)
+                    .fetch_one(&mut **tx)
+                    .await
+                    .map_postgres_err()?;
+                    if count >= 10 {
+                        return Ok(BlessingResult::YearlyLimit);
+                    }
+                    if too_recent {
+                        return Ok(BlessingResult::TooFrequent);
+                    }
+
+                    let id = Uuid::new_v4().to_string();
+                    let created_at = sqlx::query_scalar(
+                        "INSERT INTO annual_recap_blessings
+                             (id, year, user_id, author_name, is_anonymous, content, created_at)
+                         VALUES ($1::uuid, $2, $3::uuid, $4, $5, $6, statement_timestamp())
+                         RETURNING created_at",
+                    )
+                    .bind(&id)
+                    .bind(year)
+                    .bind(&user_id)
+                    .bind(if is_anonymous { "匿名" } else { &author_name })
+                    .bind(is_anonymous)
+                    .bind(&content)
+                    .fetch_one(&mut **tx)
+                    .await
+                    .map_postgres_err()?;
+                    Ok(BlessingResult::Created(RecapBlessing::from_record(
+                        id,
+                        year,
+                        user_id,
+                        author_name,
+                        is_anonymous,
+                        content,
+                        created_at,
+                    )))
+                })
+            })
+            .await
+    }
+}
 
 fn bounds(year: i32) -> Result<(DateTime<Utc>, DateTime<Utc>), DataLayerError> {
     if !(2024..=2030).contains(&year) {

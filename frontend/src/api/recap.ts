@@ -1,6 +1,23 @@
 import apiClient from './client'
+import { getClientDeviceId } from '@/utils/deviceId'
+import { getApiUrl } from '@/utils/url'
 
 export type RecapFamily = 'GPT' | 'DeepSeek' | 'Claude' | 'Gemini'
+
+export interface RecapBlessing {
+  id: string
+  year: number
+  user_id?: string | null
+  author_name: string
+  avatar_char: string
+  is_anonymous: boolean
+  content: string
+  created_at: string
+}
+
+export interface RecapBlessingListResponse {
+  items: RecapBlessing[]
+}
 
 export interface RecapCost {
   official_with_cache: number
@@ -191,4 +208,261 @@ export async function getMyAnnualRecap(
     params ? { signal, params } : { signal }
   )
   return response.data
+}
+
+export async function getRecapBlessings(
+  year: number = DEFAULT_RECAP_YEAR,
+  signal?: AbortSignal
+): Promise<RecapBlessing[]> {
+  const response = await apiClient.get<RecapBlessingListResponse>(
+    `/api/users/me/recap/${year}/blessings`,
+    { signal }
+  )
+  if (!Array.isArray(response.data?.items)) return []
+  return response.data.items
+    .map(item => normalizeRecapBlessing(item))
+    .filter((item): item is RecapBlessing => item !== null)
+}
+
+export async function createRecapBlessing(
+  year: number = DEFAULT_RECAP_YEAR,
+  content: string,
+  isAnonymous = false,
+  signal?: AbortSignal
+): Promise<RecapBlessing> {
+  const response = await apiClient.post<RecapBlessing>(
+    `/api/users/me/recap/${year}/blessings`,
+    { content, is_anonymous: isAnonymous },
+    { signal }
+  )
+  const normalized = normalizeRecapBlessing(response.data)
+  if (!normalized) {
+    throw new Error('Invalid recap blessing response')
+  }
+  return normalized
+}
+
+function resolveFirstChar(text: unknown, fallback: string): string {
+  if (typeof text !== 'string') return fallback
+  const trimmed = text.trim()
+  if (!trimmed) return fallback
+  const first = Array.from(trimmed)[0]
+  if (!first) return fallback
+  return /[a-z]/.test(first) ? first.toUpperCase() : first
+}
+
+function normalizeRecapBlessing(value: unknown): RecapBlessing | null {
+  if (!value || typeof value !== 'object') return null
+  const rec = value as Record<string, unknown>
+  const id = typeof rec.id === 'string' ? rec.id.trim() : ''
+  const content = typeof rec.content === 'string' ? rec.content.trim() : ''
+  if (!id || !content) return null
+
+  const isAnonymous = Boolean(rec.is_anonymous)
+  const rawAuthor = typeof rec.author_name === 'string' ? rec.author_name.trim() : ''
+  const authorName = isAnonymous ? (rawAuthor || '匿名伙伴') : rawAuthor
+  if (!isAnonymous && !authorName) return null
+
+  const avatarChar = isAnonymous
+    ? '匿'
+    : resolveFirstChar(rec.avatar_char, resolveFirstChar(authorName, '伙'))
+
+  const userId = typeof rec.user_id === 'string' && rec.user_id.trim().length > 0
+    ? rec.user_id.trim()
+    : null
+  const year = typeof rec.year === 'number' && Number.isFinite(rec.year)
+    ? rec.year
+    : DEFAULT_RECAP_YEAR
+  const createdAt = typeof rec.created_at === 'string' ? rec.created_at : ''
+
+  return {
+    id,
+    year,
+    user_id: userId,
+    author_name: authorName,
+    avatar_char: avatarChar,
+    is_anonymous: isAnonymous,
+    content,
+    created_at: createdAt,
+  }
+}
+
+/**
+ * 解析单条 SSE 事件块，仅提取合法的 blessing 事件载荷；忽略心跳/注释/无关事件。
+ */
+export function parseRecapBlessingSseEvent(rawBlock: string): RecapBlessing | null {
+  const normalized = rawBlock.replace(/\r\n/g, '\n').trim()
+  if (!normalized) return null
+
+  let eventName = ''
+  const dataLines: string[] = []
+
+  for (const line of normalized.split('\n')) {
+    if (!line || line.startsWith(':')) continue
+    const colonIdx = line.indexOf(':')
+    const field = colonIdx === -1 ? line : line.slice(0, colonIdx)
+    let value = colonIdx === -1 ? '' : line.slice(colonIdx + 1)
+    if (value.startsWith(' ')) value = value.slice(1)
+
+    if (field === 'event') {
+      eventName = value.trim()
+    } else if (field === 'data') {
+      dataLines.push(value)
+    }
+  }
+
+  if (eventName && eventName !== 'blessing' && eventName !== 'message') {
+    return null
+  }
+  if (dataLines.length === 0) return null
+
+  try {
+    const parsed: unknown = JSON.parse(dataLines.join('\n'))
+    return normalizeRecapBlessing(parsed)
+  } catch {
+    return null
+  }
+}
+
+export interface StreamRecapBlessingsOptions {
+  year?: number
+  signal: AbortSignal
+  onBlessing: (blessing: RecapBlessing) => void
+  /** SSE 连接首次建立或每次断线重连就绪时触发，用于补拉列表按 id 去重合并 */
+  onReady?: () => void
+  fetchImpl?: typeof fetch
+  getToken?: () => string | null
+  restoreSession?: () => Promise<string>
+  reconnectDelayMs?: number
+}
+
+function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted || ms <= 0) return Promise.resolve()
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    const onAbort = () => {
+      clearTimeout(timer)
+      signal.removeEventListener('abort', onAbort)
+      resolve()
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+/**
+ * 使用 fetch() + ReadableStream 订阅 Card 06 实时祝福 SSE 流：
+ * - 携带内存态 Bearer Token 与 X-Client-Device-Id（原生 EventSource 无法附带自定义 Header）；
+ * - 404/403/405/501 时静默停止并降级内置弹幕；断线时指数退避重连，signal.abort() 立即释放连接。
+ */
+export async function streamRecapBlessings(options: StreamRecapBlessingsOptions): Promise<void> {
+  const {
+    year = DEFAULT_RECAP_YEAR,
+    signal,
+    onBlessing,
+    onReady,
+    fetchImpl = fetch,
+    getToken = () => apiClient.getToken(),
+    restoreSession = () => apiClient.restoreSession(),
+    reconnectDelayMs = 2000,
+  } = options
+
+  const url = getApiUrl(`/api/users/me/recap/${year}/blessings/stream`)
+  let attempt = 0
+  let authRefreshed = false
+
+  while (!signal.aborted) {
+    let reader: ReadableStreamDefaultReader<Uint8Array> | null = null
+    try {
+      const headers: Record<string, string> = {
+        Accept: 'text/event-stream',
+        'Cache-Control': 'no-cache',
+        'X-Client-Device-Id': getClientDeviceId(),
+      }
+      const token = getToken()
+      if (token) {
+        headers.Authorization = `Bearer ${token}`
+      }
+
+      const response = await fetchImpl(url, {
+        method: 'GET',
+        headers,
+        credentials: 'include',
+        signal,
+      })
+
+      if (signal.aborted) return
+
+      if (response.status === 401 && !authRefreshed) {
+        authRefreshed = true
+        try {
+          await restoreSession()
+          continue
+        } catch {
+          return
+        }
+      }
+
+      if (
+        response.status === 404
+        || response.status === 403
+        || response.status === 405
+        || response.status === 501
+      ) {
+        return
+      }
+
+      if (!response.ok || !response.body) {
+        attempt += 1
+        const delay = Math.min(15_000, reconnectDelayMs * (2 ** Math.min(attempt - 1, 3)))
+        await sleepAbortable(delay, signal)
+        continue
+      }
+
+      attempt = 0
+      authRefreshed = false
+      onReady?.()
+      reader = response.body.getReader()
+      const decoder = new TextDecoder('utf-8')
+      let buffer = ''
+
+      while (!signal.aborted) {
+        const { value, done } = await reader.read()
+        if (done) break
+        buffer += decoder.decode(value, { stream: true })
+        const normalized = buffer.replace(/\r\n/g, '\n')
+        const blocks = normalized.split('\n\n')
+        buffer = blocks.pop() ?? ''
+
+        for (const block of blocks) {
+          const blessing = parseRecapBlessingSseEvent(block)
+          if (blessing) {
+            onBlessing(blessing)
+          }
+        }
+      }
+
+      if (!signal.aborted && buffer.trim()) {
+        const trailing = parseRecapBlessingSseEvent(buffer)
+        if (trailing) onBlessing(trailing)
+      }
+    } catch {
+      if (signal.aborted) return
+    } finally {
+      if (reader) {
+        try {
+          await reader.cancel()
+        } catch {
+          // Ignore stream cancellation error on teardown
+        }
+      }
+    }
+
+    if (signal.aborted) return
+    attempt += 1
+    const delay = Math.min(15_000, reconnectDelayMs * (2 ** Math.min(attempt - 1, 3)))
+    await sleepAbortable(delay, signal)
+  }
 }

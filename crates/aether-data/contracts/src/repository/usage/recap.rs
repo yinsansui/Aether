@@ -4,6 +4,102 @@ use serde::Serialize;
 
 use crate::DataLayerError;
 
+#[derive(Debug, Clone, Serialize)]
+pub struct RecapBlessing {
+    pub id: String,
+    pub year: i16,
+    user_id: Option<String>,
+    author_name: String,
+    avatar_char: char,
+    is_anonymous: bool,
+    pub content: String,
+    pub created_at: DateTime<Utc>,
+}
+
+impl RecapBlessing {
+    /// Mask the identity before the record can reach JSON or the broadcast channel.
+    pub fn from_record(
+        id: String,
+        year: i16,
+        user_id: String,
+        author_name: String,
+        is_anonymous: bool,
+        content: String,
+        created_at: DateTime<Utc>,
+    ) -> Self {
+        let (user_id, author_name) = if is_anonymous {
+            (None, "匿名".to_owned())
+        } else {
+            (Some(user_id), author_name)
+        };
+        let avatar_char = author_name
+            .trim_start()
+            .chars()
+            .next()
+            .unwrap_or('?')
+            .to_ascii_uppercase();
+        Self {
+            id,
+            year,
+            user_id,
+            author_name,
+            avatar_char,
+            is_anonymous,
+            content,
+            created_at,
+        }
+    }
+}
+
+#[test]
+fn recap_blessing_masks_identity_and_uses_one_avatar_character() {
+    for (name, anonymous, avatar) in [
+        ("尹啸扬", false, "尹"),
+        ("  yang", false, "Y"),
+        ("éclair", false, "é"),
+        ("真实姓名", true, "匿"),
+    ] {
+        let item = RecapBlessing::from_record(
+            "id".into(),
+            2026,
+            "private-id".into(),
+            name.into(),
+            anonymous,
+            "hello".into(),
+            Utc::now(),
+        );
+        let value = serde_json::to_value(item).unwrap();
+        assert_eq!(value["avatar_char"], avatar);
+        assert_eq!(value["is_anonymous"], anonymous);
+        if anonymous {
+            assert_eq!(value.get("user_id"), Some(&serde_json::Value::Null));
+            assert_eq!(value["author_name"], "匿名");
+        } else {
+            assert_eq!(value["user_id"], "private-id");
+            assert_eq!(value["author_name"], name);
+        }
+    }
+}
+
+pub enum BlessingResult {
+    Created(RecapBlessing),
+    TooFrequent,
+    YearlyLimit,
+}
+
+#[async_trait]
+pub trait RecapBlessingRepository: Send + Sync {
+    async fn latest(&self, year: i16) -> Result<Vec<RecapBlessing>, DataLayerError>;
+    async fn create(
+        &self,
+        year: i16,
+        user_id: uuid::Uuid,
+        author_name: String,
+        is_anonymous: bool,
+        content: String,
+    ) -> Result<BlessingResult, DataLayerError>;
+}
+
 #[derive(Debug, Default)]
 pub struct Day {
     pub date: NaiveDate,
