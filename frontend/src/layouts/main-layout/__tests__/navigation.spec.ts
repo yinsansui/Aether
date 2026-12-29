@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import type { RouteLocationNormalizedLoaded } from 'vue-router'
 
 import { buildBreadcrumbs, buildNavigation } from '@/layouts/main-layout/navigation'
+import { dashboardRoutes } from '@/router/routes/dashboard'
 import type { MessageKey } from '@/i18n'
 
 const translate = (key: MessageKey) => `tx:${key}`
@@ -35,6 +36,26 @@ describe('main layout navigation builder', () => {
       'tx:nav.group.account',
     ])
     expect(navigation.flatMap(group => group.items.map(item => item.name))).toContain('tx:nav.myReferral')
+  })
+
+  it('hides annual recap from both user and admin sidebars while keeping the direct route', () => {
+    const userItems = buildNavigation({
+      canAccessAdmin: false,
+      modules: {},
+      isModuleActive: () => false,
+      t: translate,
+    }).flatMap(group => group.items)
+
+    const adminItems = buildNavigation({
+      canAccessAdmin: true,
+      modules: {},
+      isModuleActive: () => false,
+      t: translate,
+    }).flatMap(group => group.items)
+
+    expect(userItems.some(item => item.href.includes('/dashboard/recap'))).toBe(false)
+    expect(adminItems.some(item => item.href.includes('/dashboard/recap'))).toBe(false)
+    expect(dashboardRoutes.some(r => r.path === '/dashboard/recap/:year?' && r.name === 'AnnualRecap')).toBe(true)
   })
 
   it('exposes remote control to users and active administrators', () => {

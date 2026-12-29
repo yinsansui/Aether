@@ -2538,6 +2538,15 @@
   transform: translateX(-50%) translateY(0) scale(1);
 }
 
+.recap-page .party-pet:first-child .party-wish-note {
+  left: 0;
+  transform: translateX(0) translateY(6px) scale(0.92);
+}
+
+.recap-page .party-pet:first-child .party-wish-note.show {
+  transform: translateX(0) translateY(0) scale(1);
+}
+
 .recap-page .thanks-pet-hint {
   display: flex;
   align-items: center;

@@ -66,19 +66,12 @@
                     >{{ item.name }}</span>
                   </div>
 
-                  <div class="flex shrink-0 items-center gap-1.5">
-                    <span
-                      v-if="!collapsed && item.badge"
-                      class="rounded-full bg-[#e07d5a]/12 px-1.5 py-0.5 font-mono text-[10px] font-semibold leading-none text-[#c6633f] dark:bg-[#e07d5a]/20 dark:text-[#ee9d7f]"
-                    >{{ item.badge }}</span>
-
-                    <!-- Active Indicator -->
-                    <div
-                      v-if="isItemActive(item.href)"
-                      class="h-1 w-1 shrink-0 rounded-full bg-primary"
-                      :class="collapsed ? 'absolute right-1.5' : ''"
-                    />
-                  </div>
+                  <!-- Active Indicator -->
+                  <div
+                    v-if="isItemActive(item.href)"
+                    class="h-1 w-1 shrink-0 rounded-full bg-primary"
+                    :class="collapsed ? 'absolute right-1.5' : ''"
+                  />
                 </RouterLink>
               </TooltipTrigger>
               <TooltipContent
@@ -106,7 +99,6 @@ export interface NavigationItem {
   href: string
   icon: Component
   description?: string
-  badge?: string
 }
 
 export interface NavigationGroup {

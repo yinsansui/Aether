@@ -788,24 +788,51 @@ describe('recapModel & api/recap — blessing 20-char Unicode validation, single
     const forbidden = /编译|加班|下班|P0|告警|ABCer|Grok|Kimi|GLM/i
 
     const presets = getQuickBlessingPresets(2026)
-    expect(presets).toHaveLength(5)
+    expect(presets).toEqual([
+      '告别2026，祝ABC来年越做越好！',
+      '2026辛苦啦，提前祝大家新岁平安喜乐',
+      '愿2027吃得好睡得香，烦恼全清零 ✨',
+      '谢谢2026并肩同行，2027一起更精彩',
+      '愿新的一年身体健康、开心自在、万事胜意',
+    ])
     for (const preset of presets) {
+      expect(countBlessingChars(preset)).toBeLessThanOrEqual(MAX_BLESSING_CHARS)
       expect(validateBlessingDraft(preset).valid).toBe(true)
       expect(preset).not.toMatch(forbidden)
     }
 
     const aiDanmaku = buildBuiltinAiDanmaku(2026)
-    expect(aiDanmaku).toHaveLength(8)
+    expect(aiDanmaku).toHaveLength(4)
+    expect(aiDanmaku.map(item => item.family)).toEqual(['GPT', 'DeepSeek', 'Claude', 'Gemini'])
+    expect(aiDanmaku.map(item => item.content)).toEqual([
+      '2026辛苦啦，愿ABC来年越做越好！',
+      '告别2026，愿你来年好好吃饭、睡个好觉',
+      '2026辛苦啦，愿来年常有微风和好天气',
+      '谢谢2026相伴，愿2027闪闪发光 ✨',
+    ])
     for (const item of aiDanmaku) {
+      expect(countBlessingChars(item.content)).toBeLessThanOrEqual(MAX_BLESSING_CHARS)
+      expect(validateBlessingDraft(item.content).valid).toBe(true)
       expect(item.content).not.toMatch(forbidden)
       expect(item.content).not.toMatch(/^(GPT|DeepSeek|Claude|Gemini|Aether)[：:]/)
     }
+    expect(buildBuiltinAiDanmaku(2027)[3].content).toBe('谢谢2027相伴，愿2028闪闪发光 ✨')
 
     for (const member of NEWYEAR_CREW) {
       expect(member.wish).not.toMatch(forbidden)
       expect(member.wish).not.toContain('2027')
     }
-    expect(orderNewYearCrewForPrimary('GPT', 2027)[0].wish).toBe('2028 万事胜意！')
+    const crew2026 = orderNewYearCrewForPrimary('GPT', 2026)
+    expect(crew2026.map(member => member.wish)).toEqual([
+      '2026 完美收官，愿 2027 的每一天都顺心自在 ✨',
+      '岁末啦，愿新的一年吃得好、睡得香、笑口常开！',
+      '告别忙碌的 2026，愿 2027 多几个看晚霞的傍晚',
+      '把 2026 的疲惫留在今年，2027 好运和惊喜常伴 ✨',
+    ])
+    const crew2027 = orderNewYearCrewForPrimary('GPT', 2027)
+    expect(crew2027[0].wish).toBe('2027 完美收官，愿 2028 的每一天都顺心自在 ✨')
+    expect(crew2027[2].wish).toBe('告别忙碌的 2027，愿 2028 多几个看晚霞的傍晚')
+    expect(crew2027[3].wish).toBe('把 2027 的疲惫留在今年，2028 好运和惊喜常伴 ✨')
 
     // Avatar char extraction for named & anonymous users
     expect(extractBlessingAvatarChar('尹啸扬', false)).toBe('尹')
@@ -884,6 +911,61 @@ describe('recapModel & api/recap — blessing 20-char Unicode validation, single
     expect(eighth).not.toBeNull()
     expect(dealer.getActiveCount()).toBe(8)
     expect(dealer.dealNext(12_000)).toBeNull()
+  })
+
+  it('weights real colleague blessings ahead of 4 built-in AI accents once >= 6 real blessings exist', () => {
+    type Tagged = { id: string; kind: 'human' | 'ai' }
+    const ais: Tagged[] = [
+      { id: 'ai_gpt', kind: 'ai' },
+      { id: 'ai_ds', kind: 'ai' },
+      { id: 'ai_claude', kind: 'ai' },
+      { id: 'ai_gemini', kind: 'ai' },
+    ]
+
+    // Cold start (< 6 humans): 0 humans -> only 4 unique AI items can float simultaneously (never repeats active id)
+    const coldDealer = createDanmakuDealer<Tagged>({
+      laneCount: 4,
+      maxActive: 6,
+      maxPerLane: 2,
+      minHeadwayRatio: 0.42,
+      laneDurationsMs: [16_000, 17_000, 18_000, 16_500],
+    })
+    coldDealer.syncWeightedPool([], ais)
+    const coldInitial = [0, 100, 200, 300].map(t => coldDealer.dealNext(t)?.item.id)
+    expect(coldInitial).toEqual(['ai_gpt', 'ai_ds', 'ai_claude', 'ai_gemini'])
+    expect(coldDealer.dealNext(8000)).toBeNull()
+
+    // Human-dominant (>= 6 humans): 5 humans per 1 AI accent, rotating through all 4 AIs across rounds
+    const humans: Tagged[] = Array.from({ length: 8 }, (_, i) => ({
+      id: `human_${i + 1}`,
+      kind: 'human',
+    }))
+    const weightedDealer = createDanmakuDealer<Tagged>({
+      laneCount: 4,
+      maxActive: 6,
+      maxPerLane: 2,
+      minHeadwayRatio: 0.42,
+      laneDurationsMs: [10_000, 10_000, 10_000, 10_000],
+    })
+    weightedDealer.syncWeightedPool(humans, ais)
+
+    const dealtSeq: Tagged[] = []
+    let now = 0
+    for (let i = 0; i < 24; i++) {
+      const dealt = weightedDealer.dealNext(now)
+      expect(dealt).not.toBeNull()
+      dealtSeq.push(dealt!.item)
+      weightedDealer.markFinished(dealt!.item.id)
+      now += 100
+    }
+
+    const humanDeals = dealtSeq.filter(item => item.kind === 'human')
+    const aiDeals = dealtSeq.filter(item => item.kind === 'ai')
+    expect(humanDeals).toHaveLength(20)
+    expect(aiDeals.map(item => item.id)).toEqual(['ai_gpt', 'ai_ds', 'ai_claude', 'ai_gemini'])
+    // First 5 deals must be real colleagues before the first AI accent appears on deal #6
+    expect(dealtSeq.slice(0, 5).every(item => item.kind === 'human')).toBe(true)
+    expect(dealtSeq[5].kind).toBe('ai')
   })
 
   it('deduplicates blessings strictly by id across POST response and SSE broadcast', () => {
@@ -1016,13 +1098,13 @@ describe('Card06Gratitude — restored figurine unboxing, full-sky danmaku layer
     mountedApps.push({ app, root })
     await nextTick()
 
-    // B1 finalized copy + layered structure (paper-bg + full-viewport danmaku-sky + foreground letter veil)
+    // Finalized year-end gratitude letter copy + layered structure (paper-bg + full-viewport danmaku-sky)
     const text = root.textContent ?? ''
     expect(text).toContain('这一年，辛苦了')
-    expect(text).toContain('这一年，ABC 的 142 位伙伴一起把')
-    expect(text).toContain('思考变成了现实。')
-    expect(text).toContain('2027 年，愿工作更顺手、烦恼少一点，生活有光、所求皆如愿，所行皆坦途。')
-    expect(text).toContain('致并肩走过 2026 的每一位 ABC 伙伴')
+    expect(text).toContain('谢谢你认真打磨的每一次交付、迎难而上的一次次坚持，以及把无数想法落地的每一个瞬间。')
+    expect(text).toContain('2026 年，ABC 的 142 位伙伴一起在 Aether 留下了 10 万次 探索的足迹。工具只负责把路铺平，真正把事情做成的人，一直都是你。')
+    expect(text).toContain('新的一年，愿所行皆坦途、所遇皆温柔，也愿你一直保持那份热爱与好奇。')
+    expect(text).toContain('—— 致每一位认真工作的 ABC 伙伴 · Aether 2026 岁末')
     expect(text).toContain('轻点小伙伴，拆开 2027 新年祝福')
     expect(text).toContain('已点亮 0 / 4')
     expect(text).not.toContain('ABCer')
@@ -1050,7 +1132,7 @@ describe('Card06Gratitude — restored figurine unboxing, full-sky danmaku layer
     guideBubble!.click()
     await nextTick()
     expect(root.querySelector('.party-guide-bubble')).toBeNull()
-    expect(pets[0].querySelector('.party-wish-note.show')?.textContent?.trim()).toBe('新岁平安喜乐！')
+    expect(pets[0].querySelector('.party-wish-note.show')?.textContent?.trim()).toBe('岁末啦，愿新的一年吃得好、睡得香、笑口常开！')
     expect(root.querySelectorAll('.pet-progress-dot.lit')).toHaveLength(1)
     expect(root.querySelector('.pet-progress-text')?.textContent?.trim()).toBe('已点亮 1 / 4')
 
@@ -1112,7 +1194,7 @@ describe('Card06Gratitude — restored figurine unboxing, full-sky danmaku layer
       author_name: '匿名伙伴',
       avatar_char: '匿',
       is_anonymous: true,
-      content: '2027 新年快乐，平安喜乐！',
+      content: '告别2026，祝ABC来年越做越好！',
       created_at: '2026-12-29T12:00:00Z',
     }
     mockCreateRecapBlessing.mockResolvedValueOnce(createdAnon)
@@ -1151,7 +1233,7 @@ describe('Card06Gratitude — restored figurine unboxing, full-sky danmaku layer
     const confirmPrimary = dialog.querySelector<HTMLButtonElement>('.confirm-btn.primary')!
     expect(document.activeElement).toBe(confirmPrimary)
     expect(dialog.querySelector('.confirm-preview-pill .dm-avatar-human')?.textContent?.trim()).toBe('尹')
-    expect(dialog.querySelector('.confirm-preview-pill .dm-text')?.textContent?.trim()).toBe('2027 新年快乐，平安喜乐！')
+    expect(dialog.querySelector('.confirm-preview-pill .dm-text')?.textContent?.trim()).toBe('告别2026，祝ABC来年越做越好！')
     expect(dialog.textContent).toContain('发送后将以你的姓氏头像向 ABC 全体伙伴实时展示。')
 
     // 2. Check "匿名发送" -> switches preview immediately to [匿] and updates privacy notice
@@ -1170,13 +1252,13 @@ describe('Card06Gratitude — restored figurine unboxing, full-sky danmaku layer
     await nextTick()
 
     expect(mockCreateRecapBlessing).toHaveBeenCalledTimes(1)
-    expect(mockCreateRecapBlessing.mock.calls[0].slice(0, 3)).toEqual([2026, '2027 新年快乐，平安喜乐！', true])
+    expect(mockCreateRecapBlessing.mock.calls[0].slice(0, 3)).toEqual([2026, '告别2026，祝ABC来年越做越好！', true])
     expect(mockCreateRecapBlessing.mock.calls[0][3]).toBeInstanceOf(AbortSignal)
     const anonPills = root.querySelectorAll<HTMLElement>('.danmaku-pill.is-anon')
     expect(anonPills).toHaveLength(1)
     expect(anonPills[0].getAttribute('title')).toBe('匿名伙伴')
     expect(anonPills[0].querySelector('.dm-avatar-anon')?.textContent?.trim()).toBe('匿')
-    expect(anonPills[0].querySelector('.dm-text')?.textContent?.trim()).toBe('2027 新年快乐，平安喜乐！')
+    expect(anonPills[0].querySelector('.dm-text')?.textContent?.trim()).toBe('告别2026，祝ABC来年越做越好！')
 
     // 3. SSE echoes the exact same id -> strictly deduplicated (still 1 pill!)
     sseCapture.onBlessing?.(createdAnon)

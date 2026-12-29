@@ -1,4 +1,4 @@
-import type { AnnualRecapResponse, RecapFamily } from '@/api/recap'
+import { DEFAULT_RECAP_YEAR, type AnnualRecapResponse, type RecapFamily } from '@/api/recap'
 import {
   type CompanionKey,
   fmtCacheHitPct,
@@ -106,10 +106,10 @@ export interface NewYearCrewMember {
 }
 
 export const NEWYEAR_CREW: readonly NewYearCrewMember[] = [
-  { key: 'nyGpt', family: 'GPT', name: 'GPT-Astra', src: gptAstraNewyear, wish: '新年万事胜意！' },
-  { key: 'nyDs', family: 'DeepSeek', name: 'DeepSeek', src: dsNewyear, wish: '新岁平安喜乐！' },
-  { key: 'nyClaude', family: 'Claude', name: 'Claude', src: claudeNewyear, wish: '愿 ABC 蒸蒸日上！' },
-  { key: 'nyGemini', family: 'Gemini', name: 'Gemini', src: geminiNewyear, wish: '所行皆坦途 ✨' },
+  { key: 'nyGpt', family: 'GPT', name: 'GPT-Astra', src: gptAstraNewyear, wish: '今年完美收官，愿新年的每一天都顺心自在 ✨' },
+  { key: 'nyDs', family: 'DeepSeek', name: 'DeepSeek', src: dsNewyear, wish: '岁末啦，愿新的一年吃得好、睡得香、笑口常开！' },
+  { key: 'nyClaude', family: 'Claude', name: 'Claude', src: claudeNewyear, wish: '告别忙碌的这一年，愿新岁多几个看晚霞的傍晚' },
+  { key: 'nyGemini', family: 'Gemini', name: 'Gemini', src: geminiNewyear, wish: '把今年的疲惫留在今年，新年好运和惊喜常伴 ✨' },
 ] as const
 
 export interface BuiltinAiDanmaku {
@@ -121,9 +121,9 @@ export interface BuiltinAiDanmaku {
 }
 
 /**
- * 内置默认祝福弹幕（8 条定稿文案）：
- * 固定使用 4 个主力 AI 模型形象圆形头像 + 祝福语（无文字名前缀，零加班/编译梗），
- * 4 大家族交替排布，与真人同事单字头像弹幕视觉清晰统一。
+ * 内置默认祝福弹幕（4 条岁末定稿文案，每 AI 仅 1 条）：
+ * 固定使用 4 个主力 AI 模型形象圆形头像 + 祝福语（无文字名前缀，零加班/编译梗，严格 <= 20 字符），
+ * 与真人同事单字头像弹幕视觉清晰统一。
  */
 export function buildBuiltinAiDanmaku(year: number): BuiltinAiDanmaku[] {
   const nextYear = year + 1
@@ -133,70 +133,57 @@ export function buildBuiltinAiDanmaku(year: number): BuiltinAiDanmaku[] {
       family: 'GPT',
       avatar: gptAstraNewyear,
       avatarBg: '#FBF0E4',
-      content: `祝 ABC ${nextYear} 越做越好，蒸蒸日上！`,
+      content: `${year}辛苦啦，愿ABC来年越做越好！`,
     },
     {
       id: `builtin_${year}_ds_1`,
       family: 'DeepSeek',
       avatar: dsNewyear,
       avatarBg: '#E8F4FA',
-      content: `${nextYear} 新年快乐，ABC 一起迈向新高度！`,
+      content: `告别${year}，愿你来年好好吃饭、睡个好觉`,
     },
     {
       id: `builtin_${year}_claude_1`,
       family: 'Claude',
       avatar: claudeNewyear,
       avatarBg: '#FAECE8',
-      content: '愿 ABC 产品越来越好，温暖更多用户 ✨',
+      content: `${year}辛苦啦，愿来年常有微风和好天气`,
     },
     {
       id: `builtin_${year}_gemini_1`,
       family: 'Gemini',
       avatar: geminiNewyear,
       avatarBg: '#EEF0FA',
-      content: '新的一年灵感常在，和 ABC 一起更进一步！',
-    },
-    {
-      id: `builtin_${year}_gpt_2`,
-      family: 'GPT',
-      avatar: gptHappy,
-      avatarBg: '#FBF0E4',
-      content: '新年快乐！愿新的一年顺心顺意 ✨',
-    },
-    {
-      id: `builtin_${year}_ds_2`,
-      family: 'DeepSeek',
-      avatar: dsHappy,
-      avatarBg: '#E8F4FA',
-      content: '祝每一位 ABC 伙伴平安喜乐、万事胜意',
-    },
-    {
-      id: `builtin_${year}_claude_2`,
-      family: 'Claude',
-      avatar: claudeIdle,
-      avatarBg: '#FAECE8',
-      content: `${nextYear} 万象更新，所愿皆所得，所行皆坦途`,
-    },
-    {
-      id: `builtin_${year}_gemini_2`,
-      family: 'Gemini',
-      avatar: geminiHappy,
-      avatarBg: '#EEF0FA',
-      content: `${nextYear} 新年快乐，工作舒心，生活有光 ✨`,
+      content: `谢谢${year}相伴，愿${nextYear}闪闪发光 ✨`,
     },
   ]
 }
 
+function buildNewYearCrewWish(key: string, year: number): string {
+  const nextYear = year + 1
+  switch (key) {
+    case 'nyGpt':
+      return `${year} 完美收官，愿 ${nextYear} 的每一天都顺心自在 ✨`
+    case 'nyDs':
+      return '岁末啦，愿新的一年吃得好、睡得香、笑口常开！'
+    case 'nyClaude':
+      return `告别忙碌的 ${year}，愿 ${nextYear} 多几个看晚霞的傍晚`
+    case 'nyGemini':
+      return `把 ${year} 的疲惫留在今年，${nextYear} 好运和惊喜常伴 ✨`
+    default:
+      return '岁末啦，愿新的一年吃得好、睡得香、笑口常开！'
+  }
+}
+
 export function orderNewYearCrewForPrimary(
   topFamily: RecapFamily | null | undefined,
-  year?: number
+  year: number = DEFAULT_RECAP_YEAR
 ): NewYearCrewMember[] {
-  const crew = NEWYEAR_CREW.map((item) => {
-    if (item.key === 'nyGpt' && typeof year === 'number' && Number.isFinite(year)) {
-      return { ...item, wish: `${year + 1} 万事胜意！` }
-    }
-    return { ...item }
-  })
+  const resolvedYear = typeof year === 'number' && Number.isFinite(year) ? year : DEFAULT_RECAP_YEAR
+  const crew = NEWYEAR_CREW.map(item => ({
+    ...item,
+    wish: buildNewYearCrewWish(item.key, resolvedYear),
+  }))
   if (!topFamily) return crew
   const primary = crew.find(item => item.family === topFamily)
   if (!primary) return crew

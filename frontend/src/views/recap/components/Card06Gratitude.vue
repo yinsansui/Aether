@@ -114,19 +114,17 @@
         </h2>
 
         <div class="thanks-letter">
+          <p>谢谢你认真打磨的每一次交付、迎难而上的一次次坚持，以及把无数想法落地的每一个瞬间。</p>
           <p>
-            这一年，ABC 的 <strong>{{ fmtInt(recap.company.active_users) }}</strong> 位伙伴一起把
-            <strong>{{ fmtReqsWan(recap.company.total_requests) }}</strong>思考变成了现实。
+            {{ recap.year }} 年，ABC 的 <strong>{{ fmtInt(recap.company.active_users) }}</strong> 位伙伴一起在 Aether 留下了 <strong>{{ fmtReqsWan(recap.company.total_requests) }}</strong> 探索的足迹。工具只负责把路铺平，真正把事情做成的人，一直都是你。
           </p>
-          <p>谢谢你在每一个赶进度、解难题、反复打磨细节的日子里，始终认真对待每一份交付；</p>
-          <p>也谢谢屏幕前每一位互相兜底、并肩前行的同行者——正是这份踏实与热忱，让这一年的每一步都走得格外有底气。</p>
           <p class="thanks-letter-wish">
-            {{ nextYear }} 年，愿工作更顺手、烦恼少一点，生活有光、所求皆如愿，所行皆坦途。
+            新的一年，愿所行皆坦途、所遇皆温柔，也愿你一直保持那份热爱与好奇。
           </p>
         </div>
 
         <div class="thanks-sign">
-          —— 致并肩走过 {{ recap.year }} 的每一位 ABC 伙伴
+          —— 致每一位认真工作的 ABC 伙伴 · Aether {{ recap.year }} 岁末
         </div>
       </div>
 
@@ -543,7 +541,7 @@ function toHumanSource(blessing: RecapBlessing, forceSelf = false): HumanDanmaku
   }
 }
 
-function buildInterleavedPool(): DanmakuSource[] {
+function syncDealerPool() {
   const humans = realBlessings.value.map(item => toHumanSource(item))
   const ais: AiDanmakuSource[] = builtinAiPool.value.map(item => ({
     id: item.id,
@@ -553,18 +551,7 @@ function buildInterleavedPool(): DanmakuSource[] {
     avatarBg: item.avatarBg,
     content: item.content,
   }))
-
-  const merged: DanmakuSource[] = []
-  const maxLen = Math.max(humans.length, ais.length)
-  for (let i = 0; i < maxLen; i++) {
-    if (i < humans.length) merged.push(humans[i])
-    if (i < ais.length) merged.push(ais[i])
-  }
-  return merged
-}
-
-function syncDealerPool() {
-  dealer.syncPool(buildInterleavedPool())
+  dealer.syncWeightedPool(humans, ais)
 }
 
 function removeFlightById(flightId: string, sourceId: string) {

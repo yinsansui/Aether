@@ -1219,18 +1219,21 @@ export function extractBlessingAvatarChar(
 }
 
 /**
- * Card 06 底部 5 枚快选内置祝福词（定稿温暖新年 + ABC 风格，零编译/加班梗，严格 <= 20 Unicode 字符）。
+ * Card 06 底部 5 枚快选内置祝福词（岁末定稿暖心祝福，零编译/加班梗，严格 <= 20 Unicode 字符）。
  */
 export function getQuickBlessingPresets(year: number): string[] {
   const nextYear = year + 1
   return [
-    `${nextYear} 新年快乐，平安喜乐！`,
-    '祝 ABC 越做越好，更上一层楼！',
-    '新的一年万事胜意，所念皆成 ✨',
-    `感谢${year}并肩同行，${nextYear}一起加油！`,
-    '愿 ABC 产品大卖，团队越来越好！',
+    `告别${year}，祝ABC来年越做越好！`,
+    `${year}辛苦啦，提前祝大家新岁平安喜乐`,
+    `愿${nextYear}吃得好睡得香，烦恼全清零 ✨`,
+    `谢谢${year}并肩同行，${nextYear}一起更精彩`,
+    '愿新的一年身体健康、开心自在、万事胜意',
   ]
 }
+
+export const HUMAN_DOMINANT_BLESSING_THRESHOLD = 6
+export const AI_ACCENT_EVERY_HUMAN_DEALS = 5
 
 export interface DanmakuViewportProfile {
   laneCount: number
@@ -1280,6 +1283,10 @@ export interface DanmakuDealerOptions {
   minHeadwayRatio?: number
   /** 各轨道恒定巡航时长（ms），确保同轨后车速度绝不快于前车 */
   laneDurationsMs?: readonly number[]
+  /** 真人弹幕达到阈值（默认 6 条）后，每发多少条真人弹幕穿插 1 条内置 AI 点缀（默认 5） */
+  accentEveryN?: number
+  /** 触发真人主导权重的最少真实同事弹幕条数（默认 6） */
+  humanDominantThreshold?: number
 }
 
 export interface DealtDanmaku<T extends DanmakuDealerItem> {
@@ -1291,6 +1298,7 @@ export interface DealtDanmaku<T extends DanmakuDealerItem> {
 export interface DanmakuDealer<T extends DanmakuDealerItem> {
   configure: (options: DanmakuDealerOptions) => void
   syncPool: (items: readonly T[]) => void
+  syncWeightedPool: (humans: readonly T[], accents: readonly T[]) => void
   enqueuePriority: (item: T) => boolean
   dealNext: (nowMs?: number) => DealtDanmaku<T> | null
   markFinished: (id: string) => void
@@ -1303,6 +1311,7 @@ export interface DanmakuDealer<T extends DanmakuDealerItem> {
  * - 同一时刻同一条 id 在屏幕上严格最多只存在 1 份（池子共 N 条则同屏 <= min(maxActive, N)）；
  * - 适配 4K 5 轨 7–8 条 / 普通屏 4 轨 5–6 条，允许单轨前后错开 1–2 条；
  * - 同轨道仅当上一条已滑过 >= 42% 视口宽度且后车巡航时长 >= 前车（不追尾）时才允许发牌，彻底杜绝首尾碰撞；
+ * - 真实同事祝福 >= 6 条时以真人轮播为主，内置 AI 弹幕降频作为偶尔点缀（默认每 5 条真人穿插 1 条 AI）；
  * - 刚发出的自己祝福或 SSE 新收到的同事祝福优先进入下一安全轨道单独飘出 1 次，飘完离屏后再回轮播池排队。
  */
 export function createDanmakuDealer<T extends DanmakuDealerItem>(
@@ -1312,6 +1321,8 @@ export function createDanmakuDealer<T extends DanmakuDealerItem>(
   let maxActive = Math.max(1, initialOptions.maxActive ?? 6)
   let maxPerLane = Math.max(1, initialOptions.maxPerLane ?? 2)
   let minHeadwayRatio = Math.min(0.95, Math.max(0.2, initialOptions.minHeadwayRatio ?? 0.42))
+  let accentEveryN = Math.max(1, initialOptions.accentEveryN ?? AI_ACCENT_EVERY_HUMAN_DEALS)
+  let humanDominantThreshold = Math.max(1, initialOptions.humanDominantThreshold ?? HUMAN_DOMINANT_BLESSING_THRESHOLD)
   let laneDurationsMs: number[] = Array.from(
     { length: laneCount },
     (_, i) => Math.max(4000, initialOptions.laneDurationsMs?.[i] ?? (16_200 + (i % 4) * 900))
@@ -1326,6 +1337,9 @@ export function createDanmakuDealer<T extends DanmakuDealerItem>(
   const byId = new Map<string, T>()
   let poolOrder: string[] = []
   let poolCursor = 0
+  let accentOrder: string[] = []
+  let accentCursor = 0
+  let primaryDealsSinceAccent = 0
   const priorityQueue: string[] = []
   const activeIds = new Set<string>()
   let laneFlights: LaneFlight[][] = Array.from({ length: laneCount }, () => [])
@@ -1362,6 +1376,23 @@ export function createDanmakuDealer<T extends DanmakuDealerItem>(
     return bestLane
   }
 
+  function pickNextInactive(
+    order: readonly string[],
+    cursor: number
+  ): { item: T; nextCursor: number } | null {
+    const len = order.length
+    if (len === 0) return null
+    for (let step = 0; step < len; step++) {
+      const idx = (cursor + step) % len
+      const candidateId = order[idx]
+      if (activeIds.has(candidateId)) continue
+      const item = byId.get(candidateId)
+      if (!item) continue
+      return { item, nextCursor: (idx + 1) % len }
+    }
+    return null
+  }
+
   return {
     configure(next) {
       const nextLaneCount = Math.max(1, next.laneCount ?? laneCount)
@@ -1370,6 +1401,12 @@ export function createDanmakuDealer<T extends DanmakuDealerItem>(
       maxPerLane = Math.max(1, next.maxPerLane ?? maxPerLane)
       if (next.minHeadwayRatio !== undefined) {
         minHeadwayRatio = Math.min(0.95, Math.max(0.2, next.minHeadwayRatio))
+      }
+      if (next.accentEveryN !== undefined) {
+        accentEveryN = Math.max(1, next.accentEveryN)
+      }
+      if (next.humanDominantThreshold !== undefined) {
+        humanDominantThreshold = Math.max(1, next.humanDominantThreshold)
       }
       laneDurationsMs = Array.from(
         { length: laneCount },
@@ -1390,6 +1427,9 @@ export function createDanmakuDealer<T extends DanmakuDealerItem>(
         nextOrder.push(id)
       }
       poolOrder = nextOrder
+      accentOrder = []
+      accentCursor = 0
+      primaryDealsSinceAccent = 0
       if (poolOrder.length === 0) {
         poolCursor = 0
       } else {
@@ -1397,11 +1437,53 @@ export function createDanmakuDealer<T extends DanmakuDealerItem>(
       }
     },
 
+    syncWeightedPool(humans, accents) {
+      const humanIds: string[] = []
+      const seen = new Set<string>()
+      for (const item of humans) {
+        const id = item?.id?.trim()
+        if (!id || seen.has(id)) continue
+        seen.add(id)
+        byId.set(id, item)
+        humanIds.push(id)
+      }
+
+      const accentIds: string[] = []
+      for (const item of accents) {
+        const id = item?.id?.trim()
+        if (!id || seen.has(id)) continue
+        seen.add(id)
+        byId.set(id, item)
+        accentIds.push(id)
+      }
+
+      if (humanIds.length >= humanDominantThreshold) {
+        poolOrder = humanIds
+        accentOrder = accentIds
+        poolCursor = poolOrder.length > 0 ? poolCursor % poolOrder.length : 0
+        accentCursor = accentOrder.length > 0 ? accentCursor % accentOrder.length : 0
+        return
+      }
+
+      // Cold start (< threshold): interleave humans and built-in AI accents gently
+      const interleaved: string[] = []
+      const maxLen = Math.max(humanIds.length, accentIds.length)
+      for (let i = 0; i < maxLen; i++) {
+        if (i < humanIds.length) interleaved.push(humanIds[i])
+        if (i < accentIds.length) interleaved.push(accentIds[i])
+      }
+      poolOrder = interleaved
+      accentOrder = []
+      accentCursor = 0
+      primaryDealsSinceAccent = 0
+      poolCursor = poolOrder.length > 0 ? poolCursor % poolOrder.length : 0
+    },
+
     enqueuePriority(item) {
       const id = item?.id?.trim()
       if (!id) return false
       byId.set(id, item)
-      if (!poolOrder.includes(id)) {
+      if (!poolOrder.includes(id) && !accentOrder.includes(id)) {
         poolOrder.push(id)
       }
       if (activeIds.has(id) || priorityQueue.includes(id)) {
@@ -1429,25 +1511,34 @@ export function createDanmakuDealer<T extends DanmakuDealerItem>(
         if (!item) continue
         activeIds.add(nextId)
         laneFlights[lane].push({ id: nextId, launchedAt: nowMs, durationMs })
+        if (accentOrder.length > 0 && !accentOrder.includes(nextId)) {
+          primaryDealsSinceAccent += 1
+        }
         return { item, lane, durationMs }
       }
 
-      // 2. Regular pool rotation (strictly non-active id)
-      if (poolOrder.length === 0) {
-        return null
+      // 2. Human-dominant mode: occasionally weave in 1 built-in AI accent after every accentEveryN human deals
+      if (accentOrder.length > 0 && primaryDealsSinceAccent >= accentEveryN) {
+        const accentPick = pickNextInactive(accentOrder, accentCursor)
+        if (accentPick) {
+          accentCursor = accentPick.nextCursor
+          primaryDealsSinceAccent = 0
+          activeIds.add(accentPick.item.id)
+          laneFlights[lane].push({ id: accentPick.item.id, launchedAt: nowMs, durationMs })
+          return { item: accentPick.item, lane, durationMs }
+        }
       }
 
-      const len = poolOrder.length
-      for (let step = 0; step < len; step++) {
-        const idx = (poolCursor + step) % len
-        const candidateId = poolOrder[idx]
-        if (activeIds.has(candidateId)) continue
-        const item = byId.get(candidateId)
-        if (!item) continue
-        poolCursor = (idx + 1) % len
-        activeIds.add(candidateId)
-        laneFlights[lane].push({ id: candidateId, launchedAt: nowMs, durationMs })
-        return { item, lane, durationMs }
+      // 3. Regular primary pool rotation (strictly non-active id)
+      const primaryPick = pickNextInactive(poolOrder, poolCursor)
+      if (primaryPick) {
+        poolCursor = primaryPick.nextCursor
+        if (accentOrder.length > 0) {
+          primaryDealsSinceAccent += 1
+        }
+        activeIds.add(primaryPick.item.id)
+        laneFlights[lane].push({ id: primaryPick.item.id, launchedAt: nowMs, durationMs })
+        return { item: primaryPick.item, lane, durationMs }
       }
 
       return null
@@ -1466,6 +1557,7 @@ export function createDanmakuDealer<T extends DanmakuDealerItem>(
     clearActive() {
       activeIds.clear()
       priorityQueue.length = 0
+      primaryDealsSinceAccent = 0
       laneFlights = Array.from({ length: laneCount }, () => [])
     },
 
