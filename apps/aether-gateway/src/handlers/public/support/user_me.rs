@@ -31,6 +31,8 @@ mod user_me_usage;
 use user_me_usage::*;
 #[path = "user_me_catalog.rs"]
 mod user_me_catalog;
+#[path = "user_me_recap.rs"]
+mod user_me_recap;
 use user_me_catalog::*;
 #[path = "user_me_preferences.rs"]
 mod user_me_preferences;

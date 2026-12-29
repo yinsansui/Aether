@@ -627,6 +627,16 @@ pub(super) fn classify_public_support_route(
             false,
         ))
     } else if method == http::Method::GET
+        && has_single_segment_after_prefix(normalized_path, "/api/users/me/recap/")
+    {
+        Some(classified(
+            "public_support",
+            "users_me",
+            "recap",
+            "user:self",
+            false,
+        ))
+    } else if method == http::Method::GET
         && has_single_segment_after_prefix(normalized_path, "/api/users/me/usage/")
     {
         Some(classified(

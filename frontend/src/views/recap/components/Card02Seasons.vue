@@ -1,0 +1,209 @@
+<template>
+  <article class="postcard pc-seasons">
+    <div class="paper-grain" />
+
+    <PostcardStamp
+      :value="totalHero"
+      :year="recap.year"
+      variant="portrait"
+      :portrait-src="cycles.primaryIdle"
+      paper-fill="#FFFDFA"
+      border-ink="#9B6536"
+      portrait-bg="#FAF1E4"
+      postmark-ink="#786B5D"
+      postmark-top="AETHER"
+      :postmark-mid="postmarkMid"
+      :postmark-bot="postmarkBot"
+    />
+
+    <div class="pc-inner">
+      <div class="pc-eyebrow">
+        <span>NO. 02 / 06</span>
+        <span>·</span>
+        <span>SEASONS OF MODELS</span>
+      </div>
+      <h2 class="pc-title">
+        模型四季流转
+      </h2>
+      <p class="pc-sub">
+        {{ seasonSubtitle }}
+      </p>
+
+      <div class="seasons-flow-wrap">
+        <div
+          class="seasons-grid"
+          :class="{ 'is-compact': isCompact, 'show-arrows': showArrows }"
+          :style="gridStyle"
+        >
+          <div
+            v-for="col in seasonCols"
+            :key="col.ym"
+            class="season-col"
+          >
+            <div class="season-head">
+              <span class="season-mo">{{ col.monthLabel }}</span>
+              <span class="season-reqs num">{{ fmtInt(col.totalRequests) }} 次</span>
+            </div>
+
+            <div
+              class="capsule-bar"
+              :title="capsuleTitle(col)"
+            >
+              <div
+                v-if="col.familyReqs.DeepSeek > 0"
+                class="cap-seg cap-ds"
+                :style="{ width: `${segWidth(col.familyReqs.DeepSeek, col.totalRequests, 6)}%` }"
+              />
+              <div
+                v-if="col.familyReqs.GPT > 0"
+                class="cap-seg cap-gpt"
+                :style="{ width: `${segWidth(col.familyReqs.GPT, col.totalRequests, 6)}%` }"
+              />
+              <div
+                v-if="col.familyReqs.Claude > 0"
+                class="cap-seg cap-claude"
+                :style="{ width: `${segWidth(col.familyReqs.Claude, col.totalRequests, 3)}%` }"
+              />
+              <div
+                v-if="col.familyReqs.Gemini > 0"
+                class="cap-seg cap-gemini"
+                :style="{ width: `${segWidth(col.familyReqs.Gemini, col.totalRequests, 2.5)}%` }"
+              />
+            </div>
+
+            <div
+              class="season-lead"
+              :title="col.leadModel ?? '其他模型'"
+            >
+              {{ col.leadModel ?? '其他模型' }}
+            </div>
+            <div
+              v-if="!hideNotes"
+              class="season-note"
+            >
+              {{ col.note }}
+            </div>
+            <span
+              class="season-badge"
+              :class="col.badgeClass"
+            >{{ col.badge }}</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="seasons-bottom-legend">
+        <div class="seasons-legend">
+          <span class="legend-dot"><i style="background: #4B8FB0" />DeepSeek</span>
+          <span class="legend-dot"><i style="background: #DF9158" />GPT</span>
+          <span class="legend-dot"><i style="background: #C87B68" />Claude</span>
+          <span class="legend-dot"><i style="background: #8288C8" />Gemini</span>
+        </div>
+        <div class="seasons-subhint">
+          点击角落小伙伴 · 切换专属动作与手写便签
+        </div>
+      </div>
+    </div>
+
+    <CornerFigurine
+      :poses="cycles.c2Ds"
+      alt="DeepSeek 伙伴"
+      :height-px="112"
+      :show-dots="true"
+      :interactive="!preview"
+      :wrap-style="{ left: '42px', bottom: '16px' }"
+      :note-style="{ top: '-22px', left: '68px', '--rot': '2.5deg', transform: 'rotate(2.5deg)', '--tape-color': 'rgba(75, 143, 176, 0.45)' }"
+    />
+
+    <CornerFigurine
+      :poses="cycles.c2Gpt"
+      alt="GPT 伙伴"
+      :height-px="118"
+      :interactive="!preview"
+      :wrap-style="{ right: '44px', bottom: '18px' }"
+      :note-style="{ top: '-24px', right: '54px', '--rot': '-2.5deg', transform: 'rotate(-2.5deg)', '--tape-color': 'rgba(223, 145, 88, 0.48)' }"
+    />
+  </article>
+</template>
+
+<script setup lang="ts">
+import { computed, type CSSProperties } from 'vue'
+import type { AnnualRecapResponse } from '@/api/recap'
+import type { RecapFigurineCycles } from '../recapAssets'
+import {
+  buildSeasonColumns,
+  fmtFullDateDot,
+  fmtInt,
+  fmtShortDateDot,
+  fmtTokensHero,
+  type SeasonColumn,
+} from '../recapModel'
+import PostcardStamp from './PostcardStamp.vue'
+import CornerFigurine from './CornerFigurine.vue'
+
+const props = withDefaults(defineProps<{
+  recap: AnnualRecapResponse
+  cycles: RecapFigurineCycles
+  preview?: boolean
+}>(), {
+  preview: false,
+})
+
+const peak = computed(() => props.recap.personal.peak_day)
+const totalHero = computed(() => fmtTokensHero(props.recap.personal.summary.total_tokens))
+const postmarkMid = computed(() => (peak.value ? fmtFullDateDot(peak.value.date) : `AETHER ${props.recap.year}`))
+const postmarkBot = computed(() => (peak.value ? `PEAK ${fmtInt(peak.value.requests)}` : 'ANNUAL ARCHIVE'))
+
+const seasonCols = computed(() =>
+  buildSeasonColumns(props.recap.personal.monthly_models, peak.value)
+)
+
+const isCompact = computed(() => seasonCols.value.length > 4)
+const hideNotes = computed(() => seasonCols.value.length > 6)
+const showArrows = computed(() => seasonCols.value.length >= 2 && seasonCols.value.length <= 4)
+
+const gridStyle = computed<CSSProperties>(() => {
+  const count = seasonCols.value.length
+  if (count <= 1) return { gridTemplateColumns: 'minmax(220px, 340px)' }
+  if (count <= 6) return { gridTemplateColumns: `repeat(${count}, 1fr)` }
+  return { gridTemplateColumns: `repeat(${Math.ceil(count / 2)}, 1fr)` }
+})
+
+const seasonSubtitle = computed(() => {
+  const cols = seasonCols.value
+  if (cols.length === 0) return '各月主力模型切换轨迹与调用节奏'
+  const first = cols[0]
+  const last = cols[cols.length - 1]
+  const firstMonth = Number(first.ym.slice(5, 7))
+  const parts: string[] = [
+    first.leadModel
+      ? `${firstMonth} 月 ${first.leadModel} 轻快起步`
+      : `${firstMonth} 月开启多元探索`,
+  ]
+  if (peak.value) {
+    parts.push(`${fmtShortDateDot(peak.value.date)} 巅峰日 ${fmtInt(peak.value.requests)} 次`)
+  }
+  if (cols.length > 1) {
+    const lastMonth = Number(last.ym.slice(5, 7))
+    parts.push(
+      last.leadModel
+        ? `${lastMonth} 月主力流转至 ${last.leadModel}`
+        : `${lastMonth} 月持续多元探索`
+    )
+  }
+  return parts.join(' → ')
+})
+
+function segWidth(part: number, total: number, minPct: number): string {
+  if (total <= 0 || part <= 0) return '0'
+  return Math.max(minPct, (part / total) * 100).toFixed(1)
+}
+
+function capsuleTitle(col: SeasonColumn): string {
+  const parts: string[] = []
+  if (col.familyReqs.DeepSeek > 0) parts.push(`DeepSeek ${fmtInt(col.familyReqs.DeepSeek)}`)
+  if (col.familyReqs.GPT > 0) parts.push(`GPT ${fmtInt(col.familyReqs.GPT)}`)
+  if (col.familyReqs.Claude > 0) parts.push(`Claude ${fmtInt(col.familyReqs.Claude)}`)
+  if (col.familyReqs.Gemini > 0) parts.push(`Gemini ${fmtInt(col.familyReqs.Gemini)}`)
+  return parts.length > 0 ? parts.join(' · ') : `其他模型 ${fmtInt(col.totalRequests)} 次`
+}
+</script>

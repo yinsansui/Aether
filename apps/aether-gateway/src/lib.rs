@@ -28,6 +28,7 @@
 mod admin_api;
 mod ai_serving;
 mod allocator_metrics;
+mod annual_recap;
 mod api;
 mod async_task;
 mod audit;

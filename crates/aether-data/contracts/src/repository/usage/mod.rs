@@ -1,6 +1,7 @@
 mod compression;
 mod metadata_policy;
 mod policy;
+pub mod recap;
 mod types;
 
 pub use compression::{read_decompressed_usage_json, MAX_DECOMPRESSED_USAGE_JSON_BYTES};

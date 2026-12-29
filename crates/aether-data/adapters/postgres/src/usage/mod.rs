@@ -59,6 +59,7 @@ use aether_data_contracts::DataLayerError;
 
 pub mod cleanup;
 mod keys;
+mod recap;
 pub(crate) mod storage;
 const MAX_SUPPORTED_UNIX_SECS: u64 = 253_402_300_799;
 const FIND_USAGE_BODY_BLOB_BY_REF_SQL: &str = r#"SELECT CASE WHEN octet_length(payload_gzip) <= $4 THEN payload_gzip END AS payload_gzip FROM usage_body_blobs WHERE body_ref = $1 AND request_id = $2 AND body_field = $3 LIMIT 1"#;
@@ -9874,6 +9875,12 @@ removed_last_used_at_unix_secs, usage_created_at_unix_secs
 
 #[async_trait]
 impl UsageReadRepository for SqlxUsageReadRepository {
+    fn recap_reader(
+        &self,
+    ) -> Option<&dyn aether_data_contracts::repository::usage::recap::RecapReader> {
+        Some(self)
+    }
+
     async fn find_by_id(
         &self,
         id: &str,

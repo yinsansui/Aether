@@ -1770,6 +1770,12 @@ impl GatewayDataState {
         }
     }
 
+    pub(crate) fn recap_reader(
+        &self,
+    ) -> Option<&dyn aether_data_contracts::repository::usage::recap::RecapReader> {
+        self.usage_reader.as_ref()?.recap_reader()
+    }
+
     pub(crate) async fn summarize_dashboard_usage(
         &self,
         query: &aether_data_contracts::repository::usage::UsageDashboardSummaryQuery,

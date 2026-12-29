@@ -1766,6 +1766,10 @@ pub enum StoredUsageBodyPayload {
 
 #[async_trait]
 pub trait UsageReadRepository: Send + Sync {
+    fn recap_reader(&self) -> Option<&dyn super::recap::RecapReader> {
+        None
+    }
+
     async fn find_by_id(
         &self,
         id: &str,

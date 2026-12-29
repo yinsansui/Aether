@@ -209,6 +209,9 @@ pub(crate) async fn maybe_build_local_users_me_response(
                 handle_users_me_management_token_regenerate(state, request_context, headers).await,
             ))
         }
+        Some("recap") => Some(mark_sensitive_response_no_store(
+            super::user_me_recap::get(state, request_context, headers).await,
+        )),
         Some("usage") if request_context.request_path == "/api/users/me/usage" => {
             Some(handle_users_me_usage_get(state, request_context, headers).await)
         }

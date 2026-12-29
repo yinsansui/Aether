@@ -382,6 +382,12 @@ fn classifies_users_me_routes_as_public_support_route() {
     let headers = headers(&[]);
     for (method, uri, route_kind) in [
         (http::Method::GET, "/api/users/me", "detail"),
+        (http::Method::GET, "/api/users/me/recap/2026", "recap"),
+        (
+            http::Method::GET,
+            "/api/users/me/recap/2026?username=changzhenhao",
+            "recap",
+        ),
         (http::Method::PUT, "/api/users/me", "update_detail"),
         (http::Method::PATCH, "/api/users/me/password", "password"),
         (http::Method::GET, "/api/users/me/sessions", "sessions"),

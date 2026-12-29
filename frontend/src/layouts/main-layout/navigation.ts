@@ -21,6 +21,7 @@ import {
   Server,
   Shield,
   SlidersHorizontal,
+  Sparkles,
   SquareTerminal,
   Users,
   Wallet,
@@ -100,6 +101,7 @@ export function buildNavigation(options: {
           { name: t('nav.billingCenter'), href: '/dashboard/billing', icon: Package },
           ...(isModuleActive('referral') ? [{ name: t('nav.myReferral'), href: '/dashboard/referral', icon: Gift }] : []),
           { name: t('nav.usageStats'), href: '/dashboard/usage', icon: BarChart3 },
+          { name: t('nav.annualRecap'), href: '/dashboard/recap/2026', icon: Sparkles, badge: '2026' },
         ]
       }
     ]
@@ -124,6 +126,7 @@ export function buildNavigation(options: {
         { name: t('nav.costAnalysis'), href: '/admin/cost-analysis', icon: Gauge },
         { name: t('nav.performanceAnalysis'), href: '/admin/performance-analysis', icon: Activity },
         ...activeModuleItems(modules, 'overview'),
+        { name: t('nav.annualRecap'), href: '/dashboard/recap/2026', icon: Sparkles, badge: '2026' },
       ]
     },
     {

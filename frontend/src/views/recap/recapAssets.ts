@@ -1,0 +1,210 @@
+import type { AnnualRecapResponse, RecapFamily } from '@/api/recap'
+import {
+  type CompanionKey,
+  fmtCacheHitPct,
+  fmtDiscountZhe,
+  fmtInt,
+  fmtLatestLateNightHour,
+  fmtOutputTokensZh,
+  fmtTokensHero,
+  formatRankDisplay,
+  resolveCompanionKey,
+  summarizeOutputBookMilestone,
+} from './recapModel'
+
+import gptIdle from '@/assets/recap/gpt__idle.webp'
+import gptIdleBlink from '@/assets/recap/gpt__idle-blink.webp'
+import gptHappy from '@/assets/recap/gpt__happy.webp'
+import gptProud from '@/assets/recap/gpt__proud.webp'
+import gptThinking from '@/assets/recap/gpt__thinking.webp'
+
+import gptAstraIdle from '@/assets/recap/gpt-astra__idle.webp'
+import gptAstraHappy from '@/assets/recap/gpt-astra__happy.webp'
+import gptAstraProud from '@/assets/recap/gpt-astra__proud.webp'
+import gptAstraThinking from '@/assets/recap/gpt-astra__thinking.webp'
+import gptAstraNewyear from '@/assets/recap/gpt-astra__fest_newyear.webp'
+
+import dsIdle from '@/assets/recap/deepseek__idle.webp'
+import dsIdleBlink from '@/assets/recap/deepseek__idle-blink.webp'
+import dsHappy from '@/assets/recap/deepseek__happy.webp'
+import dsThinking from '@/assets/recap/deepseek__thinking.webp'
+import dsDrink from '@/assets/recap/deepseek__drink.webp'
+import dsSleeping from '@/assets/recap/deepseek__sleeping.webp'
+import dsNewyear from '@/assets/recap/deepseek__fest_newyear.webp'
+
+import claudeIdle from '@/assets/recap/claude__idle.webp'
+import claudeIdleBlink from '@/assets/recap/claude__idle-blink.webp'
+import claudeThinking from '@/assets/recap/claude__thinking.webp'
+import claudeNewyear from '@/assets/recap/claude__fest_newyear.webp'
+
+import geminiIdle from '@/assets/recap/gemini__idle.webp'
+import geminiHappy from '@/assets/recap/gemini__happy.webp'
+import geminiThinking from '@/assets/recap/gemini__thinking.webp'
+import geminiNewyear from '@/assets/recap/gemini__fest_newyear.webp'
+
+export interface CompanionSprites {
+  idle: string
+  idleBlink?: string
+  happy: string
+  proud: string
+  thinking: string
+  sleeping?: string
+  drink?: string
+}
+
+export const COMPANION_SPRITES: Record<CompanionKey, CompanionSprites> = {
+  'gpt-astra': {
+    idle: gptAstraIdle,
+    happy: gptAstraHappy,
+    proud: gptAstraProud,
+    thinking: gptAstraThinking,
+  },
+  gpt: {
+    idle: gptIdle,
+    idleBlink: gptIdleBlink,
+    happy: gptHappy,
+    proud: gptProud,
+    thinking: gptThinking,
+  },
+  deepseek: {
+    idle: dsIdle,
+    idleBlink: dsIdleBlink,
+    happy: dsHappy,
+    proud: dsHappy,
+    thinking: dsThinking,
+    sleeping: dsSleeping,
+    drink: dsDrink,
+  },
+  claude: {
+    idle: claudeIdle,
+    idleBlink: claudeIdleBlink,
+    happy: claudeIdle,
+    proud: claudeThinking,
+    thinking: claudeThinking,
+  },
+  gemini: {
+    idle: geminiIdle,
+    happy: geminiHappy,
+    proud: geminiHappy,
+    thinking: geminiThinking,
+  },
+}
+
+export const FAMILY_IDLE_AVATARS: Record<RecapFamily, string> = {
+  GPT: gptIdle,
+  DeepSeek: dsIdle,
+  Claude: claudeIdle,
+  Gemini: geminiIdle,
+}
+
+export const NEWYEAR_CREW = [
+  { key: 'nyGpt', name: 'GPT-Astra', src: gptAstraNewyear, wish: '编译一把过！' },
+  { key: 'nyDs', name: 'DeepSeek', src: dsNewyear, wish: '2027 零 P0！' },
+  { key: 'nyClaude', name: 'Claude', src: claudeNewyear, wish: '早点下班呀！' },
+  { key: 'nyGemini', name: 'Gemini', src: geminiNewyear, wish: '新年快乐 ✨' },
+] as const
+
+export interface FigurinePose {
+  src: string
+  blink?: string
+  note: string
+}
+
+export interface RecapFigurineCycles {
+  primaryKey: CompanionKey
+  primaryIdle: string
+  c1Primary: FigurinePose[]
+  c2Ds: FigurinePose[]
+  c2Gpt: FigurinePose[]
+  c3Ds: FigurinePose[]
+  c4Primary: FigurinePose[]
+  c5Ds: FigurinePose[]
+  c5Primary: FigurinePose[]
+}
+
+export function buildRecapFigurineCycles(recap: AnnualRecapResponse): RecapFigurineCycles {
+  const primaryKey = resolveCompanionKey(recap.personal.top_family, recap.personal.top_model)
+  const primary = COMPANION_SPRITES[primaryKey]
+  const ds = COMPANION_SPRITES.deepseek
+  const gpt = COMPANION_SPRITES.gpt
+  const astra = COMPANION_SPRITES['gpt-astra']
+
+  const ps = recap.personal.summary
+  const peak = recap.personal.peak_day
+  const streak = recap.personal.streak
+  const billing = recap.personal.billing
+  const rankView = formatRankDisplay(recap.personal.rank, true)
+  const totalHero = fmtTokensHero(ps.total_tokens)
+  const zheShort = fmtDiscountZhe(billing, 'short')
+  const hitPct = fmtCacheHitPct(ps.cache_hit_rate)
+  const milestone = summarizeOutputBookMilestone(ps.output_tokens)
+  const nightLabel = fmtLatestLateNightHour(recap.personal.highlights.latest_late_night_hour)
+  const firstMonthLabel = recap.personal.monthly_models[0]?.ym.slice(5, 7)
+  const lastMonthLabel = recap.personal.monthly_models[recap.personal.monthly_models.length - 1]?.ym.slice(5, 7)
+
+  return {
+    primaryKey,
+    primaryIdle: primary.idle,
+    c1Primary: [
+      { src: primary.idle, blink: primary.idleBlink, note: '今年辛苦啦' },
+      { src: primary.happy, note: `共走过 ${ps.active_days} 天` },
+      {
+        src: primary.proud,
+        note: rankView.showingExact
+          ? `全司第 ${recap.personal.rank.exact_rank} 活跃`
+          : `超越 ${rankView.percentileText}% 同事`,
+      },
+    ],
+    c2Ds: [
+      {
+        src: ds.idle,
+        blink: ds.idleBlink,
+        note: firstMonthLabel ? `${Number(firstMonthLabel)} 月陪你起步` : '轻快起步中',
+      },
+      { src: ds.happy, note: '轻快推进中' },
+      { src: ds.drink ?? ds.happy, note: '喝口水继续' },
+    ],
+    c2Gpt: [
+      { src: gpt.idle, blink: gpt.idleBlink, note: '四季都在场' },
+      {
+        src: astra.proud,
+        note: peak ? `巅峰日 ${fmtInt(peak.requests)}` : '一路稳步推进',
+      },
+      {
+        src: astra.happy,
+        note: lastMonthLabel ? `${Number(lastMonthLabel)} 月再提速` : '持续提速中',
+      },
+    ],
+    c3Ds: [
+      { src: ds.happy, note: zheShort ? `${zheShort}真香` : '透明算力账单' },
+      {
+        src: ds.thinking,
+        note: billing.net_saved >= 1
+          ? `净省 $${fmtInt(Math.round(billing.net_saved))}`
+          : '笔笔清晰可查',
+      },
+      { src: ds.drink ?? ds.happy, note: `缓存命中 ${hitPct}%` },
+    ],
+    c4Primary: [
+      { src: primary.thinking, note: milestone.washiNote },
+      { src: primary.proud, note: `${fmtOutputTokensZh(ps.output_tokens)} 输出里程碑` },
+      { src: primary.happy, note: '字字皆是沉淀' },
+    ],
+    c5Ds: [
+      {
+        src: ds.sleeping ?? ds.idle,
+        note: nightLabel ? '深夜记得早点睡' : '劳逸结合呀',
+      },
+      { src: ds.idle, blink: ds.idleBlink, note: '明年也一起' },
+      {
+        src: ds.happy,
+        note: streak.len >= 2 ? `${streak.len} 天连击啦` : `${ps.active_days} 天同行`,
+      },
+    ],
+    c5Primary: [
+      { src: primary.idle, blink: primary.idleBlink, note: '明年也一起' },
+      { src: primary.happy, note: `${totalHero} 里程碑` },
+      { src: primary.proud, note: `${ps.active_days} 天同行` },
+    ],
+  }
+}

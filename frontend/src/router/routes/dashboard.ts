@@ -74,5 +74,11 @@ export const dashboardRoutes: RouteRecordRaw[] = [
         component: view(() => import('@/views/admin/AsyncTasks.vue'))
       }
     ]
+  },
+  {
+    path: '/dashboard/recap/:year?',
+    name: 'AnnualRecap',
+    component: view(() => import('@/views/recap/AnnualRecapView.vue')),
+    meta: { requiresAuth: true }
   }
 ]
