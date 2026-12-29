@@ -4,6 +4,7 @@
     <svg
       class="cover-arc-bg"
       viewBox="0 0 900 540"
+      preserveAspectRatio="none"
       fill="none"
     >
       <path
@@ -35,7 +36,7 @@
       border-ink="#456A96"
       portrait-bg="#EDF4FC"
       postmark-ink="#4A6E98"
-      postmark-top="AETHER"
+      postmark-top="ABC · AETHER"
       :postmark-mid="postmarkMid"
       :postmark-bot="postmarkBot"
     />
@@ -44,7 +45,7 @@
       <div class="pc-eyebrow">
         <span>NO. 01 / 06</span>
         <span>·</span>
-        <span>AETHER {{ recap.year }} ANNUAL POSTCARD</span>
+        <span>ABC · AETHER {{ recap.year }}</span>
       </div>
 
       <div class="cover-main">
@@ -52,7 +53,7 @@
           {{ recap.year }} · 与 Aether 一起
         </h1>
         <p class="cover-subtitle">
-          {{ userLabel }} · <strong>{{ dateSpan }}</strong> ·
+          {{ userLabel }}，在 ABC，与 Aether 并肩走过的这一年 · <strong>{{ dateSpan }}</strong><br>
           <strong>{{ ps.active_days }} 天</strong>活跃 ·
           <strong>{{ fmtInt(ps.total_requests) }}</strong> 次对话 ·
           <strong>{{ totalHero }} Token</strong>
@@ -90,13 +91,13 @@
             class="ledger-item"
           >
             <div class="lbl">
-              COMPANY RANK
+              ABC RANK
             </div>
             <div class="val">
               {{ rankView.primary }}
             </div>
             <div class="sub">
-              {{ rankView.showingExact ? `超越 ${rankView.percentileText}% 同事` : `共 ${fmtInt(recap.personal.rank.total_users)} 位同行者` }}
+              {{ rankView.showingExact ? `超越 ${rankView.percentileText}% ABC 伙伴` : `共 ${fmtInt(recap.personal.rank.total_users)} 位 ABC 伙伴` }}
             </div>
           </div>
         </div>
@@ -107,7 +108,6 @@
       :poses="cycles.c1Primary"
       :alt="`${primaryName} 伙伴`"
       :height-px="124"
-      :interactive="!preview"
       :wrap-style="{ right: '46px', bottom: '24px' }"
       :note-style="{ top: '-26px', left: '-34px', '--rot': '-3deg', transform: 'rotate(-3deg)', '--tape-color': 'rgba(114, 154, 202, 0.48)' }"
     />
@@ -131,13 +131,10 @@ import {
 import PostcardStamp from './PostcardStamp.vue'
 import CornerFigurine from './CornerFigurine.vue'
 
-const props = withDefaults(defineProps<{
+const props = defineProps<{
   recap: AnnualRecapResponse
   cycles: RecapFigurineCycles
-  preview?: boolean
-}>(), {
-  preview: false,
-})
+}>()
 
 const ps = computed(() => props.recap.personal.summary)
 const peak = computed(() => props.recap.personal.peak_day)

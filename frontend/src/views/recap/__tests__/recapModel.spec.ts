@@ -1,18 +1,20 @@
-import { afterEach, describe, expect, it } from 'vitest'
-import { createApp, h, nextTick, ref, type App } from 'vue'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { createApp, defineComponent, h, nextTick, type App } from 'vue'
 import {
   buildRecapRequestParams,
   normalizeRecapQueryValue,
   type AnnualRecapResponse,
   type RecapModelBill,
 } from '@/api/recap'
-import { buildRecapFigurineCycles } from '@/views/recap/recapAssets'
+import { buildRecapFigurineCycles, orderNewYearCrewForPrimary } from '@/views/recap/recapAssets'
 import { truncateCanvasText } from '@/views/recap/recapExport'
 import {
   buildHeatmapCalendar,
   buildModelBillDisplay,
   buildSeasonColumns,
-  buildShareCaption,
+  canScrollableElementConsumeWheel,
+  computePostcardCanvasLayout,
+  createWheelPagerGuard,
   describeMaxContext,
   fmtCacheHitPct,
   fmtDiscountZhe,
@@ -21,13 +23,39 @@ import {
   fmtUsd,
   formatBookCountLabel,
   formatRankDisplay,
-  hasAnyMonetaryAmount,
+  hasOpenRecapDialog,
+  normalizeWheelDelta,
   parseRecapYear,
   pickClassicsForOutput,
   resolveCompanionKey,
   summarizeOutputBookMilestone,
 } from '@/views/recap/recapModel'
+import AnnualRecapView from '@/views/recap/AnnualRecapView.vue'
 import Card05Keepsake from '@/views/recap/components/Card05Keepsake.vue'
+import Card06Gratitude from '@/views/recap/components/Card06Gratitude.vue'
+
+const { mockGetMyAnnualRecap } = vi.hoisted(() => ({
+  mockGetMyAnnualRecap: vi.fn(),
+}))
+
+vi.mock('vue-router', () => ({
+  useRoute: () => ({ params: { year: '2026' }, query: {} }),
+}))
+
+vi.mock('@/stores/auth', () => ({
+  useAuthStore: () => ({
+    canAccessAdmin: false,
+    user: { id: 'u1', role: 'user' },
+  }),
+}))
+
+vi.mock('@/api/recap', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/api/recap')>()
+  return {
+    ...actual,
+    getMyAnnualRecap: (...args: unknown[]) => mockGetMyAnnualRecap(...args),
+  }
+})
 
 const mountedApps: Array<{ app: App; root: HTMLElement }> = []
 
@@ -166,8 +194,6 @@ describe('recapModel — classics bookshelf tier selection & low-output copy', (
     const milestone = summarizeOutputBookMilestone(lowTokens)
     expect(milestone.hasFullBook).toBe(false)
     expect(milestone.washiNote).not.toContain('0 本')
-    expect(milestone.captionNote).toContain('不足 1 本《小王子》')
-    expect(milestone.captionNote).not.toContain('0 本')
 
     const zeroMilestone = summarizeOutputBookMilestone(0)
     expect(zeroMilestone.hasFullBook).toBe(false)
@@ -177,9 +203,6 @@ describe('recapModel — classics bookshelf tier selection & low-output copy', (
     recap.personal.summary.output_tokens = lowTokens
     const cycles = buildRecapFigurineCycles(recap)
     expect(cycles.c4Primary[0].note).not.toContain('0 本')
-    const caption = buildShareCaption(recap, { showAmount: false, showExactRank: false })
-    expect(caption).toContain('不足 1 本《小王子》')
-    expect(caption).not.toContain('≈ 0 本')
 
     expect(fmtOutputTokensZh(Number.NaN)).toBe('0')
     expect(describeMaxContext(359_980)).toContain('《围城》')
@@ -255,26 +278,150 @@ describe('recapModel — zero official price, NaN/Infinity guards & privacy dete
     expect(fmtLatestLateNightHour('2026-12-28T04:00:00+08:00')).toBe('12-28 凌晨 4 点')
   })
 
-  it('enables amount privacy toggle whenever personal paid, official, or company paid is > 0', () => {
-    const paidOnlyRecap = makeSampleRecap()
-    paidOnlyRecap.personal.billing.official_with_cache = 0
-    paidOnlyRecap.personal.billing.actual_paid = 12.5
-    paidOnlyRecap.company.actual_paid = 0
-    paidOnlyRecap.company.official_with_cache = 0
-    expect(hasAnyMonetaryAmount(paidOnlyRecap)).toBe(true)
+  it('computes 5:3 integer desktop postcard canvas dimensions without CSS scale blur', () => {
+    // 1440p & 1080p desktop -> wide cap 1080x648 at 1:1 scale
+    expect(computePostcardCanvasLayout(2560, 1440)).toEqual({
+      width: 1080,
+      height: 648,
+      scale: 1,
+      isSpacious: true,
+    })
+    expect(computePostcardCanvasLayout(1920, 960)).toEqual({
+      width: 1080,
+      height: 648,
+      scale: 1,
+      isSpacious: true,
+    })
 
-    const companyOnlyRecap = makeSampleRecap()
-    companyOnlyRecap.personal.billing.official_with_cache = 0
-    companyOnlyRecap.personal.billing.actual_paid = 0
-    companyOnlyRecap.company.actual_paid = 100
-    expect(hasAnyMonetaryAmount(companyOnlyRecap)).toBe(true)
+    // MacBook 14" / 13" -> standard 1040x624 at 1:1 scale
+    expect(computePostcardCanvasLayout(1512, 850)).toEqual({
+      width: 1040,
+      height: 624,
+      scale: 1,
+      isSpacious: true,
+    })
+    expect(computePostcardCanvasLayout(1440, 800)).toEqual({
+      width: 1040,
+      height: 624,
+      scale: 1,
+      isSpacious: true,
+    })
 
-    const allZeroRecap = makeSampleRecap()
-    allZeroRecap.personal.billing.official_with_cache = 0
-    allZeroRecap.personal.billing.actual_paid = 0
-    allZeroRecap.company.official_with_cache = 0
-    allZeroRecap.company.actual_paid = 0
-    expect(hasAnyMonetaryAmount(allZeroRecap)).toBe(false)
+    // Tighter 1280x720 laptop -> integer 5:3 that fits strictly within 720px (reserveY=169) at scale=1
+    const tight = computePostcardCanvasLayout(1280, 720)
+    expect(tight).toEqual({
+      width: 915,
+      height: 549,
+      scale: 1,
+      isSpacious: false,
+    })
+    expect(tight.height + 169).toBeLessThanOrEqual(720)
+
+    // Small viewport -> graceful scale fallback on 900x540 base
+    const small = computePostcardCanvasLayout(640, 500)
+    expect(small.width).toBe(900)
+    expect(small.height).toBe(540)
+    expect(small.scale).toBeLessThan(1)
+    expect(small.isSpacious).toBe(false)
+  })
+
+  it('normalizes WheelEvent.deltaMode across pixel, line, and page modes', () => {
+    expect(normalizeWheelDelta(30, 0, 900)).toBe(30)
+    expect(normalizeWheelDelta(1, 1, 900)).toBe(32)
+    expect(normalizeWheelDelta(-2, 1, 900)).toBe(-64)
+    expect(normalizeWheelDelta(1, 2, 900)).toBe(900)
+    expect(normalizeWheelDelta(-1, 2, 720)).toBe(-720)
+    expect(normalizeWheelDelta(0, 1, 900)).toBe(0)
+  })
+
+  it('prevents trackpad inertia double-flip across cooldown and avoids locking reverse at boundaries', () => {
+    const guard = createWheelPagerGuard({
+      cooldownMs: 450,
+      silenceUnlockMs: 200,
+      threshold: 24,
+      gestureWindowMs: 160,
+    })
+
+    let idx = 0
+    const canStep = (step: -1 | 1) => {
+      const next = idx + step
+      return next >= 0 && next < 6
+    }
+
+    // At first card (idx=0): scrolling up does NOT flip and does NOT lock reverse direction
+    expect(guard.consume(-40, 0, canStep)).toBe(0)
+    expect(guard.consume(40, 16, canStep)).toBe(1)
+    idx = 1
+
+    // Continuous MacBook inertia tail every 48ms through 592ms (past 450ms cooldown!) must NOT double-flip
+    for (let t = 64; t <= 640; t += 48) {
+      expect(guard.consume(28, t, canStep)).toBe(0)
+    }
+
+    // Only 150ms silence (< 200ms) still stays locked
+    expect(guard.consume(36, 790, canStep)).toBe(0)
+
+    // After >= 200ms silence gap (790 + 210 = 1000) and past cooldown -> cleanly unlocks and flips
+    expect(guard.consume(36, 1000, canStep)).toBe(1)
+    idx = 2
+
+    // Jump to last card (idx=5) after silence: scrolling down does NOT lock immediate reverse scroll up
+    idx = 5
+    expect(guard.consume(40, 1500, canStep)).toBe(0)
+    expect(guard.consume(-40, 1516, canStep)).toBe(-1)
+  })
+
+  it('does not hijack wheel events inside scrollable containers, admin drawer, or when any dialog is open', () => {
+    const boundary = document.createElement('main')
+    const list = document.createElement('div')
+    list.style.overflowY = 'auto'
+    const item = document.createElement('div')
+    list.appendChild(item)
+    boundary.appendChild(list)
+
+    const outsideCard = document.createElement('div')
+    boundary.appendChild(outsideCard)
+
+    const adminDrawer = document.createElement('div')
+    adminDrawer.className = 'admin-drawer'
+    const adminHeader = document.createElement('div')
+    adminDrawer.appendChild(adminHeader)
+    boundary.appendChild(adminDrawer)
+
+    document.body.appendChild(boundary)
+
+    Object.defineProperty(list, 'scrollHeight', { value: 400, configurable: true })
+    Object.defineProperty(list, 'clientHeight', { value: 200, configurable: true })
+    list.scrollTop = 50
+
+    // Middle of scrollable list -> consumes both down and up wheel
+    expect(canScrollableElementConsumeWheel(item, boundary, 0, 40)).toBe(true)
+    expect(canScrollableElementConsumeWheel(item, boundary, 0, -40)).toBe(true)
+
+    // At top -> up wheel passes through, down wheel stays inside
+    list.scrollTop = 0
+    expect(canScrollableElementConsumeWheel(item, boundary, 0, -40)).toBe(false)
+    expect(canScrollableElementConsumeWheel(item, boundary, 0, 40)).toBe(true)
+
+    // At bottom -> down wheel passes through, up wheel stays inside
+    list.scrollTop = 200
+    expect(canScrollableElementConsumeWheel(item, boundary, 0, 40)).toBe(false)
+    expect(canScrollableElementConsumeWheel(item, boundary, 0, -40)).toBe(true)
+
+    // Card 05 admin drawer protects entire drawer area even on non-scrollable header
+    expect(canScrollableElementConsumeWheel(adminHeader, boundary, 0, 60)).toBe(true)
+    expect(canScrollableElementConsumeWheel(outsideCard, boundary, 0, 60)).toBe(false)
+
+    // Open dialog blocks page-wide wheel flipping whether pointer is inside OR outside the dialog
+    const dialog = document.createElement('div')
+    dialog.setAttribute('role', 'dialog')
+    const inner = document.createElement('span')
+    dialog.appendChild(inner)
+    boundary.appendChild(dialog)
+    expect(canScrollableElementConsumeWheel(inner, boundary, 0, 60)).toBe(true)
+    expect(canScrollableElementConsumeWheel(outsideCard, boundary, 0, 60)).toBe(true)
+
+    boundary.remove()
   })
 
   it('parses route year safely with fallback to 2026', () => {
@@ -406,24 +553,21 @@ describe('recapModel — seasons neutral Other-only month, rank & canvas truncat
     expect(cols[1].note).toContain('80.3%')
   })
 
-  it('shows exact rank for Top 20 and only positive percentile for > 20', () => {
+  it('shows exact rank when opted in for Top 20 and defaults to ABC partner percentile', () => {
     const top20 = { total_users: 142, beat_users: 139, exact_rank: 3, percentile: 97.887 }
     expect(formatRankDisplay(top20, true)).toMatchObject({
-      canToggleExact: true,
       showingExact: true,
       primary: '#3 / 142',
     })
     expect(formatRankDisplay(top20, false)).toMatchObject({
-      canToggleExact: true,
       showingExact: false,
-      primary: '超越 97.9% 同事',
+      primary: '超越 97.9% ABC 伙伴',
     })
 
     const outsideTop20 = { total_users: 142, beat_users: 90, exact_rank: null, percentile: 63.38 }
     expect(formatRankDisplay(outsideTop20, true)).toMatchObject({
-      canToggleExact: false,
       showingExact: false,
-      primary: '超越 63.4% 同事',
+      primary: '超越 63.4% ABC 伙伴',
     })
   })
 
@@ -442,11 +586,10 @@ describe('recapModel — seasons neutral Other-only month, rank & canvas truncat
   })
 })
 
-describe('Card05Keepsake — privacy toggle on both faces & DeepSeek figurine cycling', () => {
-  it('hides all monetary amounts on both front (including stamp) and back when showAmount is false', async () => {
+describe('Card05Keepsake — locked warm cream paper, ABC copy, tooltip avoidance & figurine cycling', () => {
+  it('locks warm cream paper, keeps front privacy-friendly, and brands back with ABC copy', () => {
     const recap = makeSampleRecap()
     const cycles = buildRecapFigurineCycles(recap)
-    const showAmount = ref(false)
     const root = document.createElement('div')
     document.body.appendChild(root)
 
@@ -454,28 +597,90 @@ describe('Card05Keepsake — privacy toggle on both faces & DeepSeek figurine cy
       setup: () => () => h(Card05Keepsake, {
         recap,
         cycles,
-        paper: 'charcoal',
         flipped: false,
-        showAmount: showAmount.value,
-        showExactRank: true,
       }),
     })
     app.mount(root)
     mountedApps.push({ app, root })
 
-    // Front face & back face DOM should contain ZERO dollar amounts when showAmount=false
-    const frontText = root.querySelector('.flip-front')?.textContent ?? ''
-    const backText = root.querySelector('.flip-back')?.textContent ?? ''
-    expect(frontText).not.toContain('$')
-    expect(backText).not.toContain('$')
-    expect(backText).toContain('已隐藏')
+    // Locked warm cream paper only
+    expect(root.querySelectorAll('.paper-cream')).toHaveLength(2)
+    expect(root.querySelectorAll('.paper-charcoal')).toHaveLength(0)
 
-    // Turn showAmount=true -> amounts appear on both front & back
-    showAmount.value = true
+    // Front face: total Token + ABC partner percentile, ZERO dollar amounts, ZERO exact rank, ZERO Fallback
+    const frontText = root.querySelector('.flip-front')?.textContent ?? ''
+    expect(frontText).toContain('超越 97.9% ABC 伙伴')
+    expect(frontText).toContain('ABC · AETHER')
+    expect(frontText).not.toContain('$')
+    expect(frontText).not.toContain('#3')
+    expect(frontText).not.toContain('Fallback')
+    expect(frontText).not.toContain('ABCer')
+
+    // Back face: ABC branding, pure-typography corporate stamp, company totals, admin Fallback drawer
+    const backText = root.querySelector('.flip-back')?.textContent ?? ''
+    expect(backText).toContain('ABC · STATE OF AI')
+    expect(backText).toContain('ABC 总 Token')
+    expect(backText).toContain('ABC 实付')
+    expect(backText).toContain('ABC 9 → 12 月主力份额迁徙')
+    expect(backText).toContain('ABC')
+    expect(backText).toContain('AETHER')
+    expect(backText).toContain('2026')
+    expect(backText).toContain('$50,000')
+    expect(backText).toContain('$2,500')
+    expect(backText).toContain('超越 97.9% ABC 伙伴')
+    expect(backText).toContain('Fallback 容灾切换')
+    expect(backText).not.toContain('ABCer')
+  })
+
+  it('positions heatmap tooltip below dot on Monday/Tuesday rows to avoid overlapping month labels', async () => {
+    const recap = makeSampleRecap()
+    // 2026-09-21 is Monday (row 0), 2026-09-22 is Tuesday (row 1), 2026-09-23 is Wednesday (row 2)
+    recap.personal.daily_curve = [
+      { date: '2026-09-21', requests: 30, tokens: 300_000 },
+      { date: '2026-09-22', requests: 40, tokens: 400_000 },
+      { date: '2026-09-23', requests: 50, tokens: 500_000 },
+    ]
+    const cycles = buildRecapFigurineCycles(recap)
+    const root = document.createElement('div')
+    document.body.appendChild(root)
+
+    const app = createApp({
+      setup: () => () => h(Card05Keepsake, {
+        recap,
+        cycles,
+        flipped: false,
+      }),
+    })
+    app.mount(root)
+    mountedApps.push({ app, root })
+
+    const dots = root.querySelectorAll<SVGCircleElement>('.hm-svg-dot')
+    expect(dots.length).toBeGreaterThanOrEqual(3)
+
+    // Hover Monday (row 0) -> flips below and clamps safely against long tooltip width
+    const panel = root.querySelector<HTMLElement>('.dot-hm-panel')!
+    Object.defineProperty(panel, 'offsetWidth', { value: 656, configurable: true })
+
+    dots[0].dispatchEvent(new MouseEvent('mouseenter'))
     await nextTick()
-    expect(root.querySelector('.flip-front')?.textContent).toContain('$25.00')
-    expect(root.querySelector('.flip-back')?.textContent).toContain('$50,000')
-    expect(root.querySelector('.flip-back')?.textContent).toContain('$2,500')
+    const tipEl = root.querySelector<HTMLElement>('.hm-paper-tip')!
+    expect(tipEl.classList.contains('is-below')).toBe(true)
+    Object.defineProperty(tipEl, 'offsetWidth', { value: 310, configurable: true })
+
+    dots[0].dispatchEvent(new MouseEvent('mouseenter'))
+    await nextTick()
+    await nextTick()
+    expect(parseFloat(tipEl.style.left)).toBeGreaterThanOrEqual(165)
+
+    // Hover Tuesday (row 1) -> flips below
+    dots[1].dispatchEvent(new MouseEvent('mouseenter'))
+    await nextTick()
+    expect(root.querySelector('.hm-paper-tip')?.classList.contains('is-below')).toBe(true)
+
+    // Hover Wednesday (row 2) -> stays above
+    dots[2].dispatchEvent(new MouseEvent('mouseenter'))
+    await nextTick()
+    expect(root.querySelector('.hm-paper-tip')?.classList.contains('is-below')).toBe(false)
   })
 
   it('cycles DeepSeek figurine poses smoothly on repeated clicks without resetting index', async () => {
@@ -488,7 +693,6 @@ describe('Card05Keepsake — privacy toggle on both faces & DeepSeek figurine cy
       setup: () => () => h(Card05Keepsake, {
         recap,
         cycles,
-        paper: 'charcoal',
         flipped: false,
       }),
     })
@@ -512,5 +716,150 @@ describe('Card05Keepsake — privacy toggle on both faces & DeepSeek figurine cy
     await nextTick()
     expect(dsImg!.getAttribute('src')).toBe(cycles.c5Ds[2].src)
     expect(noteEl?.textContent?.trim()).toBe(cycles.c5Ds[2].note)
+  })
+})
+
+describe('Card06Gratitude — ABC copy & clickable New Year blessing guidance', () => {
+  it('places primary model first with default guide bubble and tracks 4/4 lit progress', async () => {
+    const recap = makeSampleRecap()
+    recap.personal.top_family = 'DeepSeek'
+
+    expect(orderNewYearCrewForPrimary('DeepSeek')[0].family).toBe('DeepSeek')
+
+    const root = document.createElement('div')
+    document.body.appendChild(root)
+
+    const app = createApp({
+      setup: () => () => h(Card06Gratitude, { recap }),
+    })
+    app.mount(root)
+    mountedApps.push({ app, root })
+
+    const text = root.textContent ?? ''
+    expect(text).toContain('ABC 的 142 位伙伴一起在 Aether 留下了')
+    expect(text).toContain('致每一位认真工作的 ABC 伙伴')
+    expect(text).toContain('轻点小伙伴，拆开 2027 新年祝福')
+    expect(text).toContain('已点亮 0 / 4')
+    expect(text).not.toContain('ABCer')
+
+    // First figurine is primary model (DeepSeek) with clickable breathing guide bubble
+    const pets = root.querySelectorAll<HTMLButtonElement>('.party-pet')
+    expect(pets).toHaveLength(4)
+    expect(pets[0].textContent).toContain('DeepSeek')
+    const guideBubble = pets[0].querySelector<HTMLElement>('.party-guide-bubble')
+    expect(guideBubble?.textContent?.trim()).toBe('点我拆 2027 祝福 ✨')
+
+    // Clicking the guide bubble directly triggers figurine blessing & updates lit progress 1 / 4
+    guideBubble!.click()
+    await nextTick()
+    expect(root.querySelector('.party-guide-bubble')).toBeNull()
+    expect(pets[0].querySelector('.party-wish-note.show')?.textContent?.trim()).toBe('2027 零 P0！')
+    expect(root.querySelectorAll('.pet-progress-dot.lit')).toHaveLength(1)
+    expect(root.querySelector('.pet-progress-text')?.textContent?.trim()).toBe('已点亮 1 / 4')
+
+    // Click remaining 3 figurines -> 4 / 4 lit
+    pets[1].click()
+    pets[2].click()
+    pets[3].click()
+    await nextTick()
+    expect(root.querySelectorAll('.pet-progress-dot.lit')).toHaveLength(4)
+    expect(root.querySelector('.pet-progress-text')?.textContent?.trim()).toBe('已点亮 4 / 4 ✨')
+  })
+})
+
+describe('AnnualRecapView — minimalist topbar, Card 03 dialog nav lock & Card 05 symmetrical actions', () => {
+  it('omits topbar 01/06 counter, blocks keyboard/arrow flipping while Card 03 dialog is open, and renders 2 symmetrical Card 05 buttons', async () => {
+    const recap = makeSampleRecap()
+    recap.personal.billing.model_bills = [
+      { model: 'gpt-6.3-astra', requests: 1200, tokens: 4_000_000, actual_paid: 12, official_price: 200 },
+      { model: 'gpt-6.2-sol', requests: 900, tokens: 3_000_000, actual_paid: 8, official_price: 150 },
+      { model: 'deepseek-flash', requests: 600, tokens: 2_000_000, actual_paid: 3, official_price: 60 },
+      { model: 'claude-sonnet-5-5', requests: 200, tokens: 1_000_000, actual_paid: 1.5, official_price: 40 },
+      { model: 'gemini-4-flash', requests: 100, tokens: 500_000, actual_paid: 0.5, official_price: 20 },
+    ]
+    mockGetMyAnnualRecap.mockResolvedValueOnce(recap)
+
+    const root = document.createElement('div')
+    document.body.appendChild(root)
+
+    const app = createApp({
+      setup: () => () => h(AnnualRecapView),
+    })
+    app.component('RouterLink', defineComponent({
+      props: { to: { type: String, default: '' } },
+      setup(_, { slots }) {
+        return () => h('a', {}, slots.default?.())
+      },
+    }))
+    app.mount(root)
+    mountedApps.push({ app, root })
+
+    // Wait for async loadRecap to settle
+    await new Promise(resolve => setTimeout(resolve, 0))
+    await nextTick()
+
+    // 1. Topbar has NO 01 / 06 counter
+    expect(root.querySelector('.card-counter')).toBeNull()
+    expect(root.querySelector('.top-bar')?.textContent).not.toContain('01 / 06')
+    expect(root.querySelector('.pc-cover')).not.toBeNull()
+
+    // 2. Navigate to Card 03 via ArrowRight twice
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight' }))
+    await nextTick()
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight' }))
+    await nextTick()
+    expect(root.querySelector('.pc-bill')).not.toBeNull()
+
+    // Open Card 03 "other models" dialog
+    const othersBtn = root.querySelector<HTMLButtonElement>('.mb-others-row')
+    expect(othersBtn).not.toBeNull()
+    othersBtn!.click()
+    await nextTick()
+    expect(root.querySelector('[role="dialog"]')).not.toBeNull()
+    expect(hasOpenRecapDialog(root.querySelector('.card-viewport'))).toBe(true)
+
+    // Keyboard ArrowRight / ArrowLeft must NOT flip card while dialog is open
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight' }))
+    await nextTick()
+    expect(root.querySelector('.pc-bill')).not.toBeNull()
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft' }))
+    await nextTick()
+    expect(root.querySelector('.pc-bill')).not.toBeNull()
+
+    // Outer left/right nav arrows must NOT flip card while dialog is open
+    const [prevArrow, nextArrow] = Array.from(root.querySelectorAll<HTMLButtonElement>('.nav-arrow'))
+    nextArrow.click()
+    await nextTick()
+    expect(root.querySelector('.pc-bill')).not.toBeNull()
+    prevArrow.click()
+    await nextTick()
+    expect(root.querySelector('.pc-bill')).not.toBeNull()
+
+    // Escape closes dialog and restores navigation immediately
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+    await nextTick()
+    expect(root.querySelector('[role="dialog"]')).toBeNull()
+    expect(hasOpenRecapDialog(root.querySelector('.card-viewport'))).toBe(false)
+
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight' }))
+    await nextTick()
+    expect(root.querySelector('.pc-bookshelf')).not.toBeNull()
+
+    // 3. Navigate to Card 05 and verify 2 clean symmetrical buttons (no primary solid black, no emoji, no copy caption)
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight' }))
+    await nextTick()
+    const topbarBtns = Array.from(root.querySelectorAll<HTMLButtonElement>('.card05-topbar .ctrl-action'))
+    expect(topbarBtns).toHaveLength(2)
+    expect(topbarBtns.every(btn => !btn.classList.contains('primary'))).toBe(true)
+    expect(topbarBtns.every(btn => btn.querySelector('svg.ctrl-action-icon') !== null)).toBe(true)
+    expect(topbarBtns[0].textContent?.trim()).toBe('查看 ABC 年度总览')
+    expect(topbarBtns[1].textContent?.trim()).toBe('导出高清明信片 PNG')
+    expect(root.querySelector('.card05-topbar')?.textContent).not.toContain('复制配文')
+    expect(root.querySelector('.card05-topbar')?.textContent).not.toContain('🔄')
+
+    // Clicking toggle button switches label to "返回个人纪念卡"
+    topbarBtns[0].click()
+    await nextTick()
+    expect(topbarBtns[0].textContent?.trim()).toBe('返回个人纪念卡')
   })
 })

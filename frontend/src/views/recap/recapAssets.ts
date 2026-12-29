@@ -97,12 +97,29 @@ export const FAMILY_IDLE_AVATARS: Record<RecapFamily, string> = {
   Gemini: geminiIdle,
 }
 
-export const NEWYEAR_CREW = [
-  { key: 'nyGpt', name: 'GPT-Astra', src: gptAstraNewyear, wish: '编译一把过！' },
-  { key: 'nyDs', name: 'DeepSeek', src: dsNewyear, wish: '2027 零 P0！' },
-  { key: 'nyClaude', name: 'Claude', src: claudeNewyear, wish: '早点下班呀！' },
-  { key: 'nyGemini', name: 'Gemini', src: geminiNewyear, wish: '新年快乐 ✨' },
+export interface NewYearCrewMember {
+  key: string
+  family: RecapFamily
+  name: string
+  src: string
+  wish: string
+}
+
+export const NEWYEAR_CREW: readonly NewYearCrewMember[] = [
+  { key: 'nyGpt', family: 'GPT', name: 'GPT-Astra', src: gptAstraNewyear, wish: '编译一把过！' },
+  { key: 'nyDs', family: 'DeepSeek', name: 'DeepSeek', src: dsNewyear, wish: '2027 零 P0！' },
+  { key: 'nyClaude', family: 'Claude', name: 'Claude', src: claudeNewyear, wish: '早点下班呀！' },
+  { key: 'nyGemini', family: 'Gemini', name: 'Gemini', src: geminiNewyear, wish: '新年快乐 ✨' },
 ] as const
+
+export function orderNewYearCrewForPrimary(
+  topFamily: RecapFamily | null | undefined
+): NewYearCrewMember[] {
+  if (!topFamily) return [...NEWYEAR_CREW]
+  const primary = NEWYEAR_CREW.find(item => item.family === topFamily)
+  if (!primary) return [...NEWYEAR_CREW]
+  return [primary, ...NEWYEAR_CREW.filter(item => item.family !== topFamily)]
+}
 
 export interface FigurinePose {
   src: string
@@ -151,8 +168,8 @@ export function buildRecapFigurineCycles(recap: AnnualRecapResponse): RecapFigur
       {
         src: primary.proud,
         note: rankView.showingExact
-          ? `全司第 ${recap.personal.rank.exact_rank} 活跃`
-          : `超越 ${rankView.percentileText}% 同事`,
+          ? `ABC 第 ${recap.personal.rank.exact_rank} 活跃`
+          : `超越 ${rankView.percentileText}% ABC 伙伴`,
       },
     ],
     c2Ds: [

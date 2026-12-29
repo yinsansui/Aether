@@ -148,7 +148,6 @@
       :poses="cycles.c4Primary"
       :alt="`${primaryName} 伙伴`"
       :height-px="120"
-      :interactive="!preview"
       :wrap-style="{ right: '36px', bottom: '22px' }"
       :note-style="{ top: '-26px', right: '2px', '--rot': '-2deg', transform: 'rotate(-2deg)', '--tape-color': 'rgba(138, 118, 194, 0.45)' }"
     />
@@ -173,13 +172,10 @@ import {
 import PostcardStamp from './PostcardStamp.vue'
 import CornerFigurine from './CornerFigurine.vue'
 
-const props = withDefaults(defineProps<{
+const props = defineProps<{
   recap: AnnualRecapResponse
   cycles: RecapFigurineCycles
-  preview?: boolean
-}>(), {
-  preview: false,
-})
+}>()
 
 const ps = computed(() => props.recap.personal.summary)
 const peak = computed(() => props.recap.personal.peak_day)

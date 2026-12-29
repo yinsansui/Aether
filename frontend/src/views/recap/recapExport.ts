@@ -16,38 +16,32 @@ import {
   fmtUsd,
   formatRankDisplay,
   getUserDisplayLabel,
-  hasPersonalMonetaryAmount,
   resolveCompanionKey,
 } from './recapModel'
 
-export type PaperSkin = 'charcoal' | 'cream'
-
 export interface ExportKeepsakeOptions {
   recap: AnnualRecapResponse
-  paper: PaperSkin
   isBack: boolean
-  showAmount: boolean
-  showExactRank: boolean
 }
 
-interface CanvasPalette {
-  bgA: string
-  bgB: string
-  bgC: string
-  cardBgEdge: string
-  border: string
-  ink: string
-  soft: string
-  muted: string
-  panel: string
-  panelBorder: string
-  accent: string
-  dots: [string, string, string, string, string]
-  stampBg: string
-  stampInk: string
-  portraitBg: string
-  postmark: string
-}
+const CREAM_PALETTE = {
+  bgA: '#FEFDF9',
+  bgB: '#F7F3EA',
+  bgC: '#EEE9DC',
+  cardBgEdge: '#F4F0E6',
+  border: 'rgba(45,38,28,0.1)',
+  ink: '#1F232A',
+  soft: '#5D5A52',
+  muted: '#8C867B',
+  panel: '#FFFFFF',
+  panelBorder: 'rgba(45,38,28,0.09)',
+  accent: '#BF5730',
+  dots: ['#EAE2D8', '#ECC4AF', '#E29E7D', '#D17752', '#BF5730'] as const,
+  stampBg: '#FFFDFA',
+  stampInk: '#8C5B38',
+  portraitBg: '#F6EDE4',
+  postmark: '#8A6F58',
+} as const
 
 function loadImageSafe(src: string): Promise<HTMLImageElement | null> {
   return new Promise((resolve) => {
@@ -108,13 +102,13 @@ function drawCanvasStamp(
   sx: number,
   sy: number,
   valText: string,
-  pal: CanvasPalette,
   year: number,
   pmMid: string,
   pmBot: string,
   portraitImg: HTMLImageElement | null,
   isCorporate: boolean
 ): void {
+  const pal = CREAM_PALETTE
   const sw = 132
   const sh = 158
   const shortYear = String(year).slice(-2)
@@ -144,8 +138,8 @@ function drawCanvasStamp(
     ctx.stroke()
   }
   ctx.textAlign = 'center'
-  ctx.font = '700 11px Menlo, monospace'
-  ctx.fillText('AETHER', 0, -21)
+  ctx.font = '700 8.8px Menlo, monospace'
+  ctx.fillText('ABC · AETHER', 0, -20)
   ctx.font = '700 12px Menlo, monospace'
   ctx.fillText(pmMid, 0, 5)
   ctx.font = '700 10px Menlo, monospace'
@@ -203,31 +197,16 @@ function drawCanvasStamp(
     ctx.globalAlpha = 1
 
     const cx = px0 + pw / 2
-    const cy = py0 + 31
-    ctx.beginPath()
-    ctx.moveTo(cx, cy - 17)
-    ctx.lineTo(cx + 5, cy - 5)
-    ctx.lineTo(cx + 17, cy)
-    ctx.lineTo(cx + 5, cy + 5)
-    ctx.lineTo(cx, cy + 17)
-    ctx.lineTo(cx - 5, cy + 5)
-    ctx.lineTo(cx - 17, cy)
-    ctx.lineTo(cx - 5, cy - 5)
-    ctx.closePath()
     ctx.fillStyle = pal.stampInk
-    ctx.globalAlpha = 0.16
-    ctx.fill()
-    ctx.globalAlpha = 1
-    ctx.strokeStyle = pal.stampInk
-    ctx.lineWidth = 2
-    ctx.stroke()
-    ctx.fillStyle = pal.stampInk
-    ctx.beginPath()
-    ctx.arc(cx, cy, 3.5, 0, Math.PI * 2)
-    ctx.fill()
     ctx.textAlign = 'center'
-    ctx.font = '700 9.5px Menlo, monospace'
-    ctx.fillText('STATE OF AI', cx, py0 + 67)
+    ctx.font = '700 18px "Songti SC", Georgia, serif'
+    ctx.fillText('ABC', cx, py0 + 30)
+    ctx.font = '600 11px Menlo, monospace'
+    ctx.globalAlpha = 0.65
+    ctx.fillText('×', cx, py0 + 46)
+    ctx.globalAlpha = 1
+    ctx.font = '700 12.5px Menlo, monospace'
+    ctx.fillText('AETHER', cx, py0 + 65)
   } else if (portraitImg && portraitImg.naturalHeight > 0) {
     ctx.save()
     rrect(ctx, px0, py0, pw, ph, 6)
@@ -241,8 +220,8 @@ function drawCanvasStamp(
 
   ctx.fillStyle = pal.stampInk
   ctx.textAlign = 'center'
-  ctx.font = '700 11px Menlo, monospace'
-  ctx.fillText(isCorporate ? `AETHER · ${year}` : `AETHER · ${shortYear}`, sx + sw / 2, sy + 28)
+  ctx.font = '700 10.5px Menlo, monospace'
+  ctx.fillText(isCorporate ? 'STATE OF AI' : `AETHER · ${shortYear}`, sx + sw / 2, sy + 28)
   ctx.font = '700 16px Menlo, monospace'
   ctx.fillText(valText, sx + sw / 2, sy + sh - 17)
   ctx.restore()
@@ -263,45 +242,8 @@ function renderCard05Canvas(
   frontImgs: FrontExportImages | null,
   backImgs: BackExportImages | null
 ): void {
-  const { recap, paper, isBack, showAmount, showExactRank } = options
-  const isCharcoal = paper === 'charcoal'
-  const pal: CanvasPalette = isCharcoal
-    ? {
-        bgA: '#1C1B19',
-        bgB: '#1C1B19',
-        bgC: '#1C1B19',
-        cardBgEdge: '#1C1B19',
-        border: 'rgba(255,244,232,0.08)',
-        ink: '#F4EDE5',
-        soft: '#B9AEA3',
-        muted: '#897F75',
-        panel: '#2A2724',
-        panelBorder: 'rgba(255,244,232,0.08)',
-        accent: '#E07D5A',
-        dots: ['#2C2825', '#5A3C31', '#8A503B', '#BA694C', '#E07D5A'],
-        stampBg: '#2A2724',
-        stampInk: '#E69F83',
-        portraitBg: '#1C1B19',
-        postmark: '#E07D5A',
-      }
-    : {
-        bgA: '#FEFDF9',
-        bgB: '#F7F3EA',
-        bgC: '#EEE9DC',
-        cardBgEdge: '#F4F0E6',
-        border: 'rgba(45,38,28,0.1)',
-        ink: '#1F232A',
-        soft: '#5D5A52',
-        muted: '#8C867B',
-        panel: '#FFFFFF',
-        panelBorder: 'rgba(45,38,28,0.09)',
-        accent: '#BF5730',
-        dots: ['#EAE2D8', '#ECC4AF', '#E29E7D', '#D17752', '#BF5730'],
-        stampBg: '#FFFDFA',
-        stampInk: '#8C5B38',
-        portraitBg: '#F6EDE4',
-        postmark: '#8A6F58',
-      }
+  const { recap, isBack } = options
+  const pal = CREAM_PALETTE
 
   const grad = ctx.createLinearGradient(0, 0, W, H)
   grad.addColorStop(0, pal.bgA)
@@ -320,7 +262,7 @@ function renderCard05Canvas(
     if (!im || im.naturalHeight <= 0) return
     const w = (im.naturalWidth / im.naturalHeight) * targetH
     const sg = ctx.createRadialGradient(cx, bottomY - 4, 4, cx, bottomY - 4, w * 0.44)
-    sg.addColorStop(0, isCharcoal ? 'rgba(0,0,0,0.55)' : 'rgba(24,34,52,0.22)')
+    sg.addColorStop(0, 'rgba(24,34,52,0.22)')
     sg.addColorStop(1, 'rgba(0,0,0,0)')
     ctx.fillStyle = sg
     ctx.beginPath()
@@ -330,22 +272,19 @@ function renderCard05Canvas(
   }
 
   const ps = recap.personal.summary
-  const billing = recap.personal.billing
   const peak = recap.personal.peak_day
   const streak = recap.personal.streak
-  const rankView = formatRankDisplay(recap.personal.rank, showExactRank)
+  const rankView = formatRankDisplay(recap.personal.rank, false)
   const totalHero = fmtTokensHero(ps.total_tokens)
   const pmMid = peak ? fmtFullDateDot(peak.date) : `AETHER ${recap.year}`
   const pmBot = peak ? `PEAK ${fmtInt(peak.requests)}` : 'ANNUAL ARCHIVE'
 
   if (!isBack) {
-    const stampVal = showAmount && billing.actual_paid > 0 ? fmtUsd(billing.actual_paid) : totalHero
     drawCanvasStamp(
       ctx,
       W - 186,
       46,
-      stampVal,
-      pal,
+      totalHero,
       recap.year,
       pmMid,
       pmBot,
@@ -356,7 +295,7 @@ function renderCard05Canvas(
     ctx.textAlign = 'left'
     ctx.fillStyle = pal.muted
     ctx.font = '600 19px Menlo, monospace'
-    ctx.fillText(`NO. 05 / 06 · ${recap.year} ANNUAL KEEPSAKE POSTCARD`, 74, 86)
+    ctx.fillText(`NO. 05 / 06 · ABC × AETHER ${recap.year} 年度回顾`, 74, 86)
 
     let kx = 74
     const ky = 152
@@ -366,7 +305,7 @@ function renderCard05Canvas(
       ctx.fillText(lbl, kx, ky - 2)
       kx += ctx.measureText(lbl).width + 12
       ctx.fillStyle = pal.ink
-      ctx.font = '700 40px "Songti SC", Georgia, serif'
+      ctx.font = '700 38px "Songti SC", Georgia, serif'
       ctx.fillText(val, kx, ky)
       kx += ctx.measureText(val).width + 10
       if (sub) {
@@ -381,17 +320,9 @@ function renderCard05Canvas(
 
     drawKpi('总 Token', totalHero, null)
     if (rankView.hasUsers) {
-      drawKpi(rankView.showingExact ? '全司排名' : '全司活跃', rankView.primary, rankView.sub || null)
+      drawKpi('ABC 活跃', rankView.primary, null)
     }
-    if (showAmount && hasPersonalMonetaryAmount(billing)) {
-      drawKpi(
-        '实付',
-        fmtUsd(billing.actual_paid),
-        billing.net_saved >= 1 ? `净省 ${fmtUsd(Math.round(billing.net_saved), 0)}` : null
-      )
-    } else {
-      drawKpi('活跃', `${ps.active_days} 天`, `${fmtInt(ps.total_requests)} 次`)
-    }
+    drawKpi('年度活跃', `${ps.active_days} 天`, `${fmtInt(ps.total_requests)} 次`)
 
     ctx.strokeStyle = pal.panelBorder
     ctx.lineWidth = 2
@@ -533,7 +464,7 @@ function renderCard05Canvas(
     }
     const nightHour = fmtLatestLateNightHour(recap.personal.highlights.latest_late_night_hour)
     if (nightHour && recap.personal.highlights.late_night_companions !== null && recap.personal.highlights.late_night_companions > 0) {
-      footParts.push(`${nightHour} 全司还有 ${fmtInt(recap.personal.highlights.late_night_companions)} 盏灯与你同亮`)
+      footParts.push(`${nightHour} ABC 还有 ${fmtInt(recap.personal.highlights.late_night_companions)} 盏灯与你同亮`)
     }
     ctx.fillStyle = pal.soft
     ctx.font = '500 18px -apple-system, "PingFang SC", sans-serif'
@@ -550,7 +481,7 @@ function renderCard05Canvas(
     ctx.fillStyle = pal.muted
     ctx.font = '500 19px Menlo, monospace'
     const spanStr = fmtDateSpan(ps.first_date, ps.last_date, recap.year)
-    const metaSuffix = ` · ${spanStr} · AETHER ANNUAL ARCHIVE`
+    const metaSuffix = ` · ${spanStr} · ABC × AETHER ANNUAL ARCHIVE`
     const maxMetaWidth = W - 430 - 74
     const maxNameWidth = Math.max(120, maxMetaWidth - ctx.measureText(metaSuffix).width)
     const truncatedUser = truncateCanvasText(ctx, getUserDisplayLabel(recap.identity), maxNameWidth)
@@ -565,7 +496,7 @@ function renderCard05Canvas(
     ctx.translate(W - 224, H - 314)
     ctx.rotate(-0.04)
     rrect(ctx, -78, -22, 156, 44, 6)
-    ctx.fillStyle = isCharcoal ? '#2E2A26' : '#FFFDF7'
+    ctx.fillStyle = '#FFFDF7'
     ctx.fill()
     ctx.strokeStyle = pal.panelBorder
     ctx.lineWidth = 1.5
@@ -578,7 +509,7 @@ function renderCard05Canvas(
     ctx.fillText('明年也一起', 0, 8)
     ctx.restore()
   } else {
-    // Card 05 Back PNG Export: Executive Corporate Overview (honors showAmount privacy switch)
+    // Card 05 Back PNG Export: ABC Executive Corporate Overview
     const comp = recap.company
     const globalHero = fmtTokensHero(comp.total_tokens)
     const compSpan = fmtShortDateSpan(comp.first_date, comp.last_date) || String(recap.year)
@@ -588,8 +519,7 @@ function renderCard05Canvas(
       ctx,
       W - 186,
       46,
-      globalHero,
-      pal,
+      String(recap.year),
       recap.year,
       pmMid,
       pmBot,
@@ -600,49 +530,28 @@ function renderCard05Canvas(
     ctx.textAlign = 'left'
     ctx.fillStyle = pal.muted
     ctx.font = '600 19px Menlo, monospace'
-    ctx.fillText(`POSTCARD BACK · STATE OF AI · 全司 ${fmtInt(comp.active_users)} 人年度概览`, 74, 86)
+    ctx.fillText(`ABC · STATE OF AI · ${fmtInt(comp.active_users)} 位伙伴年度概览`, 74, 86)
 
-    const cards = showAmount
-      ? [
-          {
-            v: globalHero,
-            l: '全司总 Token',
-            s: `${fmtReqsWan(comp.total_requests)}请求 · ${compSpan}`,
-            acc: false,
-          },
-          {
-            v: fmtUsd(Math.round(comp.official_with_cache), 0),
-            l: '官网直连官方价',
-            s: `无缓存原价 ${fmtUsd(Math.round(comp.official_no_cache), 0)}`,
-            acc: false,
-          },
-          {
-            v: fmtUsd(Math.round(comp.actual_paid), 0),
-            l: compZhe ? `全司实付（${compZhe}）` : '全司实付',
-            s: `全年净省 ${fmtUsd(Math.round(comp.net_saved), 0)}`,
-            acc: true,
-          },
-        ]
-      : [
-          {
-            v: globalHero,
-            l: '全司总 Token',
-            s: `${fmtReqsWan(comp.total_requests)}请求 · ${compSpan}`,
-            acc: false,
-          },
-          {
-            v: '已隐藏',
-            l: '官网直连官方价',
-            s: '金额已按隐私设置隐藏',
-            acc: false,
-          },
-          {
-            v: '已隐藏',
-            l: '全司实付',
-            s: '金额已按隐私设置隐藏',
-            acc: true,
-          },
-        ]
+    const cards = [
+      {
+        v: globalHero,
+        l: 'ABC 总 Token',
+        s: `${fmtReqsWan(comp.total_requests)}请求 · ${compSpan}`,
+        acc: false,
+      },
+      {
+        v: fmtUsd(Math.round(comp.official_with_cache), 0),
+        l: '官网直连官方价',
+        s: `无缓存原价 ${fmtUsd(Math.round(comp.official_no_cache), 0)}`,
+        acc: false,
+      },
+      {
+        v: fmtUsd(Math.round(comp.actual_paid), 0),
+        l: compZhe ? `ABC 实付（${compZhe}）` : 'ABC 实付',
+        s: `全年净省 ${fmtUsd(Math.round(comp.net_saved), 0)}`,
+        acc: true,
+      },
+    ]
 
     cards.forEach((c, i) => {
       const bx = 74 + i * 388
@@ -673,8 +582,8 @@ function renderCard05Canvas(
 
     const displayMonths = comp.monthly_family_shares.slice(-6)
     const migTitle = displayMonths.length >= 2
-      ? `全司 ${Number(displayMonths[0].ym.slice(5, 7))} → ${Number(displayMonths[displayMonths.length - 1].ym.slice(5, 7))} 月主力份额迁徙`
-      : '全司月度主力份额迁徙'
+      ? `ABC ${Number(displayMonths[0].ym.slice(5, 7))} → ${Number(displayMonths[displayMonths.length - 1].ym.slice(5, 7))} 月主力份额迁徙`
+      : 'ABC 月度主力份额迁徙'
     ctx.fillStyle = pal.ink
     ctx.font = '600 22px -apple-system, "PingFang SC", sans-serif'
     ctx.fillText(migTitle, 106, 386)
@@ -761,7 +670,7 @@ function renderCard05Canvas(
       ctx.save()
       ctx.beginPath()
       ctx.arc(avCx, avCy, avR, 0, Math.PI * 2)
-      ctx.fillStyle = isCharcoal ? '#1C1B19' : '#F4F0E8'
+      ctx.fillStyle = '#F4F0E8'
       ctx.fill()
       ctx.clip()
       const im = backImgs?.[fam] ?? null
@@ -791,10 +700,8 @@ function renderCard05Canvas(
 
     // Bottom badge
     const bottomText = rankView.hasUsers && recap.has_data
-      ? (rankView.showingExact
-          ? `✦ ${fmtInt(recap.personal.rank.total_users)} 人中第 ${recap.personal.rank.exact_rank} 活跃`
-          : `✦ ${rankView.primary}`)
-      : `Aether ${recap.year} · State of AI`
+      ? `✦ ${rankView.primary}`
+      : `ABC × Aether ${recap.year} · State of AI`
     ctx.fillStyle = pal.soft
     ctx.font = '600 22px -apple-system, "PingFang SC", sans-serif'
     ctx.fillText(bottomText, 74, H - 86)
@@ -852,10 +759,9 @@ export async function exportKeepsakePng(options: ExportKeepsakeOptions): Promise
     dataUrl = cleanCanvas.toDataURL('image/png')
   }
 
-  const skinTag = options.paper === 'charcoal' ? 'charcoal' : 'cream'
   const filename = options.isBack
-    ? `aether-${options.recap.year}-state-of-ai-${skinTag}.png`
-    : `aether-${options.recap.year}-keepsake-${skinTag}.png`
+    ? `abc-aether-${options.recap.year}-state-of-ai.png`
+    : `abc-aether-${options.recap.year}-keepsake.png`
 
   const a = document.createElement('a')
   a.href = dataUrl

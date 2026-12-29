@@ -17,20 +17,17 @@
         v-if="!forceBackOnly"
         class="flip-face flip-front"
       >
-        <article
-          class="postcard pc-keepsake"
-          :class="paperClass"
-        >
+        <article class="postcard pc-keepsake paper-cream">
           <PostcardStamp
-            :value="stampValFront"
+            :value="totalHero"
             :year="recap.year"
             variant="portrait"
             :portrait-src="cycles.primaryIdle"
-            :paper-fill="stampColors.paperFill"
-            :border-ink="stampColors.borderInk"
-            :portrait-bg="stampColors.portraitBg"
-            :postmark-ink="stampColors.postmarkInk"
-            postmark-top="AETHER"
+            paper-fill="#FFFDFA"
+            border-ink="#8C5B38"
+            portrait-bg="#F6EDE4"
+            postmark-ink="#8A6F58"
+            postmark-top="ABC · AETHER"
             :postmark-mid="postmarkMid"
             :postmark-bot="postmarkBot"
           />
@@ -51,31 +48,13 @@
               <template v-if="rankView.hasUsers">
                 <span class="ks-kpi-sep" />
                 <div class="ks-kpi">
-                  <span class="k-lbl">{{ rankView.showingExact ? '全司排名' : '全司活跃' }}</span>
+                  <span class="k-lbl">ABC 活跃</span>
                   <span class="k-val num">{{ rankView.primary }}</span>
-                  <span
-                    v-if="rankView.sub"
-                    class="k-sub"
-                  >{{ rankView.sub }}</span>
                 </div>
               </template>
 
               <span class="ks-kpi-sep" />
-              <div
-                v-if="showAmount && hasPersonalAmount"
-                class="ks-kpi"
-              >
-                <span class="k-lbl">实付</span>
-                <span class="k-val num">{{ fmtUsd(billing.actual_paid) }}</span>
-                <span
-                  v-if="billing.net_saved >= 1"
-                  class="k-sub"
-                >净省 {{ fmtUsd(Math.round(billing.net_saved), 0) }}</span>
-              </div>
-              <div
-                v-else
-                class="ks-kpi"
-              >
+              <div class="ks-kpi">
                 <span class="k-lbl">年度活跃</span>
                 <span class="k-val num">{{ ps.active_days }} 天</span>
                 <span class="k-sub">{{ fmtInt(ps.total_requests) }} 次对话</span>
@@ -89,8 +68,10 @@
               @mouseleave="hoveredCell = null"
             >
               <div
-                v-if="!preview && hoveredCell"
+                v-if="hoveredCell"
+                ref="tipRef"
                 class="hm-paper-tip"
+                :class="{ 'is-below': tooltipBelow }"
                 :style="{ left: `${tooltipPos.left}px`, top: `${tooltipPos.top}px` }"
               >
                 <template v-if="hoveredCell.requests > 0">
@@ -192,7 +173,7 @@
                         :cy="heatmap.startY + cell.row * heatmap.pitch"
                         :r="heatmap.radius + 2"
                         fill="none"
-                        :stroke="isCharcoal ? '#E07D5A' : '#BF5730'"
+                        stroke="#BF5730"
                         stroke-width="1.25"
                         stroke-dasharray="2.5 1.8"
                         pointer-events="none"
@@ -255,7 +236,7 @@
                 「把繁复交给算力，把思考留给热爱。」
               </div>
               <div class="ks-meta">
-                {{ userLabel }} · {{ dateSpan }} · AETHER ANNUAL ARCHIVE
+                {{ userLabel }} · {{ dateSpan }} · ABC × AETHER ANNUAL ARCHIVE
               </div>
             </div>
           </div>
@@ -266,7 +247,6 @@
             :override-note="sharedNoteOverride"
             alt="DeepSeek 伙伴"
             :height-px="108"
-            :interactive="!preview"
             :wrap-style="{ right: '122px', bottom: '20px' }"
             :note-style="{ top: '-24px', left: '26px', '--rot': '-2.5deg', transform: 'rotate(-2.5deg)', '--tape-color': 'rgba(224, 125, 90, 0.45)' }"
             @cycle="handleFigurineCycle"
@@ -276,40 +256,33 @@
             :alt="`${primaryName} 伙伴`"
             :height-px="114"
             :show-note="false"
-            :interactive="!preview"
             :wrap-style="{ right: '30px', bottom: '20px' }"
             @cycle="handleFigurineCycle"
           />
         </article>
       </div>
 
-      <!-- BACK FACE: Company State of AI (5-10% Restrained Executive Style) -->
-      <div
-        v-if="!forceFrontOnly"
-        class="flip-face flip-back"
-      >
-        <article
-          class="postcard pc-keepsake"
-          :class="paperClass"
-        >
+      <!-- BACK FACE: ABC State of AI (5-10% Restrained Executive Style) -->
+      <div class="flip-face flip-back">
+        <article class="postcard pc-keepsake paper-cream">
           <PostcardStamp
-            :value="globalHero"
+            :value="String(recap.year)"
             :year="recap.year"
             variant="corporate"
-            :paper-fill="stampColors.paperFill"
-            :border-ink="stampColors.borderInk"
-            :portrait-bg="stampColors.portraitBg"
-            :postmark-ink="stampColors.postmarkInk"
-            postmark-top="AETHER"
+            paper-fill="#FFFDFA"
+            border-ink="#8C5B38"
+            portrait-bg="#F6EDE4"
+            postmark-ink="#8A6F58"
+            postmark-top="ABC · AETHER"
             :postmark-mid="postmarkMid"
             :postmark-bot="postmarkBot"
           />
 
           <div class="pc-inner">
             <div class="pc-eyebrow">
-              <span>POSTCARD BACK · STATE OF AI</span>
+              <span>ABC · STATE OF AI</span>
               <span>·</span>
-              <span>全司 {{ fmtInt(company.active_users) }} 人年度概览</span>
+              <span>{{ fmtInt(company.active_users) }} 位伙伴年度概览</span>
             </div>
 
             <div class="back-score-row">
@@ -318,7 +291,7 @@
                   {{ globalHero }}
                 </div>
                 <div class="bk-lbl">
-                  全司总 Token
+                  ABC 总 Token
                 </div>
                 <div class="bk-sub">
                   {{ fmtReqsWan(company.total_requests) }}请求 · {{ companySpan }}
@@ -327,25 +300,25 @@
 
               <div class="back-kpi-box">
                 <div class="bk-val num">
-                  {{ showAmount ? fmtUsd(Math.round(company.official_with_cache), 0) : '已隐藏' }}
+                  {{ fmtUsd(Math.round(company.official_with_cache), 0) }}
                 </div>
                 <div class="bk-lbl">
                   官网直连官方价
                 </div>
                 <div class="bk-sub">
-                  {{ showAmount ? `无缓存原价 ${fmtUsd(Math.round(company.official_no_cache), 0)}` : '金额已按隐私设置隐藏' }}
+                  无缓存原价 {{ fmtUsd(Math.round(company.official_no_cache), 0) }}
                 </div>
               </div>
 
               <div class="back-kpi-box">
                 <div class="bk-val accent num">
-                  {{ showAmount ? fmtUsd(Math.round(company.actual_paid), 0) : '已隐藏' }}
+                  {{ fmtUsd(Math.round(company.actual_paid), 0) }}
                 </div>
                 <div class="bk-lbl">
-                  全司实付{{ showAmount && companyZhe ? `（${companyZhe}）` : '' }}
+                  ABC 实付{{ companyZhe ? `（${companyZhe}）` : '' }}
                 </div>
                 <div class="bk-sub">
-                  {{ showAmount ? `全年净省 ${fmtUsd(Math.round(company.net_saved), 0)}` : '金额已按隐私设置隐藏' }}
+                  全年净省 {{ fmtUsd(Math.round(company.net_saved), 0) }}
                 </div>
               </div>
             </div>
@@ -425,12 +398,7 @@
                   v-if="recap.has_data && rankView.hasUsers"
                   class="pos-badge"
                 >
-                  <template v-if="rankView.showingExact">
-                    ✦ {{ fmtInt(recap.personal.rank.total_users) }} 人中第 <strong>{{ recap.personal.rank.exact_rank }}</strong> 活跃
-                  </template>
-                  <template v-else>
-                    ✦ {{ rankView.primary }}
-                  </template>
+                  ✦ {{ rankView.primary }}
                 </span>
               </div>
 
@@ -458,7 +426,7 @@
                         :title="prov.provider_name"
                       >{{ prov.provider_name }}</span>
                       <span class="prov-meta">
-                        {{ fmtInt(prov.requests) }} 次{{ showAmount ? ` · ${fmtUsd(prov.actual_cost, 0)}` : '' }}
+                        {{ fmtInt(prov.requests) }} 次 · {{ fmtUsd(prov.actual_cost, 0) }}
                       </span>
                     </div>
                   </div>
@@ -473,10 +441,9 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import type { AnnualRecapResponse, RecapCompanyMonthlyShare, RecapFamily } from '@/api/recap'
 import { FAMILY_IDLE_AVATARS, type FigurinePose, type RecapFigurineCycles } from '../recapAssets'
-import type { PaperSkin } from '../recapExport'
 import {
   buildHeatmapCalendar,
   fmtDateSpan,
@@ -495,7 +462,6 @@ import {
   formatRankDisplay,
   getCompanionDisplayName,
   getUserDisplayLabel,
-  hasPersonalMonetaryAmount,
   type HeatmapCell,
 } from '../recapModel'
 import PostcardStamp from './PostcardStamp.vue'
@@ -504,25 +470,17 @@ import CornerFigurine from './CornerFigurine.vue'
 const props = withDefaults(defineProps<{
   recap: AnnualRecapResponse
   cycles: RecapFigurineCycles
-  paper: PaperSkin
   flipped?: boolean
-  showAmount?: boolean
-  showExactRank?: boolean
-  forceFrontOnly?: boolean
   forceBackOnly?: boolean
-  preview?: boolean
 }>(), {
   flipped: false,
-  showAmount: true,
-  showExactRank: true,
-  forceFrontOnly: false,
   forceBackOnly: false,
-  preview: false,
 })
 
 const flipInnerRef = ref<HTMLElement | null>(null)
 const hmPanelRef = ref<HTMLElement | null>(null)
 const svgWrapRef = ref<HTMLElement | null>(null)
+const tipRef = ref<HTMLElement | null>(null)
 
 // Transient 3D flip state: strictly flat 2D at rest for Retina sharpness!
 const is3d = ref(false)
@@ -531,7 +489,6 @@ const renderedFlipped = ref(props.forceBackOnly ? true : props.flipped)
 let flipEndTimer: ReturnType<typeof setTimeout> | null = null
 
 const effectiveFlipped = computed(() => {
-  if (props.forceFrontOnly) return false
   if (props.forceBackOnly) return true
   return renderedFlipped.value
 })
@@ -552,8 +509,8 @@ function handleFlipTransitionEnd(ev: TransitionEvent) {
 }
 
 watch(() => props.flipped, (next) => {
-  if (props.forceFrontOnly || props.forceBackOnly || props.preview) {
-    renderedFlipped.value = props.forceBackOnly ? true : false
+  if (props.forceBackOnly) {
+    renderedFlipped.value = true
     finishFlip()
     return
   }
@@ -575,23 +532,10 @@ onBeforeUnmount(() => {
   if (flipEndTimer) clearTimeout(flipEndTimer)
 })
 
-// Paper skin & SVG palette
-const isCharcoal = computed(() => props.paper === 'charcoal')
-const paperClass = computed(() => (isCharcoal.value ? 'paper-charcoal' : 'paper-cream'))
-
-const stampColors = computed(() =>
-  isCharcoal.value
-    ? { paperFill: '#2A2724', borderInk: '#E69F83', portraitBg: '#1C1B19', postmarkInk: '#E07D5A' }
-    : { paperFill: '#FFFDFA', borderInk: '#8C5B38', portraitBg: '#F6EDE4', postmarkInk: '#8A6F58' }
-)
-
-const dotPalette = computed(() =>
-  isCharcoal.value
-    ? ['#2C2825', '#5A3C31', '#8A503B', '#BA694C', '#E07D5A']
-    : ['#EAE2D8', '#ECC4AF', '#E29E7D', '#D17752', '#BF5730']
-)
-const svgLabelColor = computed(() => (isCharcoal.value ? '#A99F95' : '#6F6A61'))
-const svgDowColor = computed(() => (isCharcoal.value ? '#7E756C' : '#969085'))
+// Warm Cream Paper Palette (locked per Plan B)
+const dotPalette = ['#EAE2D8', '#ECC4AF', '#E29E7D', '#D17752', '#BF5730'] as const
+const svgLabelColor = '#6F6A61'
+const svgDowColor = '#969085'
 const dowLabels = [
   { label: '一', row: 0 },
   { label: '三', row: 2 },
@@ -599,10 +543,8 @@ const dowLabels = [
   { label: '日', row: 6 },
 ]
 
-// Personal front metrics
+// Personal front metrics (privacy-friendly default: no exact rank, no personal dollar amount)
 const ps = computed(() => props.recap.personal.summary)
-const billing = computed(() => props.recap.personal.billing)
-const hasPersonalAmount = computed(() => hasPersonalMonetaryAmount(billing.value))
 const peak = computed(() => props.recap.personal.peak_day)
 const streak = computed(() => props.recap.personal.streak)
 const userLabel = computed(() => getUserDisplayLabel(props.recap.identity))
@@ -610,13 +552,8 @@ const primaryName = computed(() => getCompanionDisplayName(props.cycles.primaryK
 const totalHero = computed(() => fmtTokensHero(ps.value.total_tokens))
 const dateSpan = computed(() => fmtDateSpan(ps.value.first_date, ps.value.last_date, props.recap.year))
 const streakSpan = computed(() => fmtShortDateSpan(streak.value.start_date, streak.value.end_date))
-const rankView = computed(() => formatRankDisplay(props.recap.personal.rank, props.showExactRank))
+const rankView = computed(() => formatRankDisplay(props.recap.personal.rank, false))
 
-const stampValFront = computed(() =>
-  props.showAmount && billing.value.actual_paid > 0
-    ? fmtUsd(billing.value.actual_paid)
-    : totalHero.value
-)
 const postmarkMid = computed(() => (peak.value ? fmtFullDateDot(peak.value.date) : `AETHER ${props.recap.year}`))
 const postmarkBot = computed(() => (peak.value ? `PEAK ${fmtInt(peak.value.requests)}` : 'ANNUAL ARCHIVE'))
 
@@ -624,7 +561,7 @@ const nightCompanionText = computed(() => {
   const companions = props.recap.personal.highlights.late_night_companions
   const hourStr = fmtLatestLateNightHour(props.recap.personal.highlights.latest_late_night_hour)
   if (!hourStr || companions === null || companions <= 0) return ''
-  return `${hourStr} 全司还有 ${fmtInt(companions)} 盏灯与你同亮`
+  return `${hourStr} ABC 还有 ${fmtInt(companions)} 盏灯与你同亮`
 })
 
 const heatmap = computed(() =>
@@ -638,23 +575,53 @@ const heatmap = computed(() =>
 
 const activeHeatmapCells = computed(() => heatmap.value.cells.filter(cell => !cell.isPadding))
 
-// Heatmap hover tooltip
+// Heatmap hover tooltip: automatically flips below dot on top two rows (Mon/Tue)
+// and clamps center X against actual rendered tooltip width so left/right edges never clip.
 const hoveredCell = ref<HeatmapCell | null>(null)
+const tooltipBelow = ref(false)
 const tooltipPos = ref({ left: 0, top: 0 })
 
+function clampTooltipCenterX(rawLeft: number, panelWidth: number, tipWidth: number, pad = 10): number {
+  const half = tipWidth > 0 ? Math.ceil(tipWidth / 2) + pad : 160
+  if (half * 2 >= panelWidth) {
+    return Math.round(panelWidth / 2)
+  }
+  return Math.max(half, Math.min(panelWidth - half, rawLeft))
+}
+
 function handleDotHover(cell: HeatmapCell) {
-  if (props.preview || cell.isPadding) return
+  if (cell.isPadding) return
   hoveredCell.value = cell
+  const isTopRows = cell.row <= 1
+  tooltipBelow.value = isTopRows
+
   const panel = hmPanelRef.value
   const wrap = svgWrapRef.value
   if (!panel || !wrap) return
   const cx = heatmap.value.startX + cell.col * heatmap.value.pitch
   const cy = heatmap.value.startY + cell.row * heatmap.value.pitch
   const rawLeft = wrap.offsetLeft + cx
+  const panelWidth = panel.offsetWidth || 656
+  const top = isTopRows
+    ? wrap.offsetTop + cy + heatmap.value.radius + 8
+    : wrap.offsetTop + cy - heatmap.value.radius - 6
+
   tooltipPos.value = {
-    left: Math.max(120, Math.min(panel.offsetWidth - 120, rawLeft)),
-    top: wrap.offsetTop + cy - 10,
+    left: clampTooltipCenterX(rawLeft, panelWidth, tipRef.value?.offsetWidth ?? 0),
+    top,
   }
+
+  void nextTick(() => {
+    if (hoveredCell.value?.iso !== cell.iso) return
+    const measuredTipWidth = tipRef.value?.offsetWidth ?? 0
+    const measuredPanelWidth = hmPanelRef.value?.offsetWidth || panelWidth
+    if (measuredTipWidth > 0) {
+      tooltipPos.value = {
+        left: clampTooltipCenterX(rawLeft, measuredPanelWidth, measuredTipWidth),
+        top,
+      }
+    }
+  })
 }
 
 // Shared washi note between side-by-side figurines without mutating poses arrays
@@ -667,9 +634,10 @@ function handleFigurineCycle(pose: FigurinePose) {
 watch(() => props.recap, () => {
   sharedNoteOverride.value = null
   hoveredCell.value = null
+  tooltipBelow.value = false
 })
 
-// Company back metrics
+// ABC back metrics
 const company = computed(() => props.recap.company)
 const globalHero = computed(() => fmtTokensHero(company.value.total_tokens))
 const companySpan = computed(() =>
@@ -681,9 +649,9 @@ const displayedMonthlyShares = computed(() => company.value.monthly_family_share
 const companyMigrationTitle = computed(() => {
   const rows = displayedMonthlyShares.value
   if (rows.length >= 2) {
-    return `全司 ${Number(rows[0].ym.slice(5, 7))} → ${Number(rows[rows.length - 1].ym.slice(5, 7))} 月主力份额迁徙`
+    return `ABC ${Number(rows[0].ym.slice(5, 7))} → ${Number(rows[rows.length - 1].ym.slice(5, 7))} 月主力份额迁徙`
   }
-  return '全司月度主力份额迁徙'
+  return 'ABC 月度主力份额迁徙'
 })
 
 function leadShareTag(row: RecapCompanyMonthlyShare): string {

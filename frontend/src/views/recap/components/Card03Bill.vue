@@ -138,7 +138,7 @@
 
     <!-- Card-Internal Popover for Remaining Models -->
     <div
-      v-if="!preview && popoverOpen && modelBill.others.length > 0"
+      v-if="popoverOpen && modelBill.others.length > 0"
       class="others-popover-backdrop"
       @click.self="popoverOpen = false"
     >
@@ -187,7 +187,6 @@
       :poses="cycles.c3Ds"
       alt="DeepSeek 伙伴"
       :height-px="110"
-      :interactive="!preview"
       :wrap-style="{ right: '34px', bottom: '20px' }"
       :note-style="{ top: '-25px', right: '2px', '--rot': '-2.5deg', transform: 'rotate(-2.5deg)', '--tape-color': 'rgba(88, 152, 118, 0.45)' }"
     />
@@ -211,13 +210,10 @@ import {
 import PostcardStamp from './PostcardStamp.vue'
 import CornerFigurine from './CornerFigurine.vue'
 
-const props = withDefaults(defineProps<{
+const props = defineProps<{
   recap: AnnualRecapResponse
   cycles: RecapFigurineCycles
-  preview?: boolean
-}>(), {
-  preview: false,
-})
+}>()
 
 const popoverOpen = ref(false)
 
@@ -243,7 +239,6 @@ watch(() => props.recap, () => {
 })
 
 function openPopover() {
-  if (props.preview) return
   popoverOpen.value = true
 }
 
@@ -254,14 +249,10 @@ function handleKeydown(e: KeyboardEvent) {
 }
 
 onMounted(() => {
-  if (!props.preview) {
-    window.addEventListener('keydown', handleKeydown)
-  }
+  window.addEventListener('keydown', handleKeydown)
 })
 
 onBeforeUnmount(() => {
-  if (!props.preview) {
-    window.removeEventListener('keydown', handleKeydown)
-  }
+  window.removeEventListener('keydown', handleKeydown)
 })
 </script>

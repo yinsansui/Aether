@@ -3,8 +3,6 @@
     class="recap-page"
     data-i18n-skip
     :data-theme="activeTheme"
-    :data-view="viewMode"
-    :data-paper="paper"
   >
     <!-- Top Glass Pill Bar -->
     <header class="top-bar-wrap">
@@ -22,48 +20,23 @@
           </RouterLink>
           <span class="brand-mark">
             <span class="brand-dot" />
-            Aether · {{ recapYear }} 年度回顾
+            ABC · Aether {{ recapYear }} 年度回顾
           </span>
-        </div>
-
-        <div
-          v-if="recap && recap.has_data"
-          class="view-controls"
-        >
-          <span class="card-counter">{{ currentCardMeta.num }} / 06</span>
-          <div
-            class="segmented"
-            role="tablist"
-          >
-            <button
-              class="seg-btn"
-              :class="{ active: viewMode === 'single' }"
-              type="button"
-              @click="setViewMode('single')"
-            >
-              单张细读
-            </button>
-            <button
-              class="seg-btn"
-              :class="{ active: viewMode === 'grid' }"
-              type="button"
-              @click="setViewMode('grid')"
-            >
-              6 卡平铺墙
-            </button>
-          </div>
         </div>
       </nav>
     </header>
 
-    <main class="app-main">
+    <main
+      class="app-main"
+      @wheel="handleStageWheel"
+    >
       <!-- Loading State -->
       <section
         v-if="loading"
         class="recap-state-card"
       >
         <div class="pc-eyebrow justify-center">
-          <span>AETHER {{ recapYear }}</span>
+          <span>ABC · AETHER {{ recapYear }}</span>
           <span>·</span>
           <span>PREPARING POSTCARDS</span>
         </div>
@@ -81,7 +54,7 @@
         class="recap-state-card"
       >
         <div class="pc-eyebrow justify-center">
-          <span>AETHER {{ recapYear }}</span>
+          <span>ABC · AETHER {{ recapYear }}</span>
           <span>·</span>
           <span>UNAVAILABLE</span>
         </div>
@@ -109,10 +82,12 @@
         </div>
       </section>
 
-      <!-- Empty User State (has_data === false): Gentle Departure Postcard + Company & Gratitude -->
+      <!-- Empty User State (has_data === false): Gentle Departure Postcard + ABC Overview & Gratitude -->
       <section
         v-else-if="recap && !recap.has_data"
         class="single-stage"
+        :class="{ 'is-spacious': canvasLayout.isSpacious }"
+        :style="stageStyle"
       >
         <div
           v-if="emptySlide === 'company'"
@@ -120,53 +95,53 @@
           :style="{ maxWidth: `${topbarMaxWidth}px` }"
         >
           <div class="ctrl-group">
-            <div
-              class="paper-toggle"
-              role="group"
-              aria-label="纸张皮肤"
-            >
-              <button
-                class="paper-btn"
-                :class="{ active: paper === 'cream' }"
-                type="button"
-                @click="paper = 'cream'"
-              >
-                ☀ 温暖米白纸
-              </button>
-              <button
-                class="paper-btn"
-                :class="{ active: paper === 'charcoal' }"
-                type="button"
-                @click="paper = 'charcoal'"
-              >
-                🌙 静谧炭黑纸
-              </button>
-            </div>
-
-            <label
-              v-if="showAmountToggle"
-              class="privacy-chip"
-            >
-              <input
-                v-model="showAmount"
-                type="checkbox"
-              >
-              <span>显示金额</span>
-            </label>
-          </div>
-          <div class="ctrl-group">
             <button
               class="ctrl-action"
               type="button"
               :disabled="exportingPng"
               @click="handleExportPng(true)"
             >
-              {{ exportingPng ? '正在生成 PNG...' : '⬇ 导出全司概览 PNG' }}
+              <svg
+                class="ctrl-action-icon"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.8"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M12 4v12" />
+                <path d="m7 11 5 5 5-5" />
+                <path d="M5 20h14" />
+              </svg>
+              <span>{{ exportingPng ? '正在生成 PNG...' : '导出高清明信片 PNG' }}</span>
             </button>
           </div>
         </div>
 
         <div class="stage-row">
+          <button
+            class="nav-arrow"
+            type="button"
+            aria-label="上一张明信片"
+            :disabled="emptySlideIndex === 0"
+            @click="stepEmptySlide(-1)"
+          >
+            <svg
+              width="18"
+              height="18"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <polyline points="15 18 9 12 15 6" />
+            </svg>
+          </button>
+
           <div
             class="card-viewport"
             :style="viewportStyle"
@@ -175,132 +150,92 @@
               class="card-scale-box"
               :style="scaleBoxStyle"
             >
-              <div class="card-tilt-wrap">
+              <div
+                class="card-tilt-wrap"
+                :class="{ entering: isEntering }"
+              >
                 <EmptyJourneyCard
                   v-if="emptySlide === 'welcome'"
                   :recap="recap"
-                  @view-company="emptySlide = 'company'"
-                  @view-gratitude="emptySlide = 'gratitude'"
+                  @view-company="goToEmptySlide('company')"
+                  @view-gratitude="goToEmptySlide('gratitude')"
                 />
                 <Card05Keepsake
                   v-else-if="emptySlide === 'company' && figurineCycles"
                   :recap="recap"
                   :cycles="figurineCycles"
-                  :paper="paper"
-                  :show-amount="showAmount"
                   :force-back-only="true"
                 />
                 <Card06Gratitude
                   v-else
                   :recap="recap"
-                  @replay="emptySlide = 'welcome'"
+                  @replay="goToEmptySlide('welcome')"
                 />
               </div>
             </div>
           </div>
+
+          <button
+            class="nav-arrow"
+            type="button"
+            aria-label="下一张明信片"
+            :disabled="emptySlideIndex === EMPTY_SLIDES.length - 1"
+            @click="stepEmptySlide(1)"
+          >
+            <svg
+              width="18"
+              height="18"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <polyline points="9 18 15 12 9 6" />
+            </svg>
+          </button>
         </div>
 
-        <div
-          class="pager-dock"
-          role="tablist"
-          aria-label="启程明信片导航"
-        >
-          <button
-            class="pager-tab"
-            :class="{ active: emptySlide === 'welcome' }"
-            type="button"
-            @click="emptySlide = 'welcome'"
-          >
-            <span class="pt-num">01</span>
-            <span class="pt-lbl">启程</span>
-          </button>
-          <button
-            class="pager-tab"
-            :class="{ active: emptySlide === 'company' }"
-            type="button"
-            @click="emptySlide = 'company'"
-          >
-            <span class="pt-num">02</span>
-            <span class="pt-lbl">全司概览</span>
-          </button>
-          <button
-            class="pager-tab"
-            :class="{ active: emptySlide === 'gratitude' }"
-            type="button"
-            @click="emptySlide = 'gratitude'"
-          >
-            <span class="pt-num">03</span>
-            <span class="pt-lbl">致谢</span>
-          </button>
+        <div class="kb-hint">
+          滚轮 / ← → 翻页
         </div>
       </section>
 
       <!-- Full 6-Postcard Single Stage -->
       <section
-        v-else-if="recap && figurineCycles && viewMode === 'single'"
+        v-else-if="recap && figurineCycles"
         class="single-stage"
+        :class="{ 'is-spacious': canvasLayout.isSpacious }"
+        :style="stageStyle"
       >
-        <!-- Card 05 External Control Strip -->
+        <!-- Card 05 External Control Strip (2 clean symmetrical actions) -->
         <div
           v-if="activeIndex === 4"
           class="card05-topbar"
           :style="{ maxWidth: `${topbarMaxWidth}px` }"
-          aria-label="纪念明信片纸张、隐私与导出控制"
+          aria-label="纪念明信片翻转与导出控制"
         >
           <div class="ctrl-group">
-            <div
-              class="paper-toggle"
-              role="group"
-              aria-label="纸张皮肤"
-            >
-              <button
-                class="paper-btn"
-                :class="{ active: paper === 'cream' }"
-                type="button"
-                @click="paper = 'cream'"
-              >
-                ☀ 温暖米白纸
-              </button>
-              <button
-                class="paper-btn"
-                :class="{ active: paper === 'charcoal' }"
-                type="button"
-                @click="paper = 'charcoal'"
-              >
-                🌙 静谧炭黑纸
-              </button>
-            </div>
-
-            <label
-              v-if="showAmountToggle"
-              class="privacy-chip"
-            >
-              <input
-                v-model="showAmount"
-                type="checkbox"
-              >
-              <span>显示金额</span>
-            </label>
-
-            <label
-              v-if="canToggleExactRank"
-              class="privacy-chip"
-            >
-              <input
-                v-model="showExactRank"
-                type="checkbox"
-              >
-              <span>显示精确名次</span>
-            </label>
-          </div>
-
-          <div class="ctrl-group">
             <button
-              class="ctrl-action primary"
+              class="ctrl-action"
               type="button"
               @click="card5Flipped = !card5Flipped"
             >
-              {{ card5Flipped ? '🔄 翻回个人纪念版' : `🔄 翻转看全司 ${fmtInt(recap.company.active_users)} 人` }}
+              <svg
+                class="ctrl-action-icon"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.8"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M7 10h13l-3.5-3.5" />
+                <path d="M17 14H4l3.5 3.5" />
+              </svg>
+              <span>{{ card5Flipped ? '返回个人纪念卡' : '查看 ABC 年度总览' }}</span>
             </button>
             <button
               class="ctrl-action"
@@ -308,14 +243,21 @@
               :disabled="exportingPng"
               @click="handleExportPng(card5Flipped)"
             >
-              {{ exportingPng ? '正在导出...' : '⬇ 导出高清明信片 PNG' }}
-            </button>
-            <button
-              class="ctrl-action"
-              type="button"
-              @click="handleCopyCaption"
-            >
-              📋 复制配文
+              <svg
+                class="ctrl-action-icon"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.8"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M12 4v12" />
+                <path d="m7 11 5 5 5-5" />
+                <path d="M5 20h14" />
+              </svg>
+              <span>{{ exportingPng ? '正在导出...' : '导出高清明信片 PNG' }}</span>
             </button>
           </div>
         </div>
@@ -383,10 +325,7 @@
                   v-else-if="activeIndex === 4"
                   :recap="recap"
                   :cycles="figurineCycles"
-                  :paper="paper"
                   :flipped="card5Flipped"
-                  :show-amount="showAmount"
-                  :show-exact-rank="showExactRank"
                 />
                 <Card06Gratitude
                   v-else
@@ -406,7 +345,7 @@
             class="nav-arrow"
             type="button"
             aria-label="下一张明信片"
-            :disabled="activeIndex === CARD_META.length - 1"
+            :disabled="activeIndex === TOTAL_CARDS - 1"
             @click="goToCard(activeIndex + 1)"
           >
             <svg
@@ -424,104 +363,8 @@
           </button>
         </div>
 
-        <!-- Bottom Pagination Dock -->
-        <div
-          class="pager-dock"
-          role="tablist"
-          aria-label="明信片页码"
-        >
-          <button
-            v-for="meta in CARD_META"
-            :key="meta.id"
-            class="pager-tab"
-            :class="{ active: meta.id === activeIndex }"
-            type="button"
-            @click="goToCard(meta.id)"
-          >
-            <span class="pt-num">{{ meta.num }}</span>
-            <span class="pt-lbl">{{ meta.label }}</span>
-          </button>
-        </div>
-
         <div class="kb-hint">
-          支持键盘 ← / → 翻页 · 点击角落小伙伴可轻跳切换便签
-        </div>
-      </section>
-
-      <!-- 6-Card Symmetrical 3x2 Gallery Wall Mode -->
-      <section
-        v-else-if="recap && figurineCycles && viewMode === 'grid'"
-        class="grid-wall-wrap"
-      >
-        <div class="wall-header">
-          <h2 class="wall-title">
-            Aether {{ recap.year }} · 全套 6 张立体明信片
-          </h2>
-          <span class="wall-sub">点击任意明信片，进入单张立体细读与互动</span>
-        </div>
-
-        <div
-          ref="gridWallRef"
-          class="grid-wall"
-        >
-          <div
-            v-for="meta in CARD_META"
-            :key="meta.id"
-            class="wall-tile"
-            title="点击进入立体细读"
-            @click="openFromWall(meta.id)"
-          >
-            <div class="wall-card-slot">
-              <div
-                class="wall-scale-inner"
-                :style="{ transform: `scale(${wallScale.toFixed(4)})` }"
-              >
-                <Card01Cover
-                  v-if="meta.id === 0"
-                  :recap="recap"
-                  :cycles="figurineCycles"
-                  :preview="true"
-                />
-                <Card02Seasons
-                  v-else-if="meta.id === 1"
-                  :recap="recap"
-                  :cycles="figurineCycles"
-                  :preview="true"
-                />
-                <Card03Bill
-                  v-else-if="meta.id === 2"
-                  :recap="recap"
-                  :cycles="figurineCycles"
-                  :preview="true"
-                />
-                <Card04Bookshelf
-                  v-else-if="meta.id === 3"
-                  :recap="recap"
-                  :cycles="figurineCycles"
-                  :preview="true"
-                />
-                <Card05Keepsake
-                  v-else-if="meta.id === 4"
-                  :recap="recap"
-                  :cycles="figurineCycles"
-                  :paper="paper"
-                  :force-front-only="true"
-                  :show-amount="showAmount"
-                  :show-exact-rank="showExactRank"
-                  :preview="true"
-                />
-                <Card06Gratitude
-                  v-else
-                  :recap="recap"
-                  :preview="true"
-                />
-              </div>
-            </div>
-            <div class="wall-caption">
-              <span>{{ meta.fullTitle(recap.company.active_users) }}</span>
-              <span class="wc-num">{{ meta.num }} / 06</span>
-            </div>
-          </div>
+          滚轮 / ← → 翻页 · 点击角落小伙伴可轻跳切换便签
         </div>
       </section>
     </main>
@@ -550,8 +393,16 @@ import {
 } from '@/api/recap'
 import { useAuthStore } from '@/stores/auth'
 import { buildRecapFigurineCycles } from './recapAssets'
-import { exportKeepsakePng, type PaperSkin } from './recapExport'
-import { buildShareCaption, fmtInt, hasAnyMonetaryAmount, parseRecapYear } from './recapModel'
+import { exportKeepsakePng } from './recapExport'
+import {
+  canScrollableElementConsumeWheel,
+  computePostcardCanvasLayout,
+  createWheelPagerGuard,
+  hasOpenRecapDialog,
+  normalizeWheelDelta,
+  parseRecapYear,
+  type PostcardCanvasLayout,
+} from './recapModel'
 import Card01Cover from './components/Card01Cover.vue'
 import Card02Seasons from './components/Card02Seasons.vue'
 import Card03Bill from './components/Card03Bill.vue'
@@ -561,19 +412,16 @@ import Card06Gratitude from './components/Card06Gratitude.vue'
 import EmptyJourneyCard from './components/EmptyJourneyCard.vue'
 import './recap.css'
 
-const CARD_META = [
-  { id: 0, num: '01', label: '封面', fullTitle: () => 'Card 01 · 封面明信片（珍珠晨白）' },
-  { id: 1, num: '02', label: '四季', fullTitle: () => 'Card 02 · 模型四季卡（奶油杏）' },
-  { id: 2, num: '03', label: '账单', fullTitle: () => 'Card 03 · 透明分模型账单（鼠尾草绿）' },
-  { id: 3, num: '04', label: '书架', fullTitle: () => 'Card 04 · 名著书架产出刻度（柔雾薰衣草）' },
-  {
-    id: 4,
-    num: '05',
-    label: '终章',
-    fullTitle: (users: number) => `Card 05 · 终章热力图 & 全司 ${fmtInt(users)} 人`,
-  },
-  { id: 5, num: '06', label: '致谢', fullTitle: () => 'Card 06 · 感谢这一年，辛苦了' },
-] as const
+const TOTAL_CARDS = 6
+const EMPTY_SLIDES = ['welcome', 'company', 'gratitude'] as const
+type EmptySlideKey = (typeof EMPTY_SLIDES)[number]
+
+const wheelPagerGuard = createWheelPagerGuard({
+  cooldownMs: 450,
+  silenceUnlockMs: 200,
+  threshold: 24,
+  gestureWindowMs: 160,
+})
 
 const route = useRoute()
 const authStore = useAuthStore()
@@ -587,22 +435,13 @@ const loading = ref(true)
 const errorMessage = ref<string | null>(null)
 const recap = ref<AnnualRecapResponse | null>(null)
 
-const viewMode = ref<'single' | 'grid'>('single')
 const activeIndex = ref(0)
-const paper = ref<PaperSkin>('charcoal')
 const card5Flipped = ref(false)
-const showAmount = ref(true)
-const showExactRank = ref(true)
 const exportingPng = ref(false)
-const emptySlide = ref<'welcome' | 'company' | 'gratitude'>('welcome')
+const emptySlide = ref<EmptySlideKey>('welcome')
 
-const currentCardMeta = computed(() => CARD_META[activeIndex.value] ?? CARD_META[0])
+const emptySlideIndex = computed(() => EMPTY_SLIDES.indexOf(emptySlide.value))
 const figurineCycles = computed(() => (recap.value ? buildRecapFigurineCycles(recap.value) : null))
-const canToggleExactRank = computed(() => {
-  const rank = recap.value?.personal.rank
-  return Boolean(rank && rank.exact_rank !== null && rank.exact_rank > 0)
-})
-const showAmountToggle = computed(() => Boolean(recap.value && hasAnyMonetaryAmount(recap.value)))
 
 const activeTheme = computed(() => {
   if (!recap.value) return '0'
@@ -660,6 +499,7 @@ function resetRecapState() {
   activeIndex.value = 0
   card5Flipped.value = false
   emptySlide.value = 'welcome'
+  wheelPagerGuard.reset()
   resetTilt()
 }
 
@@ -694,7 +534,7 @@ async function loadRecap() {
     if (isStale()) return
     recap.value = data
     nextTick(() => {
-      updateScales()
+      updateCanvasLayout()
     })
   } catch (err) {
     if (axios.isCancel(err) || isStale()) return
@@ -724,51 +564,39 @@ watch(
   }
 )
 
-// Responsive single-card & gallery wall scaling (transform: none at 1:1 for Retina crispness!)
+// Native 5:3 integer-pixel postcard canvas sizing (transform: none on desktop for Retina crispness)
 const viewportRef = ref<HTMLElement | null>(null)
-const gridWallRef = ref<HTMLElement | null>(null)
-const singleScale = ref(1)
-const wallScale = ref(0.42)
+const canvasLayout = ref<PostcardCanvasLayout>({
+  width: 1040,
+  height: 624,
+  scale: 1,
+  isSpacious: true,
+})
 const isEntering = ref(false)
 let enterTimer: ReturnType<typeof setTimeout> | null = null
 
-function updateSingleScale() {
+function updateCanvasLayout() {
   if (typeof window === 'undefined') return
-  const padX = window.innerWidth < 720 ? 32 : 168
-  const hasTopbar = (recap.value?.has_data && activeIndex.value === 4)
-    || (recap.value && !recap.value.has_data && emptySlide.value === 'company')
-  const extraTop = hasTopbar ? 64 : 0
-  const availW = Math.max(300, window.innerWidth - padX)
-  const availH = Math.max(260, window.innerHeight - 215 - extraTop)
-  singleScale.value = Math.min(1, availW / 900, availH / 540)
+  canvasLayout.value = computePostcardCanvasLayout(window.innerWidth, window.innerHeight)
 }
 
-function updateGridScale() {
-  const wall = gridWallRef.value
-  if (!wall) return
-  const slot = wall.querySelector('.wall-card-slot') as HTMLElement | null
-  if (slot && slot.clientWidth > 0) {
-    wallScale.value = slot.clientWidth / 900
-  }
-}
-
-function updateScales() {
-  updateSingleScale()
-  if (viewMode.value === 'grid') {
-    requestAnimationFrame(updateGridScale)
-  }
-}
+const stageStyle = computed<CSSProperties>(() => ({
+  '--card-w': `${canvasLayout.value.width}px`,
+  '--card-h': `${canvasLayout.value.height}px`,
+} as CSSProperties))
 
 const viewportStyle = computed<CSSProperties>(() => ({
-  width: `${Math.round(900 * singleScale.value)}px`,
-  height: `${Math.round(540 * singleScale.value)}px`,
+  width: `${Math.round(canvasLayout.value.width * canvasLayout.value.scale)}px`,
+  height: `${Math.round(canvasLayout.value.height * canvasLayout.value.scale)}px`,
 }))
 
 const scaleBoxStyle = computed<CSSProperties>(() => ({
-  transform: singleScale.value >= 0.999 ? 'none' : `scale(${singleScale.value.toFixed(4)})`,
+  transform: canvasLayout.value.scale >= 0.999 ? 'none' : `scale(${canvasLayout.value.scale.toFixed(4)})`,
 }))
 
-const topbarMaxWidth = computed(() => Math.max(320, Math.round(900 * singleScale.value)))
+const topbarMaxWidth = computed(() =>
+  Math.max(320, Math.round(canvasLayout.value.width * canvasLayout.value.scale))
+)
 
 // 3D Hover Micro-Tilt ONLY on Cards 01–04 during active hover; NEVER at rest or on Card 05!
 const isTilting = ref(false)
@@ -786,7 +614,7 @@ const glareStyle = computed<CSSProperties>(() => ({
 } as CSSProperties))
 
 function handleViewportMouseMove(e: MouseEvent) {
-  if (viewMode.value !== 'single' || activeIndex.value === 4) return
+  if (activeIndex.value === 4) return
   const el = viewportRef.value
   if (!el) return
   const rect = el.getBoundingClientRect()
@@ -817,76 +645,74 @@ function triggerCardEnter() {
   })
 }
 
-function setViewMode(mode: 'single' | 'grid') {
-  resetTilt()
-  viewMode.value = mode
-  nextTick(() => updateScales())
-}
-
 function goToCard(idx: number) {
-  const next = Math.max(0, Math.min(CARD_META.length - 1, idx))
-  if (next === activeIndex.value && viewMode.value === 'single') return
+  if (hasOpenRecapDialog(viewportRef.value)) return
+  const next = Math.max(0, Math.min(TOTAL_CARDS - 1, idx))
+  if (next === activeIndex.value) return
   resetTilt()
   activeIndex.value = next
-  viewMode.value = 'single'
   triggerCardEnter()
-  nextTick(() => updateSingleScale())
 }
 
-function openFromWall(idx: number) {
-  goToCard(idx)
+function goToEmptySlide(slide: EmptySlideKey) {
+  if (slide === emptySlide.value) return
+  emptySlide.value = slide
+  triggerCardEnter()
+}
+
+function stepEmptySlide(delta: number) {
+  const nextIdx = Math.max(0, Math.min(EMPTY_SLIDES.length - 1, emptySlideIndex.value + delta))
+  goToEmptySlide(EMPTY_SLIDES[nextIdx])
 }
 
 watch([activeIndex, emptySlide], () => {
   resetTilt()
-  updateSingleScale()
 })
 
-// Copy Share Caption (privacy-aware)
-function legacyCopyText(text: string) {
-  const ta = document.createElement('textarea')
-  ta.value = text
-  ta.style.position = 'fixed'
-  ta.style.opacity = '0'
-  document.body.appendChild(ta)
-  ta.select()
-  try {
-    document.execCommand('copy')
-    showToast('已复制年度配文，可直接分享')
-  } catch {
-    showToast('复制失败，请手动复制')
+// Mouse wheel / trackpad page navigation with deltaMode normalization, gesture-silence inertia lock & boundary non-locking
+function canStepInDirection(step: -1 | 1): boolean {
+  if (!recap.value) return false
+  if (recap.value.has_data) {
+    const next = activeIndex.value + step
+    return next >= 0 && next < TOTAL_CARDS
   }
-  document.body.removeChild(ta)
+  const next = emptySlideIndex.value + step
+  return next >= 0 && next < EMPTY_SLIDES.length
 }
 
-function handleCopyCaption() {
-  if (!recap.value) return
-  const caption = buildShareCaption(recap.value, {
-    showAmount: showAmount.value,
-    showExactRank: showExactRank.value,
-  })
-  if (navigator.clipboard && navigator.clipboard.writeText) {
-    navigator.clipboard.writeText(caption)
-      .then(() => showToast('已复制年度配文（已按当前隐私选项脱敏）'))
-      .catch(() => legacyCopyText(caption))
+function handleStageWheel(e: WheelEvent) {
+  if (loading.value || !recap.value || e.ctrlKey) return
+  if (canScrollableElementConsumeWheel(e.target, e.currentTarget, e.deltaX, e.deltaY)) {
+    return
+  }
+
+  const normX = normalizeWheelDelta(e.deltaX, e.deltaMode, window.innerWidth)
+  const normY = normalizeWheelDelta(e.deltaY, e.deltaMode, window.innerHeight)
+  const dominantDelta = Math.abs(normY) >= Math.abs(normX) ? normY : normX
+  if (dominantDelta === 0) return
+
+  e.preventDefault()
+
+  const step = wheelPagerGuard.consume(dominantDelta, performance.now(), canStepInDirection)
+  if (step === 0) return
+
+  if (recap.value.has_data) {
+    goToCard(activeIndex.value + step)
   } else {
-    legacyCopyText(caption)
+    stepEmptySlide(step)
   }
 }
 
-// High-Res 1600x1000 PNG Export
+// High-Res 1600x1000 PNG Export (locked warm cream paper)
 async function handleExportPng(isBack: boolean) {
   if (!recap.value || exportingPng.value) return
   exportingPng.value = true
   try {
     await exportKeepsakePng({
       recap: recap.value,
-      paper: paper.value,
       isBack,
-      showAmount: showAmount.value,
-      showExactRank: showExactRank.value,
     })
-    showToast(`已导出 1600×1000 高清明信片 PNG（${paper.value === 'charcoal' ? '静谧炭黑纸' : '温暖米白纸'}）`)
+    showToast('已导出 1600×1000 高清明信片 PNG')
   } catch {
     showToast('导出失败，请稍后重试')
   } finally {
@@ -896,19 +722,33 @@ async function handleExportPng(isBack: boolean) {
 
 // Keyboard Navigation
 function handleKeydown(e: KeyboardEvent) {
-  if (!recap.value?.has_data) return
-  if (e.key === 'ArrowRight' && viewMode.value === 'single') {
-    goToCard(activeIndex.value + 1)
-  } else if (e.key === 'ArrowLeft' && viewMode.value === 'single') {
-    goToCard(activeIndex.value - 1)
-  } else if (e.key === 'Escape' && viewMode.value === 'grid') {
-    setViewMode('single')
+  if (!recap.value || loading.value) return
+  const target = e.target as HTMLElement | null
+  if (
+    target
+    && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable)
+  ) {
+    return
+  }
+
+  if (e.key === 'ArrowRight') {
+    if (recap.value.has_data) {
+      goToCard(activeIndex.value + 1)
+    } else {
+      stepEmptySlide(1)
+    }
+  } else if (e.key === 'ArrowLeft') {
+    if (recap.value.has_data) {
+      goToCard(activeIndex.value - 1)
+    } else {
+      stepEmptySlide(-1)
+    }
   }
 }
 
 onMounted(() => {
-  updateSingleScale()
-  window.addEventListener('resize', updateScales)
+  updateCanvasLayout()
+  window.addEventListener('resize', updateCanvasLayout)
   window.addEventListener('keydown', handleKeydown)
   void loadRecap()
 })
@@ -917,7 +757,7 @@ onBeforeUnmount(() => {
   if (activeAbort) activeAbort.abort()
   if (toastTimer) clearTimeout(toastTimer)
   if (enterTimer) clearTimeout(enterTimer)
-  window.removeEventListener('resize', updateScales)
+  window.removeEventListener('resize', updateCanvasLayout)
   window.removeEventListener('keydown', handleKeydown)
 })
 </script>

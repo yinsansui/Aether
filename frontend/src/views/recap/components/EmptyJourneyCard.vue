@@ -4,6 +4,7 @@
     <svg
       class="cover-arc-bg"
       viewBox="0 0 900 540"
+      preserveAspectRatio="none"
       fill="none"
     >
       <path
@@ -35,14 +36,14 @@
       border-ink="#456A96"
       portrait-bg="#EDF4FC"
       postmark-ink="#4A6E98"
-      postmark-top="AETHER"
+      postmark-top="ABC · AETHER"
       :postmark-mid="`${recap.year} START`"
       postmark-bot="NEW JOURNEY"
     />
 
     <div class="pc-inner">
       <div class="pc-eyebrow">
-        <span>AETHER {{ recap.year }}</span>
+        <span>ABC · AETHER {{ recap.year }}</span>
         <span>·</span>
         <span>DEPARTURE POSTCARD</span>
       </div>
@@ -59,8 +60,8 @@
         </h1>
         <p class="cover-subtitle">
           你在 <strong>{{ recap.year }} 年</strong> 尚未在 Aether 留下个人调用记录。<br>
-          不过全公司 <strong>{{ fmtInt(recap.company.active_users) }} 位伙伴</strong> 已共同完成
-          <strong>{{ fmtReqsWan(recap.company.total_requests) }}</strong> 探索——你可以先翻看全司年度概览与岁末致谢，明年这里会写满你的故事。
+          不过 ABC 的 <strong>{{ fmtInt(recap.company.active_users) }} 位伙伴</strong> 已共同完成
+          <strong>{{ fmtReqsWan(recap.company.total_requests) }}</strong> 探索——你可以先翻看 ABC 年度概览与岁末致谢，明年这里会写满你的故事。
         </p>
 
         <div class="empty-actions-row">
@@ -69,7 +70,7 @@
             type="button"
             @click="emit('viewCompany')"
           >
-            查看全司 {{ fmtInt(recap.company.active_users) }} 人概览
+            查看 ABC 年度总览
           </button>
           <button
             class="empty-action-btn"

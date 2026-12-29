@@ -51,10 +51,10 @@
           y="22.5"
           text-anchor="middle"
           :fill="postmarkInk"
-          font-size="6.1"
+          :font-size="postmarkTopFontSize"
           font-weight="700"
           font-family="Menlo, monospace"
-          letter-spacing="0.6"
+          :letter-spacing="postmarkTopLetterSpacing"
         >
           {{ postmarkTop }}
         </text>
@@ -178,30 +178,12 @@
 
         <div
           v-else-if="variant === 'corporate'"
-          class="stamp-corp-box"
+          class="stamp-corp-box stamp-corp-typo"
           :style="{ background: portraitBg }"
         >
-          <svg
-            width="24"
-            height="24"
-            viewBox="0 0 24 24"
-            fill="none"
-          >
-            <path
-              d="M12 2L14.8 9.2L22 12L14.8 14.8L12 22L9.2 14.8L2 12L9.2 9.2L12 2Z"
-              :stroke="borderInk"
-              stroke-width="1.35"
-              :fill="borderInk"
-              fill-opacity="0.14"
-            />
-            <circle
-              cx="12"
-              cy="12"
-              r="2.2"
-              :fill="borderInk"
-            />
-          </svg>
-          <span class="stamp-corp-sub">STATE OF AI</span>
+          <span class="stamp-corp-abc">ABC</span>
+          <span class="stamp-corp-x">×</span>
+          <span class="stamp-corp-aether">AETHER</span>
         </div>
 
         <div
@@ -261,7 +243,10 @@ const perfNotches = [
 
 const stampHdr = computed(() => {
   if (props.variant === 'thanks') return 'AETHER'
-  if (props.variant === 'corporate') return `AETHER · ${props.year}`
+  if (props.variant === 'corporate') return 'STATE OF AI'
   return `AETHER · ${String(props.year).slice(-2)}`
 })
+
+const postmarkTopFontSize = computed(() => (props.postmarkTop.length > 8 ? '4.8' : '6.1'))
+const postmarkTopLetterSpacing = computed(() => (props.postmarkTop.length > 8 ? '0.2' : '0.6'))
 </script>

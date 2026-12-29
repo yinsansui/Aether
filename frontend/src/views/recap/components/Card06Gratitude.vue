@@ -2,11 +2,10 @@
   <article class="postcard pc-thanks">
     <div class="paper-grain" />
     <canvas
-      v-if="!preview"
       ref="canvasRef"
       class="thanks-canvas"
-      width="900"
-      height="540"
+      width="1040"
+      height="624"
     />
 
     <PostcardStamp
@@ -17,9 +16,9 @@
       border-ink="#A3743D"
       portrait-bg="#FAF0DC"
       postmark-ink="#9C7649"
-      postmark-top="THANK YOU"
+      postmark-top="ABC · AETHER"
       :postmark-mid="`AETHER ${recap.year}`"
-      :postmark-bot="`${recap.year} → ${recap.year + 1}`"
+      :postmark-bot="`${recap.year} → ${nextYear}`"
     />
 
     <div class="pc-inner">
@@ -39,38 +38,77 @@
       <div class="thanks-letter">
         <p>谢谢你认真写下的每一行代码、深夜里还在坚持的一次次排查，以及把无数想法落地的每一个瞬间。</p>
         <p>
-          {{ recap.year }} 年，全公司 <strong>{{ fmtInt(recap.company.active_users) }}</strong> 位伙伴一起在 Aether 留下了
+          {{ recap.year }} 年，ABC 的 <strong>{{ fmtInt(recap.company.active_users) }}</strong> 位伙伴一起在 Aether 留下了
           <strong>{{ fmtReqsWan(recap.company.total_requests) }}</strong> 探索的足迹。工具只负责把路铺平，真正把事情做成的人，一直都是你。
         </p>
         <p>新的一年，愿编译一把过、线上零告警、多几个早点下班的傍晚，继续保持好奇。</p>
       </div>
 
       <div class="thanks-sign">
-        —— 致每一位认真工作的你 · Aether {{ recap.year }} 岁末
+        —— 致每一位认真工作的 ABC 伙伴 · Aether {{ recap.year }} 岁末
       </div>
 
       <div class="thanks-bottom-row">
-        <div class="thanks-party-lineup">
-          <div
-            v-for="(pet, idx) in NEWYEAR_CREW"
-            :key="pet.key"
-            class="party-pet"
-          >
-            <div
-              class="party-wish-note"
-              :class="{ show: activeWishIdx === idx }"
+        <div class="thanks-party-col">
+          <div class="thanks-party-lineup">
+            <button
+              v-for="(pet, idx) in orderedCrew"
+              :key="pet.key"
+              type="button"
+              class="party-pet"
+              :class="{ 'is-lit': isPetOpened(pet.key) }"
+              :title="`点击拆开 ${pet.name} 的 ${nextYear} 新年祝福`"
+              @click.stop="handlePetClick(pet, idx)"
             >
-              {{ pet.wish }}
-            </div>
-            <img
-              :src="pet.src"
-              :alt="`${pet.name} 新年派对`"
-              :class="{ hop: hoppingIdx === idx }"
-              title="点击送上新年祝福"
-              @click.stop="handlePetClick(idx)"
-            >
-            <div class="party-pet-shadow" />
-            <span class="party-pet-name">{{ pet.name }}</span>
+              <div
+                v-if="openedKeys.length === 0 && idx === 0"
+                class="party-guide-bubble"
+              >
+                点我拆 {{ nextYear }} 祝福 ✨
+              </div>
+              <div
+                v-else
+                class="party-wish-note"
+                :class="{ show: activeWishKey === pet.key }"
+              >
+                {{ pet.wish }}
+              </div>
+
+              <div
+                class="party-pet-entrance"
+                :style="{ '--enter-delay': `${idx * 100}ms` }"
+              >
+                <div class="party-pet-hover">
+                  <img
+                    :src="pet.src"
+                    :alt="`${pet.name} 新年派对`"
+                    :class="{ hop: hoppingKey === pet.key }"
+                  >
+                </div>
+              </div>
+              <div class="party-pet-shadow" />
+              <span class="party-pet-name">{{ pet.name }}</span>
+            </button>
+          </div>
+
+          <div class="thanks-pet-hint">
+            <span>轻点小伙伴，拆开 {{ nextYear }} 新年祝福</span>
+            <span class="pet-progress-wrap">
+              <span
+                class="pet-progress-dots"
+                aria-hidden="true"
+              >
+                <i
+                  v-for="pet in orderedCrew"
+                  :key="`dot_${pet.key}`"
+                  class="pet-progress-dot"
+                  :class="{ lit: isPetOpened(pet.key) }"
+                />
+              </span>
+              <span class="pet-progress-text">
+                已点亮 {{ openedKeys.length }} / {{ orderedCrew.length }}{{ allOpened ? ' ✨' : '' }}
+              </span>
+            </span>
           </div>
         </div>
 
@@ -96,75 +134,90 @@
 </template>
 
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { AnnualRecapResponse } from '@/api/recap'
-import { NEWYEAR_CREW } from '../recapAssets'
+import { orderNewYearCrewForPrimary, type NewYearCrewMember } from '../recapAssets'
 import { fmtInt, fmtReqsWan } from '../recapModel'
 import PostcardStamp from './PostcardStamp.vue'
 
-const props = withDefaults(defineProps<{
+const props = defineProps<{
   recap: AnnualRecapResponse
-  preview?: boolean
-}>(), {
-  preview: false,
-})
+}>()
 
 const emit = defineEmits<{
   (e: 'replay'): void
 }>()
 
-const canvasRef = ref<HTMLCanvasElement | null>(null)
-const activeWishIdx = ref<number | null>(null)
-const hoppingIdx = ref<number | null>(null)
+const nextYear = computed(() => props.recap.year + 1)
+const orderedCrew = computed(() => orderNewYearCrewForPrimary(props.recap.personal.top_family))
 
-let wishTimer: ReturnType<typeof setTimeout> | null = null
+const canvasRef = ref<HTMLCanvasElement | null>(null)
+const activeWishKey = ref<string | null>(null)
+const hoppingKey = ref<string | null>(null)
+const openedKeys = ref<string[]>([])
+
+const allOpened = computed(() => openedKeys.value.length >= orderedCrew.value.length)
+
 let hopTimer: ReturnType<typeof setTimeout> | null = null
 let rafId: number | null = null
 let spawnBurstFn: ((ox: number, oy: number, count: number) => void) | null = null
 
-function handlePetClick(idx: number) {
-  if (props.preview) return
-  hoppingIdx.value = null
+function isPetOpened(key: string): boolean {
+  return openedKeys.value.includes(key)
+}
+
+function handlePetClick(pet: NewYearCrewMember, idx: number) {
+  activeWishKey.value = pet.key
+
+  const wasComplete = allOpened.value
+  if (!openedKeys.value.includes(pet.key)) {
+    openedKeys.value = [...openedKeys.value, pet.key]
+  }
+
+  hoppingKey.value = null
   requestAnimationFrame(() => {
-    hoppingIdx.value = idx
+    hoppingKey.value = pet.key
     if (hopTimer) clearTimeout(hopTimer)
     hopTimer = setTimeout(() => {
-      if (hoppingIdx.value === idx) hoppingIdx.value = null
+      if (hoppingKey.value === pet.key) hoppingKey.value = null
     }, 580)
   })
 
-  activeWishIdx.value = idx
-  if (wishTimer) clearTimeout(wishTimer)
-  wishTimer = setTimeout(() => {
-    if (activeWishIdx.value === idx) activeWishIdx.value = null
-  }, 2400)
-
   if (spawnBurstFn) {
-    spawnBurstFn(90 + idx * 116, 410, 18)
+    spawnBurstFn(112 + idx * 124, 468, 22)
+    if (!wasComplete && openedKeys.value.length >= orderedCrew.value.length) {
+      spawnBurstFn(360, 170, 26)
+      spawnBurstFn(680, 175, 26)
+    }
   }
 }
 
 function burstDouble() {
-  if (props.preview || !spawnBurstFn) return
-  spawnBurstFn(300, 140, 28)
-  spawnBurstFn(580, 150, 28)
+  if (!spawnBurstFn) return
+  spawnBurstFn(340, 160, 30)
+  spawnBurstFn(680, 170, 30)
 }
 
+watch(() => props.recap, () => {
+  activeWishKey.value = null
+  hoppingKey.value = null
+  openedKeys.value = []
+})
+
 function initConfettiCanvas() {
-  if (props.preview) return
   const canvas = canvasRef.value
   if (!canvas) return
   const ctx = canvas.getContext('2d')
   if (!ctx) return
 
-  const W = 900
-  const H = 540
+  const W = 1040
+  const H = 624
   const colors = ['#E6B65C', '#F2D28B', '#E07D5A', '#EEA282', '#D8964B', '#F8E3B4']
 
-  const dust = Array.from({ length: 26 }, () => ({
+  const dust = Array.from({ length: 28 }, () => ({
     x: Math.random() * W,
     y: Math.random() * H,
-    r: 1 + Math.random() * 1.8,
+    r: 1 + Math.random() * 1.9,
     vx: (Math.random() - 0.5) * 0.16,
     vy: -0.08 - Math.random() * 0.14,
     a: 0.14 + Math.random() * 0.24,
@@ -190,25 +243,25 @@ function initConfettiCanvas() {
   const spawnBurst = (ox: number, oy: number, count: number) => {
     for (let i = 0; i < count; i++) {
       const angle = -Math.PI * (0.15 + Math.random() * 0.7)
-      const speed = 2.4 + Math.random() * 4.4
+      const speed = 2.6 + Math.random() * 4.6
       confetti.push({
-        x: ox + (Math.random() - 0.5) * 28,
-        y: oy + (Math.random() - 0.5) * 14,
+        x: ox + (Math.random() - 0.5) * 30,
+        y: oy + (Math.random() - 0.5) * 16,
         vx: Math.cos(angle) * speed + (Math.random() - 0.5) * 1.6,
         vy: Math.sin(angle) * speed - 0.8,
-        w: 5 + Math.random() * 4,
-        h: 3 + Math.random() * 2.5,
+        w: 5.5 + Math.random() * 4,
+        h: 3.2 + Math.random() * 2.5,
         rot: Math.random() * Math.PI * 2,
         vrot: (Math.random() - 0.5) * 0.18,
         color: colors[Math.floor(Math.random() * colors.length)],
         alpha: 0.92,
         life: 0,
-        maxLife: 75 + Math.random() * 45,
+        maxLife: 78 + Math.random() * 45,
       })
     }
   }
   spawnBurstFn = spawnBurst
-  spawnBurst(W * 0.48, 120, 32)
+  spawnBurst(W * 0.48, 136, 34)
 
   const frame = () => {
     ctx.clearRect(0, 0, W, H)
@@ -260,7 +313,6 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   if (rafId !== null) cancelAnimationFrame(rafId)
-  if (wishTimer) clearTimeout(wishTimer)
   if (hopTimer) clearTimeout(hopTimer)
   spawnBurstFn = null
 })

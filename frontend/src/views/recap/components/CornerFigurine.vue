@@ -50,7 +50,6 @@ const props = withDefaults(defineProps<{
   overrideNote?: string | null
   showNote?: boolean
   showDots?: boolean
-  interactive?: boolean
 }>(), {
   heightPx: 118,
   wrapStyle: undefined,
@@ -58,7 +57,6 @@ const props = withDefaults(defineProps<{
   overrideNote: null,
   showNote: true,
   showDots: false,
-  interactive: true,
 })
 
 const emit = defineEmits<{
@@ -111,7 +109,7 @@ function triggerNotePop() {
 
 function scheduleBlink() {
   if (blinkLoopTimer) clearTimeout(blinkLoopTimer)
-  if (!props.interactive || !currentPose.value.blink) return
+  if (!currentPose.value.blink) return
   blinkLoopTimer = setTimeout(() => {
     if (currentPose.value.blink) {
       isBlinking.value = true
@@ -124,7 +122,7 @@ function scheduleBlink() {
 }
 
 function handleClick() {
-  if (!props.interactive || props.poses.length === 0) return
+  if (props.poses.length === 0) return
   isBlinking.value = false
   poseIdx.value = (poseIdx.value + 1) % props.poses.length
 

@@ -35,7 +35,6 @@ export interface OutputBookMilestone {
   hasFullBook: boolean
   estimatedWords: number
   washiNote: string
-  captionNote: string
 }
 
 export interface ModelBillDisplayItem extends RecapModelBill {
@@ -105,11 +104,231 @@ export interface HeatmapCalendar {
 
 export interface RankDisplay {
   hasUsers: boolean
-  canToggleExact: boolean
   showingExact: boolean
   primary: string
-  sub: string
   percentileText: string
+}
+
+export interface PostcardCanvasLayout {
+  width: number
+  height: number
+  scale: number
+  isSpacious: boolean
+}
+
+export interface WheelPagerGuardOptions {
+  cooldownMs?: number
+  silenceUnlockMs?: number
+  threshold?: number
+  gestureWindowMs?: number
+}
+
+export interface WheelPagerGuard {
+  consume: (
+    delta: number,
+    nowMs: number,
+    canStep: (step: -1 | 1) => boolean
+  ) => -1 | 0 | 1
+  reset: () => void
+}
+
+const POSTCARD_BASE_UNIT = 180 // 900 x 540
+const POSTCARD_STANDARD_UNIT = 208 // 1040 x 624
+const POSTCARD_WIDE_UNIT = 216 // 1080 x 648
+
+/**
+ * 归一化 WheelEvent.deltaMode（0=px, 1=line*32, 2=page*viewportSize），
+ * 确保按行/按页滚轮设备与触控板一致触发翻页。
+ */
+export function normalizeWheelDelta(
+  delta: number,
+  deltaMode: number,
+  pageSize = 800
+): number {
+  if (!Number.isFinite(delta) || delta === 0) return 0
+  if (deltaMode === 1) return delta * 32
+  if (deltaMode === 2) return delta * Math.max(320, safeNonNegative(pageSize))
+  return delta
+}
+
+/**
+ * 滚轮翻页防惯性守卫：
+ * - 触发翻页后锁定本次惯性尾流，需滚轮事件静默间隔 >= silenceUnlockMs（默认 200ms）且超过冷却期（默认 450ms）才解锁；
+ * - 仅当 canStep(step) 为 true（页码实际可变更）时才进入冷却锁定，首尾边界不锁住反向翻页。
+ */
+export function createWheelPagerGuard(options: WheelPagerGuardOptions = {}): WheelPagerGuard {
+  const cooldownMs = options.cooldownMs ?? 450
+  const silenceUnlockMs = options.silenceUnlockMs ?? 200
+  const threshold = options.threshold ?? 24
+  const gestureWindowMs = options.gestureWindowMs ?? 160
+
+  let locked = false
+  let cooldownUntil = 0
+  let lastEventAt = Number.NEGATIVE_INFINITY
+  let accumDelta = 0
+
+  return {
+    consume(delta, nowMs, canStep) {
+      if (!Number.isFinite(delta) || delta === 0) return 0
+
+      const gap = nowMs - lastEventAt
+      lastEventAt = nowMs
+
+      if (locked) {
+        if (gap >= silenceUnlockMs && nowMs >= cooldownUntil) {
+          locked = false
+          accumDelta = 0
+        } else {
+          accumDelta = 0
+          return 0
+        }
+      }
+
+      if (
+        gap > gestureWindowMs
+        || (accumDelta !== 0 && Math.sign(delta) !== Math.sign(accumDelta))
+      ) {
+        accumDelta = 0
+      }
+
+      accumDelta += delta
+      if (Math.abs(accumDelta) < threshold) {
+        return 0
+      }
+
+      const step: -1 | 1 = accumDelta > 0 ? 1 : -1
+      accumDelta = 0
+
+      if (!canStep(step)) {
+        return 0
+      }
+
+      locked = true
+      cooldownUntil = nowMs + cooldownMs
+      return step
+    },
+    reset() {
+      locked = false
+      cooldownUntil = 0
+      lastEventAt = Number.NEGATIVE_INFINITY
+      accumDelta = 0
+    },
+  }
+}
+
+/**
+ * 计算明信片 5:3 整数像素画布尺寸：
+ * - 桌面端目标 1040×624（宽屏/高屏上限 1080×648），静止态 1:1 整数像素渲染（scale = 1）；
+ * - 中等笔记本视口按 5:3 整数倍自适应收缩至不低于 900×540，依然保持 scale = 1 零模糊；
+ * - 仅在小屏视口低于 900×540 可用空间时优雅降级使用 scale 缩放。
+ */
+export function computePostcardCanvasLayout(
+  viewportWidth: number,
+  viewportHeight: number
+): PostcardCanvasLayout {
+  const vw = Math.max(320, Math.floor(safeNonNegative(viewportWidth)))
+  const vh = Math.max(320, Math.floor(safeNonNegative(viewportHeight)))
+
+  const padX = vw < 720 ? 96 : 156
+  const reserveY = 169
+  const availW = Math.max(240, vw - padX)
+  const availH = Math.max(180, vh - reserveY)
+
+  const maxUnit = vw >= 1680 && vh >= 880 ? POSTCARD_WIDE_UNIT : POSTCARD_STANDARD_UNIT
+  const fitUnit = Math.floor(Math.min(availW / 5, availH / 3))
+
+  if (fitUnit >= POSTCARD_BASE_UNIT) {
+    const unit = Math.min(maxUnit, fitUnit)
+    const width = unit * 5
+    const height = unit * 3
+    return {
+      width,
+      height,
+      scale: 1,
+      isSpacious: width >= 1000,
+    }
+  }
+
+  const baseW = POSTCARD_BASE_UNIT * 5
+  const baseH = POSTCARD_BASE_UNIT * 3
+  const scale = Math.min(1, availW / baseW, availH / baseH)
+  return {
+    width: baseW,
+    height: baseH,
+    scale,
+    isSpacious: false,
+  }
+}
+
+/**
+ * 判断给定容器内是否存在打开的对话框或弹层（如 Card 03 其他模型弹层）。
+ */
+export function hasOpenRecapDialog(container: EventTarget | null): boolean {
+  return (
+    typeof Element !== 'undefined'
+    && container instanceof Element
+    && container.querySelector('[role="dialog"], .others-popover-backdrop') !== null
+  )
+}
+
+/**
+ * 判断滚轮事件是否应由页面弹层、管理员展开抽屉或内部可滚动容器消费，避免翻页抢占滚动条。
+ */
+export function canScrollableElementConsumeWheel(
+  target: EventTarget | null,
+  boundary: EventTarget | null,
+  deltaX: number,
+  deltaY: number
+): boolean {
+  if (hasOpenRecapDialog(boundary)) {
+    return true
+  }
+
+  if (typeof HTMLElement === 'undefined' || !(target instanceof HTMLElement)) {
+    return false
+  }
+  const verticalDominant = Math.abs(deltaY) >= Math.abs(deltaX)
+  let node: HTMLElement | null = target
+
+  while (node && node !== boundary) {
+    if (
+      node.getAttribute('role') === 'dialog'
+      || node.classList.contains('others-popover-backdrop')
+      || node.classList.contains('admin-drawer')
+    ) {
+      return true
+    }
+
+    const style = typeof window !== 'undefined' ? window.getComputedStyle(node) : null
+    if (verticalDominant && deltaY !== 0) {
+      const ovY = style?.overflowY ?? ''
+      const scrollableY = (ovY === 'auto' || ovY === 'scroll' || ovY === 'overlay')
+        && node.scrollHeight > node.clientHeight + 1
+      if (scrollableY) {
+        if (deltaY > 0 && node.scrollTop + node.clientHeight < node.scrollHeight - 1) {
+          return true
+        }
+        if (deltaY < 0 && node.scrollTop > 1) {
+          return true
+        }
+      }
+    } else if (!verticalDominant && deltaX !== 0) {
+      const ovX = style?.overflowX ?? ''
+      const scrollableX = (ovX === 'auto' || ovX === 'scroll' || ovX === 'overlay')
+        && node.scrollWidth > node.clientWidth + 1
+      if (scrollableX) {
+        if (deltaX > 0 && node.scrollLeft + node.clientWidth < node.scrollWidth - 1) {
+          return true
+        }
+        if (deltaX < 0 && node.scrollLeft > 1) {
+          return true
+        }
+      }
+    }
+    node = node.parentElement
+  }
+
+  return false
 }
 
 export const CLASSICS_CATALOG: readonly ClassicBook[] = [
@@ -313,21 +532,6 @@ export function fmtDiscountZhe(
   return style === 'full' ? `折合 ${zhe.toFixed(2)} 折` : `${zhe.toFixed(2)} 折`
 }
 
-export function hasAnyMonetaryAmount(recap: AnnualRecapResponse): boolean {
-  const pb = recap.personal.billing
-  const comp = recap.company
-  return (
-    safeNonNegative(pb.actual_paid) > 0
-    || safeNonNegative(pb.official_with_cache) > 0
-    || safeNonNegative(comp.actual_paid) > 0
-    || safeNonNegative(comp.official_with_cache) > 0
-  )
-}
-
-export function hasPersonalMonetaryAmount(billing: Pick<RecapCost, 'actual_paid' | 'official_with_cache'>): boolean {
-  return safeNonNegative(billing.actual_paid) > 0 || safeNonNegative(billing.official_with_cache) > 0
-}
-
 export function parseIsoDateUtc(iso: string | null | undefined): number | null {
   if (!iso) return null
   const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(iso.trim())
@@ -468,7 +672,7 @@ export function getCompanionDisplayName(key: CompanionKey): string {
 export function getUserDisplayLabel(identity: AnnualRecapResponse['identity']): string {
   const display = identity.display_name?.trim()
   if (display) return display
-  return identity.username || 'Aether 伙伴'
+  return identity.username || 'ABC 伙伴'
 }
 
 /**
@@ -521,7 +725,6 @@ export function summarizeOutputBookMilestone(outputTokens: number | null | undef
       hasFullBook: false,
       estimatedWords: 0,
       washiNote: '不足 1 本《小王子》',
-      captionNote: '（不足 1 本《小王子》）',
     }
   }
 
@@ -533,7 +736,6 @@ export function summarizeOutputBookMilestone(outputTokens: number | null | undef
       hasFullBook: true,
       estimatedWords,
       washiNote: `写完 ${fmtInt(best.count)} ${best.unit}${best.shortTitle}`,
-      captionNote: `（≈ ${fmtInt(best.count)} ${best.unit}${best.title}）`,
     }
   }
 
@@ -541,7 +743,6 @@ export function summarizeOutputBookMilestone(outputTokens: number | null | undef
     hasFullBook: false,
     estimatedWords,
     washiNote: `约 ${fmtInt(estimatedWords)} 字输出`,
-    captionNote: `（约 ${fmtInt(estimatedWords)} 字，不足 1 本《小王子》）`,
   }
 }
 
@@ -891,7 +1092,7 @@ export function buildHeatmapCalendar(
 /**
  * 排名展示口径：仅 Top 20 返回精确名次，>20 自动展示正向超越百分比
  */
-export function formatRankDisplay(rank: RecapRank, showExactRank: boolean): RankDisplay {
+export function formatRankDisplay(rank: RecapRank, showExactRank = false): RankDisplay {
   const total = Math.round(safeNonNegative(rank.total_users))
   const pctVal = Math.min(100, safeNonNegative(rank.percentile))
   const percentileText = pctVal.toFixed(1)
@@ -899,10 +1100,8 @@ export function formatRankDisplay(rank: RecapRank, showExactRank: boolean): Rank
   if (total <= 0) {
     return {
       hasUsers: false,
-      canToggleExact: false,
       showingExact: false,
       primary: '全新启程',
-      sub: '',
       percentileText: '0.0',
     }
   }
@@ -911,56 +1110,16 @@ export function formatRankDisplay(rank: RecapRank, showExactRank: boolean): Rank
   if (hasExact && showExactRank) {
     return {
       hasUsers: true,
-      canToggleExact: true,
       showingExact: true,
       primary: `#${Math.round(rank.exact_rank as number)} / ${total}`,
-      sub: `超越 ${percentileText}%`,
       percentileText,
     }
   }
 
   return {
     hasUsers: true,
-    canToggleExact: hasExact,
     showingExact: false,
-    primary: `超越 ${percentileText}% 同事`,
-    sub: '',
+    primary: `超越 ${percentileText}% ABC 伙伴`,
     percentileText,
   }
-}
-
-export function buildShareCaption(
-  recap: AnnualRecapResponse,
-  options: { showAmount: boolean; showExactRank: boolean }
-): string {
-  const ps = recap.personal.summary
-  const billing = recap.personal.billing
-  const rank = recap.personal.rank
-  const streak = recap.personal.streak
-  const rankView = formatRankDisplay(rank, options.showExactRank)
-
-  const rankStr = rankView.showingExact
-    ? `全司 ${rankView.primary}（超越 ${rankView.percentileText}% 同事）`
-    : rankView.primary
-
-  const zheLabel = fmtDiscountZhe(billing, 'full')
-  let costLine = `Prompt Cache 命中率 ${fmtCacheHitPct(ps.cache_hit_rate)}%，`
-  if (options.showAmount) {
-    if (billing.official_with_cache > 0) {
-      const savedPart = billing.net_saved >= 1 ? `，净省 ${fmtUsd(Math.round(billing.net_saved), 0)}` : ''
-      costLine = `官网直连价 ${fmtUsd(billing.official_with_cache)}，Aether 实际仅花 ${fmtUsd(billing.actual_paid)}${zheLabel ? `（${zheLabel}${savedPart}）` : ''}；`
-    } else if (billing.actual_paid > 0) {
-      costLine = `Aether 实际仅花 ${fmtUsd(billing.actual_paid)}，`
-    }
-  }
-
-  const milestone = summarizeOutputBookMilestone(ps.output_tokens)
-  const streakNote = streak.len >= 2 ? `，最长连续 ${streak.len} 天活跃` : ''
-
-  return [
-    `${recap.year} · 与 Aether 一起`,
-    `${ps.active_days} 天活跃 · ${fmtInt(ps.total_requests)} 次对话 · ${fmtTokensHero(ps.total_tokens)} Token · ${rankStr}`,
-    `${costLine}AI 替我写下 ${fmtOutputTokensZh(ps.output_tokens)} 输出 Token${milestone.captionNote}${streakNote}。`,
-    '把繁复交给算力，把思考留给热爱。',
-  ].join('\n')
 }

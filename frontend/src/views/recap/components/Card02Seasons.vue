@@ -109,7 +109,6 @@
       alt="DeepSeek 伙伴"
       :height-px="112"
       :show-dots="true"
-      :interactive="!preview"
       :wrap-style="{ left: '42px', bottom: '16px' }"
       :note-style="{ top: '-22px', left: '68px', '--rot': '2.5deg', transform: 'rotate(2.5deg)', '--tape-color': 'rgba(75, 143, 176, 0.45)' }"
     />
@@ -118,7 +117,6 @@
       :poses="cycles.c2Gpt"
       alt="GPT 伙伴"
       :height-px="118"
-      :interactive="!preview"
       :wrap-style="{ right: '44px', bottom: '18px' }"
       :note-style="{ top: '-24px', right: '54px', '--rot': '-2.5deg', transform: 'rotate(-2.5deg)', '--tape-color': 'rgba(223, 145, 88, 0.48)' }"
     />
@@ -140,13 +138,10 @@ import {
 import PostcardStamp from './PostcardStamp.vue'
 import CornerFigurine from './CornerFigurine.vue'
 
-const props = withDefaults(defineProps<{
+const props = defineProps<{
   recap: AnnualRecapResponse
   cycles: RecapFigurineCycles
-  preview?: boolean
-}>(), {
-  preview: false,
-})
+}>()
 
 const peak = computed(() => props.recap.personal.peak_day)
 const totalHero = computed(() => fmtTokensHero(props.recap.personal.summary.total_tokens))
