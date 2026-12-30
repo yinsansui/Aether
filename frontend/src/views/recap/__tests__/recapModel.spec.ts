@@ -14,11 +14,12 @@ import {
   NEWYEAR_CREW,
   orderNewYearCrewForPrimary,
 } from '@/views/recap/recapAssets'
-import { truncateCanvasText } from '@/views/recap/recapExport'
+import { exportKeepsakePng, truncateCanvasText } from '@/views/recap/recapExport'
 import {
   buildHeatmapCalendar,
   buildModelBillDisplay,
   buildSeasonColumns,
+  buildSeasonDisplayModel,
   canScrollableElementConsumeWheel,
   computeDanmakuViewportProfile,
   computePostcardCanvasLayout,
@@ -29,8 +30,11 @@ import {
   extractBlessingAvatarChar,
   fmtCacheHitPct,
   fmtDiscountZhe,
+  fmtFamilyReqsCompact,
   fmtLatestLateNightHour,
   fmtOutputTokensZh,
+  fmtTokensHero,
+  fmtTokensShort,
   fmtUsd,
   formatBookCountLabel,
   formatRankDisplay,
@@ -48,6 +52,8 @@ import {
   validateBlessingDraft,
 } from '@/views/recap/recapModel'
 import AnnualRecapView from '@/views/recap/AnnualRecapView.vue'
+import Card02Seasons from '@/views/recap/components/Card02Seasons.vue'
+import Card03Bill from '@/views/recap/components/Card03Bill.vue'
 import Card05Keepsake from '@/views/recap/components/Card05Keepsake.vue'
 import Card06Gratitude from '@/views/recap/components/Card06Gratitude.vue'
 
@@ -1468,5 +1474,611 @@ describe('AnnualRecapView — minimalist topbar, Card 03 dialog nav lock & Card 
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft' }))
     await nextTick()
     expect(root.querySelector('.pc-keepsake')).not.toBeNull()
+  })
+})
+
+function makeMonthlyModelSeries(monthNums: number[]) {
+  return monthNums.map((m, idx) => {
+    const ym = `2026-${String(m).padStart(2, '0')}`
+    const isDsLead = idx % 3 === 1
+    const leadModel = isDsLead ? 'deepseek-flash' : (m >= 10 ? 'gpt-6.3-astra' : `gpt-5.${(m % 4) + 1}`)
+    const leadFamily = isDsLead ? 'DeepSeek' as const : 'GPT' as const
+    const totalRequests = 5_000 + m * 1_200
+    const leadReqs = Math.round(totalRequests * 0.65)
+    const secReqs = Math.round(totalRequests * 0.25)
+    const claudeReqs = totalRequests - leadReqs - secReqs
+    return {
+      ym,
+      total_requests: totalRequests,
+      total_tokens: totalRequests * 120_000,
+      lead_model: leadModel,
+      lead_family: leadFamily,
+      lead_share_pct: 65,
+      models: [
+        { model: leadModel, requests: leadReqs, tokens: leadReqs * 120_000 },
+        { model: isDsLead ? 'gpt-6.2-sol' : 'deepseek-flash', requests: secReqs, tokens: secReqs * 100_000 },
+        { model: 'claude-sonnet-5-5', requests: claudeReqs, tokens: claudeReqs * 110_000 },
+      ],
+    }
+  })
+}
+
+function makeDailyCurveRange(startIso: string, endIso: string) {
+  const start = Date.parse(`${startIso}T00:00:00Z`)
+  const end = Date.parse(`${endIso}T00:00:00Z`)
+  const points: Array<{ date: string; requests: number; tokens: number }> = []
+  let dayIdx = 0
+  for (let ts = start; ts <= end; ts += 86_400_000) {
+    const dt = new Date(ts)
+    const iso = `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, '0')}-${String(dt.getUTCDate()).padStart(2, '0')}`
+    const reqs = iso === '2026-11-26' ? 9_709 : 120 + (dayIdx % 9) * 45
+    points.push({ date: iso, requests: reqs, tokens: reqs * 140_000 })
+    dayIdx += 1
+  }
+  return points
+}
+
+describe('12-month / 48-53w multi-span adaptive layout, formatting & PNG export regressions', () => {
+  it('formats trillion T tier without 1000.0B rounding glitches and keeps 10M+ compact family requests crisp', () => {
+    expect(fmtTokensHero(999_940_000_000)).toBe('999.9B')
+    expect(fmtTokensHero(999_950_000_000)).toBe('1.00T')
+    expect(fmtTokensHero(1_324_300_000_000)).toBe('1.32T')
+
+    expect(fmtTokensShort(999_994_000_000)).toBe('999.99B')
+    expect(fmtTokensShort(999_995_000_000)).toBe('1.00T')
+    expect(fmtTokensShort(1_324_300_000_000)).toBe('1.32T')
+
+    expect(fmtFamilyReqsCompact(9_500)).toBe('9,500次')
+    expect(fmtFamilyReqsCompact(6_742_000)).toBe('674.2万次')
+    expect(fmtFamilyReqsCompact(10_984_321)).toBe('1,098万次')
+  })
+
+  it('adapts Card 02 across 1-4m single-row, 5-8m two-row (3/4 cols), and 9-12m Q1-Q4 quarterly cards with no-leading-zero month labels', () => {
+    const peak = {
+      date: '2026-11-26',
+      requests: 9709,
+      total_tokens: 1_500_000_000,
+      output_tokens: 3_000_000,
+      top_model: 'gpt-6.3-astra',
+      top_model_requests: 8200,
+    }
+
+    // Tier 1: 1-4 months -> single-row, no leading zero ("1 月")
+    const tier1 = buildSeasonDisplayModel(makeMonthlyModelSeries([1, 2, 3]), null)
+    expect(tier1.mode).toBe('single-row')
+    expect(tier1.columns.map(c => c.monthLabel)).toEqual(['1 月', '2 月', '3 月'])
+
+    // Tier 2: 5-6 months -> two-row 3 cols; 7-8 months -> two-row 4 cols
+    const tier2a = buildSeasonDisplayModel(makeMonthlyModelSeries([7, 8, 9, 10, 11, 12]), peak)
+    expect(tier2a.mode).toBe('two-row')
+    expect(tier2a.twoRowCols).toBe(3)
+    expect(tier2a.columns.find(c => c.ym === '2026-11')?.isPeakMonth).toBe(true)
+
+    const tier2b = buildSeasonDisplayModel(makeMonthlyModelSeries([5, 6, 7, 8, 9, 10, 11]), peak)
+    expect(tier2b.mode).toBe('two-row')
+    expect(tier2b.twoRowCols).toBe(4)
+
+    // Tier 3: 9-12 months -> Q1-Q4 quarterly cards (only active quarters rendered, with embedded monthly micro-tracks)
+    const tier3Partial = buildSeasonDisplayModel(makeMonthlyModelSeries([4, 5, 6, 7, 8, 9, 10, 11, 12]), peak)
+    expect(tier3Partial.mode).toBe('quarterly')
+    expect(tier3Partial.quarters.map(q => q.quarterTag)).toEqual(['Q2', 'Q3', 'Q4'])
+
+    const tier3Full = buildSeasonDisplayModel(makeMonthlyModelSeries([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]), peak)
+    expect(tier3Full.mode).toBe('quarterly')
+    expect(tier3Full.quarters.map(q => `${q.quarterTag}:${q.rangeLabel}`)).toEqual([
+      'Q1:1–3 月',
+      'Q2:4–6 月',
+      'Q3:7–9 月',
+      'Q4:10–12 月',
+    ])
+    expect(tier3Full.quarters[0].months.map(m => m.monthLabel)).toEqual(['1月', '2月', '3月'])
+    expect(tier3Full.quarters[0].months[0].tooltipText).toContain('1 月')
+    expect(tier3Full.quarters[0].months[0].tooltipText).toContain('gpt-5.2')
+    expect(tier3Full.quarters[3].isPeakQuarter).toBe(true)
+    expect(tier3Full.quarters[3].badge).toBe('11.26 巅峰')
+
+    // Chronological quarterly narrative: distinguish steady A, A->B switch, and A->B->A round-trip
+    const makeMonthWithLead = (m: number, model: string, family: 'GPT' | 'DeepSeek') => ({
+      ym: `2026-${String(m).padStart(2, '0')}`,
+      total_requests: 5_000,
+      total_tokens: 500_000_000,
+      lead_model: model,
+      lead_family: family,
+      lead_share_pct: 70,
+      models: [
+        { model, requests: 3_500, tokens: 350_000_000 },
+        { model: family === 'GPT' ? 'deepseek-flash' : 'gpt-5.4', requests: 1_500, tokens: 150_000_000 },
+      ],
+    })
+    const roundTripSeries = [
+      // Q1: A -> B -> A round-trip (must NOT report switching to B at quarter end)
+      makeMonthWithLead(1, 'gpt-5.4', 'GPT'),
+      makeMonthWithLead(2, 'deepseek-flash', 'DeepSeek'),
+      makeMonthWithLead(3, 'gpt-5.4', 'GPT'),
+      // Q2: steady A all quarter
+      makeMonthWithLead(4, 'gpt-6.2-sol', 'GPT'),
+      makeMonthWithLead(5, 'gpt-6.2-sol', 'GPT'),
+      makeMonthWithLead(6, 'gpt-6.2-sol', 'GPT'),
+      // Q3: A -> B -> A round-trip in non-Q1 quarter
+      makeMonthWithLead(7, 'gpt-6.2-sol', 'GPT'),
+      makeMonthWithLead(8, 'deepseek-flash', 'DeepSeek'),
+      makeMonthWithLead(9, 'gpt-6.2-sol', 'GPT'),
+      // Q4: A -> B switch
+      makeMonthWithLead(10, 'gpt-6.2-sol', 'GPT'),
+      makeMonthWithLead(11, 'gpt-6.3-astra', 'GPT'),
+      makeMonthWithLead(12, 'gpt-6.3-astra', 'GPT'),
+    ]
+    const narrativeModel = buildSeasonDisplayModel(roundTripSeries, null)
+    expect(narrativeModel.mode).toBe('quarterly')
+    expect(narrativeModel.quarters[0].note).toContain('试探 deepseek-flash 后回切 gpt-5.4')
+    expect(narrativeModel.quarters[0].note).not.toContain('流转至 deepseek-flash')
+    expect(narrativeModel.quarters[1].badge).toBe('稳定主力')
+    expect(narrativeModel.quarters[1].note).toBe('gpt-6.2-sol 稳居本季主力（70.0%），辅以 DeepSeek 协同')
+    expect(narrativeModel.quarters[1].badge).not.toContain('切换')
+    expect(narrativeModel.quarters[1].note).not.toContain('切换')
+    expect(narrativeModel.quarters[1].note).not.toContain('回切')
+    expect(narrativeModel.quarters[2].note).toContain('试探 deepseek-flash 后回切 gpt-6.2-sol')
+    expect(narrativeModel.quarters[2].note).not.toContain('切换至 deepseek-flash')
+    expect(narrativeModel.quarters[3].note).toContain('从 gpt-6.2-sol 切换至 gpt-6.3-astra')
+
+    // Mount Card02Seasons for 12 months and 6 months to verify DOM classes & structure
+    const recap12 = makeSampleRecap()
+    recap12.personal.monthly_models = makeMonthlyModelSeries([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12])
+    recap12.personal.peak_day = peak
+    const root12 = document.createElement('div')
+    document.body.appendChild(root12)
+    const app12 = createApp({
+      setup: () => () => h(Card02Seasons, {
+        recap: recap12,
+        cycles: buildRecapFigurineCycles(recap12),
+      }),
+    })
+    app12.mount(root12)
+    mountedApps.push({ app: app12, root: root12 })
+    expect(root12.querySelector('.seasons-grid.is-quarterly.show-arrows')).not.toBeNull()
+    expect(root12.querySelectorAll('.season-col.is-quarter')).toHaveLength(4)
+    expect(root12.querySelectorAll('.q-track-row')).toHaveLength(12)
+    expect(root12.querySelector('.season-col.is-quarter.is-peak')).not.toBeNull()
+
+    const recap6 = makeSampleRecap()
+    recap6.personal.monthly_models = makeMonthlyModelSeries([7, 8, 9, 10, 11, 12])
+    recap6.personal.peak_day = peak
+    const root6 = document.createElement('div')
+    document.body.appendChild(root6)
+    const app6 = createApp({
+      setup: () => () => h(Card02Seasons, {
+        recap: recap6,
+        cycles: buildRecapFigurineCycles(recap6),
+      }),
+    })
+    app6.mount(root6)
+    mountedApps.push({ app: app6, root: root6 })
+    expect(root6.querySelector('.seasons-grid.is-two-row.cols-3')).not.toBeNull()
+    expect(root6.querySelector('.seasons-grid.show-arrows')).toBeNull()
+    expect(root6.querySelectorAll('.season-col.is-mid')).toHaveLength(6)
+    expect(root6.querySelectorAll('.season-note.is-clamp-1')).toHaveLength(6)
+  })
+
+  it('switches heatmap to wide layout above 24w, prevents adjacent ring intersection across 15w..53w, and fixes 2026-01-31 missing 2月 bug', () => {
+    const scenarios = [
+      { name: '15w', start: '2026-09-18', end: '2026-12-27', expectWide: false },
+      { name: '22w', start: '2026-07-29', end: '2026-12-27', expectWide: false },
+      { name: '24w', start: '2026-07-15', end: '2026-12-27', expectWide: false },
+      { name: '25w', start: '2026-07-08', end: '2026-12-27', expectWide: true },
+      { name: '30w', start: '2026-06-03', end: '2026-12-27', expectWide: true },
+      { name: '48w', start: '2026-02-02', end: '2026-12-30', expectWide: true },
+      { name: '49w-jan31', start: '2026-01-31', end: '2026-12-30', expectWide: true },
+      { name: '53w-full', start: '2026-01-01', end: '2026-12-31', expectWide: true },
+    ] as const
+
+    for (const sc of scenarios) {
+      const curve = makeDailyCurveRange(sc.start, sc.end)
+      const cal = buildHeatmapCalendar(
+        curve,
+        {
+          date: '2026-11-26',
+          requests: 9709,
+          total_tokens: 1_500_000_000,
+          output_tokens: 3_000_000,
+          top_model: 'gpt-6.3-astra',
+          top_model_requests: 8200,
+        },
+        { len: 68, start_date: '2026-10-20', end_date: '2026-12-26' },
+        2026
+      )
+      expect(cal.isWide, sc.name).toBe(sc.expectWide)
+      // Highlight ring outer radius (ringRadius + half stroke 0.75) must stay strictly below BOTH
+      // pitch / 2 (so adjacent highlighted days never intersect) AND pitch - radius (never touch neighbor dots)
+      const ringOuter = cal.ringRadius + 0.75
+      expect(ringOuter, sc.name).toBeLessThan(cal.pitch / 2)
+      expect(ringOuter, sc.name).toBeLessThan(cal.pitch - cal.radius)
+
+      if (sc.name === '49w-jan31') {
+        expect(cal.weeks).toBe(49)
+        expect(cal.spanTitle).toBe('2026 年度活跃热力图（1 月 – 12 月）')
+        // 2026-01-31 (Sat) shares col 0 with 2026-02-01 (Sun): X axis starts cleanly at 2月..12月 (never drops 2月!)
+        expect(cal.monthLabels.map(m => m.label)).toEqual([
+          '2月', '3月', '4月', '5月', '6月', '7月', '8月', '9月', '10月', '11月', '12月',
+        ])
+      }
+      if (sc.name === '53w-full') {
+        expect(cal.weeks).toBe(53)
+        expect(cal.monthLabels.map(m => m.label)).toEqual([
+          '1月', '2月', '3月', '4月', '5月', '6月', '7月', '8月', '9月', '10月', '11月', '12月',
+        ])
+      }
+    }
+  })
+
+  it('clamps wide 48w heatmap tooltips at col=0 and final col without clipping and renders all 12 months on Card 05 back', async () => {
+    const recap = makeSampleRecap()
+    recap.personal.daily_curve = makeDailyCurveRange('2026-01-31', '2026-12-30')
+    recap.company.total_tokens = 1_324_300_000_000
+    recap.company.total_requests = 10_984_321
+    recap.company.monthly_family_shares = Array.from({ length: 12 }, (_, idx) => ({
+      ym: `2026-${String(idx + 1).padStart(2, '0')}`,
+      gpt_pct: 40 + idx * 3,
+      deepseek_pct: 50 - idx * 3,
+      claude_pct: 7,
+      gemini_pct: 3,
+    }))
+
+    const root = document.createElement('div')
+    document.body.appendChild(root)
+    const app = createApp({
+      setup: () => () => h(Card05Keepsake, {
+        recap,
+        cycles: buildRecapFigurineCycles(recap),
+        canvasScale: 1,
+        flipped: false,
+      }),
+    })
+    app.mount(root)
+    mountedApps.push({ app, root })
+
+    // Front wide mode checks + tooltip clamping at first and last active dot
+    const panel = root.querySelector<HTMLElement>('.dot-hm-panel')!
+    expect(panel.classList.contains('is-wide')).toBe(true)
+    const panelWidth = 952
+    Object.defineProperty(panel, 'offsetWidth', { value: panelWidth, configurable: true })
+
+    const dots = root.querySelectorAll<SVGCircleElement>('.hm-svg-dot')
+    expect(dots.length).toBeGreaterThanOrEqual(330)
+
+    // First active dot (2026-01-31, col=0, row=5 -> above, left-clamped)
+    dots[0].dispatchEvent(new MouseEvent('mouseenter'))
+    await nextTick()
+    const tipEl = root.querySelector<HTMLElement>('.hm-paper-tip')!
+    Object.defineProperty(tipEl, 'offsetWidth', { value: 300, configurable: true })
+    dots[0].dispatchEvent(new MouseEvent('mouseenter'))
+    await nextTick()
+    await nextTick()
+    expect(parseFloat(tipEl.style.left)).toBeGreaterThanOrEqual(160)
+    expect(tipEl.classList.contains('is-below')).toBe(false)
+
+    // Last active dot (2026-12-30, last col -> right-clamped)
+    dots[dots.length - 1].dispatchEvent(new MouseEvent('mouseenter'))
+    await nextTick()
+    await nextTick()
+    expect(parseFloat(tipEl.style.left)).toBeLessThanOrEqual(panelWidth - 160)
+
+    // Back face: renders ALL 12 months without .slice(-6), enables .is-dense, formats 1.32T
+    const back = root.querySelector('.flip-back')!
+    expect(back.querySelector('.migration-box.is-dense')).not.toBeNull()
+    const migMonths = Array.from(back.querySelectorAll('.mig-mo')).map(el => el.textContent?.trim())
+    expect(migMonths).toEqual([
+      '1月', '2月', '3月', '4月', '5月', '6月', '7月', '8月', '9月', '10月', '11月', '12月',
+    ])
+    expect(back.textContent).toContain('ABC 1 → 12 月主力份额迁徙')
+    expect(back.textContent).toContain('1.32T')
+  })
+
+  it('rounds Card 03 stamp dollars >= $1,000 to integer USD and toggles scroll hint strictly by real overflow', async () => {
+    const recap = makeSampleRecap()
+    recap.personal.billing.actual_paid = 10_234.56
+    recap.personal.billing.model_bills = Array.from({ length: 14 }, (_, i) => ({
+      model: `model-${i + 1}`,
+      requests: 1_000 - i * 40,
+      tokens: 1_000_000 * (14 - i),
+      actual_paid: 1_000 - i * 50,
+      official_price: 5_000 - i * 200,
+    }))
+
+    const root = document.createElement('div')
+    document.body.appendChild(root)
+    const app = createApp({
+      setup: () => () => h(Card03Bill, {
+        recap,
+        cycles: buildRecapFigurineCycles(recap),
+      }),
+    })
+    app.mount(root)
+    mountedApps.push({ app, root })
+
+    // Stamp drops cents for >= $1,000 so it never overflows the 56px stamp box
+    expect(root.querySelector('.stamp-val')?.textContent?.trim()).toBe('$10,235')
+
+    // Open others popover: when list does not overflow (JSDOM default 0/0), hint stays hidden
+    root.querySelector<HTMLButtonElement>('.mb-others-row')!.click()
+    await nextTick()
+    expect(root.querySelector('.op-scroll-hint')).toBeNull()
+
+    // Simulate genuine vertical overflow -> hint appears, then hides once scrolled to bottom
+    const opList = root.querySelector<HTMLElement>('.op-list')!
+    Object.defineProperty(opList, 'scrollHeight', { value: 420, configurable: true })
+    Object.defineProperty(opList, 'clientHeight', { value: 240, configurable: true })
+    opList.scrollTop = 0
+    opList.dispatchEvent(new Event('scroll'))
+    await nextTick()
+    expect(root.querySelector('.op-scroll-hint')?.textContent).toContain('向下滚动查看更多模型')
+
+    opList.scrollTop = 180
+    opList.dispatchEvent(new Event('scroll'))
+    await nextTick()
+    expect(root.querySelector('.op-scroll-hint')).toBeNull()
+  })
+
+  it('exports 1600x1000 PNG cleanly with safe divider/ring geometry across 25w/30w/48w/49w/53w front and 12m dense back', async () => {
+    const drawnTexts: string[] = []
+    interface RecordedCircle { x: number; y: number; r: number; lineWidth: number; kind: 'fill' | 'stroke' }
+    const circles: RecordedCircle[] = []
+    let lastArc: { x: number; y: number; r: number } | null = null
+
+    const fakeCtx = {
+      createLinearGradient: () => ({ addColorStop: vi.fn() }),
+      createRadialGradient: () => ({ addColorStop: vi.fn() }),
+      beginPath: () => { lastArc = null },
+      moveTo: vi.fn(),
+      lineTo: vi.fn(),
+      arcTo: vi.fn(),
+      arc: (x: number, y: number, r: number) => { lastArc = { x, y, r } },
+      ellipse: vi.fn(),
+      quadraticCurveTo: vi.fn(),
+      closePath: vi.fn(),
+      fill(this: { lineWidth: number }) {
+        if (lastArc) circles.push({ ...lastArc, lineWidth: this.lineWidth, kind: 'fill' })
+      },
+      stroke(this: { lineWidth: number }) {
+        if (lastArc) circles.push({ ...lastArc, lineWidth: this.lineWidth, kind: 'stroke' })
+      },
+      fillRect: vi.fn(),
+      strokeRect: vi.fn(),
+      clip: vi.fn(),
+      save: vi.fn(),
+      restore: vi.fn(),
+      translate: vi.fn(),
+      rotate: vi.fn(),
+      setLineDash: vi.fn(),
+      drawImage: vi.fn(),
+      measureText: (text: string) => ({ width: text.length * 10 }) as TextMetrics,
+      fillText: (text: string) => { drawnTexts.push(text) },
+      fillStyle: '',
+      strokeStyle: '',
+      lineWidth: 1,
+      font: '',
+      textAlign: 'left',
+      globalAlpha: 1,
+      shadowColor: '',
+      shadowBlur: 0,
+      shadowOffsetY: 0,
+    } as unknown as CanvasRenderingContext2D
+
+    const getContextSpy = vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(fakeCtx)
+    const toDataUrlSpy = vi.spyOn(HTMLCanvasElement.prototype, 'toDataURL').mockReturnValue('data:image/png;base64,AAAA')
+    const anchorClickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
+    const OriginalImage = globalThis.Image
+    class ImmediateErrorImage {
+      crossOrigin = ''
+      naturalWidth = 0
+      naturalHeight = 0
+      onload: (() => void) | null = null
+      onerror: (() => void) | null = null
+      set src(_val: string) {
+        queueMicrotask(() => this.onerror?.())
+      }
+    }
+    vi.stubGlobal('Image', ImmediateErrorImage)
+
+    try {
+      const wideFrontCases = [
+        { name: '25w', start: '2026-07-08', end: '2026-12-27' },
+        { name: '30w', start: '2026-06-03', end: '2026-12-27' },
+        { name: '48w', start: '2026-02-02', end: '2026-12-30' },
+        { name: '49w-jan31', start: '2026-01-31', end: '2026-12-30' },
+        { name: '53w-full', start: '2026-01-01', end: '2026-12-31' },
+      ] as const
+
+      for (const tc of wideFrontCases) {
+        const recapWide = makeSampleRecap()
+        recapWide.personal.daily_curve = makeDailyCurveRange(tc.start, tc.end)
+        recapWide.personal.peak_day = {
+          date: '2026-11-26',
+          requests: 9709,
+          total_tokens: 1_500_000_000,
+          output_tokens: 3_000_000,
+          top_model: 'gpt-6.3-astra',
+          top_model_requests: 8200,
+        }
+        recapWide.personal.streak = { len: 30, start_date: '2026-11-25', end_date: '2026-12-24' }
+        drawnTexts.length = 0
+        circles.length = 0
+
+        const file = await exportKeepsakePng({ recap: recapWide, isBack: false })
+        expect(file).toBe('abc-aether-2026-keepsake.png')
+
+        // Heatmap grid dots live in y in [320..520]; divider 1 is at y = 214 + 298 = 512 (top edge 511)
+        const gridDots = circles.filter(c => c.kind === 'fill' && c.y >= 320 && c.y <= 520)
+        const gridRings = circles.filter(c => c.kind === 'stroke' && c.y >= 320 && c.y <= 520)
+        expect(gridDots.length, tc.name).toBeGreaterThan(100)
+        expect(gridRings.length, tc.name).toBe(2)
+
+        const uniqueRowYs = Array.from(new Set(gridDots.map(c => c.y))).sort((a, b) => a - b)
+        expect(uniqueRowYs.length, tc.name).toBe(7)
+        const canvasPitch = uniqueRowYs[1] - uniqueRowYs[0]
+        expect(canvasPitch, tc.name).toBeLessThanOrEqual(27)
+
+        // Bottom-most dot & ring must stay cleanly above divider line y = 512 (>= 6px safety margin)
+        const maxDotBottom = Math.max(...gridDots.map(c => c.y + c.r))
+        const maxRingBottom = Math.max(...gridRings.map(c => c.y + c.r + c.lineWidth / 2))
+        expect(maxDotBottom, tc.name).toBeLessThanOrEqual(504)
+        expect(maxRingBottom, tc.name).toBeLessThanOrEqual(506)
+
+        // Highlight ring outer radius must remain strictly < pitch / 2 so adjacent rings never intersect
+        for (const ring of gridRings) {
+          expect(ring.r + ring.lineWidth / 2, tc.name).toBeLessThan(canvasPitch / 2)
+        }
+
+        if (tc.name === '49w-jan31') {
+          expect(drawnTexts).toContain('2月')
+          expect(drawnTexts).toContain('12月')
+          expect(drawnTexts).toContain('2026 年度活跃热力图（1 月 – 12 月）')
+        }
+        if (tc.name === '53w-full') {
+          expect(drawnTexts).toContain('1月')
+          expect(drawnTexts).toContain('12月')
+        }
+      }
+
+      // 12-month back dense export (admin: includes company cost KPIs; non-admin: zero company dollar figures)
+      const recapBack = makeSampleRecap()
+      recapBack.company.total_tokens = 1_324_300_000_000
+      recapBack.company.total_requests = 10_984_321
+      recapBack.company.monthly_family_shares = Array.from({ length: 12 }, (_, idx) => ({
+        ym: `2026-${String(idx + 1).padStart(2, '0')}`,
+        gpt_pct: 50,
+        deepseek_pct: 35,
+        claude_pct: 10,
+        gemini_pct: 5,
+      }))
+      drawnTexts.length = 0
+      const fileBackAdmin = await exportKeepsakePng({ recap: recapBack, isBack: true })
+      expect(fileBackAdmin).toBe('abc-aether-2026-state-of-ai.png')
+      expect(drawnTexts).toContain('ABC 1 → 12 月主力份额迁徙')
+      expect(drawnTexts).toContain('1.32T')
+      expect(drawnTexts).toContain('官网直连官方价')
+      expect(drawnTexts.some(t => t.includes('ABC 实付'))).toBe(true)
+      expect(drawnTexts).toContain('$50,000')
+      expect(drawnTexts).toContain('$2,500')
+      for (let m = 1; m <= 12; m++) {
+        expect(drawnTexts).toContain(`${m}月`)
+      }
+
+      const recapBackNonAdmin = makeSampleRecap({
+        identity: { user_id: 'u2', username: 'bob', display_name: 'Bob', is_admin: false },
+        admin_only: null,
+      })
+      recapBackNonAdmin.company.total_tokens = 1_324_300_000_000
+      recapBackNonAdmin.company.total_requests = 10_984_321
+      recapBackNonAdmin.company.monthly_family_shares = recapBack.company.monthly_family_shares
+      drawnTexts.length = 0
+      const fileBackUser = await exportKeepsakePng({ recap: recapBackNonAdmin, isBack: true })
+      expect(fileBackUser).toBe('abc-aether-2026-state-of-ai.png')
+      expect(drawnTexts).toContain('1.32T')
+      expect(drawnTexts).toContain('全年总消耗 Token')
+      expect(drawnTexts).toContain('1,098 万次')
+      expect(drawnTexts).toContain('全年总探索对话')
+      expect(drawnTexts).toContain('142 位')
+      expect(drawnTexts).toContain('并肩同行的 ABC 伙伴')
+      const joinedUserTexts = drawnTexts.join(' | ')
+      expect(joinedUserTexts).not.toContain('$')
+      expect(joinedUserTexts).not.toContain('官网直连官方价')
+      expect(joinedUserTexts).not.toContain('ABC 实付')
+      expect(joinedUserTexts).not.toContain('全年净省')
+      expect(joinedUserTexts).not.toContain('无缓存原价')
+    } finally {
+      vi.stubGlobal('Image', OriginalImage)
+      getContextSpy.mockRestore()
+      toDataUrlSpy.mockRestore()
+      anchorClickSpy.mockRestore()
+    }
+  })
+
+  it('hides all company cost KPIs on Card 05 back for non-admin while preserving technical metrics and admin full view', () => {
+    // Non-admin view: zero company dollar amounts / cost labels, preserves tokens, requests, users & family trends
+    const nonAdminRecap = makeSampleRecap({
+      identity: { user_id: 'u2', username: 'bob', display_name: 'Bob', is_admin: false },
+      admin_only: null,
+    })
+    nonAdminRecap.company.total_tokens = 1_324_300_000_000
+    nonAdminRecap.company.total_requests = 10_984_321
+
+    const userRoot = document.createElement('div')
+    document.body.appendChild(userRoot)
+    const userApp = createApp({
+      setup: () => () => h(Card05Keepsake, {
+        recap: nonAdminRecap,
+        cycles: buildRecapFigurineCycles(nonAdminRecap),
+        flipped: true,
+      }),
+    })
+    userApp.mount(userRoot)
+    mountedApps.push({ app: userApp, root: userRoot })
+
+    const userKpiBoxes = Array.from(userRoot.querySelectorAll('.flip-back .back-kpi-box'))
+    expect(userKpiBoxes).toHaveLength(3)
+    expect(userKpiBoxes[0].textContent).toContain('1.32T')
+    expect(userKpiBoxes[0].textContent).toContain('全年总消耗 Token')
+    expect(userKpiBoxes[0].textContent).toContain('主力 GPT 占 60.0%')
+    expect(userKpiBoxes[1].textContent).toContain('1,098 万次')
+    expect(userKpiBoxes[1].textContent).toContain('全年总探索对话')
+    expect(userKpiBoxes[1].textContent).toContain('统计跨度 09.17–12.27')
+    expect(userKpiBoxes[2].textContent).toContain('142 位')
+    expect(userKpiBoxes[2].textContent).toContain('并肩同行的 ABC 伙伴')
+    expect(userKpiBoxes[2].textContent).toContain('全员共享 Aether 算力底座')
+
+    const userBackText = userRoot.querySelector('.flip-back')?.textContent ?? ''
+    expect(userBackText).not.toContain('$')
+    expect(userBackText).not.toContain('官网直连官方价')
+    expect(userBackText).not.toContain('无缓存原价')
+    expect(userBackText).not.toContain('ABC 实付')
+    expect(userBackText).not.toContain('全年净省')
+    expect(userBackText).not.toContain('50,000')
+    expect(userBackText).not.toContain('200,000')
+    expect(userBackText).not.toContain('2,500')
+    expect(userBackText).not.toContain('47,500')
+    expect(userRoot.querySelector('.admin-details')).toBeNull()
+
+    // Empty family_totals fallback uses neutral token subtext, and non-admin hides drawer even if admin_only exists
+    const emptyFamNonAdmin = makeSampleRecap({
+      identity: { user_id: 'u3', username: 'carol', display_name: 'Carol', is_admin: false },
+    })
+    emptyFamNonAdmin.company.family_totals = []
+    const emptyFamRoot = document.createElement('div')
+    document.body.appendChild(emptyFamRoot)
+    const emptyFamApp = createApp({
+      setup: () => () => h(Card05Keepsake, {
+        recap: emptyFamNonAdmin,
+        cycles: buildRecapFigurineCycles(emptyFamNonAdmin),
+        flipped: true,
+      }),
+    })
+    emptyFamApp.mount(emptyFamRoot)
+    mountedApps.push({ app: emptyFamApp, root: emptyFamRoot })
+    expect(emptyFamRoot.querySelector('.flip-back .back-kpi-box')?.textContent).toContain('全员 AI 算力总消耗')
+    expect(emptyFamRoot.querySelector('.admin-details')).toBeNull()
+
+    // Admin view: retains full company cost KPIs & admin drawer
+    const adminRecap = makeSampleRecap({
+      identity: { user_id: 'u1', username: 'alice', display_name: 'Alice', is_admin: true },
+    })
+    const adminRoot = document.createElement('div')
+    document.body.appendChild(adminRoot)
+    const adminApp = createApp({
+      setup: () => () => h(Card05Keepsake, {
+        recap: adminRecap,
+        cycles: buildRecapFigurineCycles(adminRecap),
+        flipped: true,
+      }),
+    })
+    adminApp.mount(adminRoot)
+    mountedApps.push({ app: adminApp, root: adminRoot })
+
+    const adminBackText = adminRoot.querySelector('.flip-back')?.textContent ?? ''
+    expect(adminBackText).toContain('官网直连官方价')
+    expect(adminBackText).toContain('ABC 实付')
+    expect(adminBackText).toContain('全年净省')
+    expect(adminBackText).toContain('$50,000')
+    expect(adminBackText).toContain('$2,500')
+    expect(adminRoot.querySelector('.admin-details')).not.toBeNull()
   })
 })

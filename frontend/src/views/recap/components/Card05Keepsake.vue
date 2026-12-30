@@ -65,6 +65,10 @@
             <div
               ref="hmPanelRef"
               class="dot-hm-panel"
+              :class="{
+                'is-wide': heatmap.isWide,
+                'is-short-span': !heatmap.isWide && heatmap.weeks <= 8,
+              }"
               @mouseleave="hoveredCell = null"
             >
               <div
@@ -161,7 +165,7 @@
                         v-if="cell.isPeak"
                         :cx="heatmap.startX + cell.col * heatmap.pitch"
                         :cy="heatmap.startY + cell.row * heatmap.pitch"
-                        :r="heatmap.radius + 2"
+                        :r="heatmap.ringRadius"
                         fill="none"
                         stroke="#F2C97D"
                         stroke-width="1.5"
@@ -171,7 +175,7 @@
                         v-else-if="cell.isStreakStart"
                         :cx="heatmap.startX + cell.col * heatmap.pitch"
                         :cy="heatmap.startY + cell.row * heatmap.pitch"
-                        :r="heatmap.radius + 2"
+                        :r="heatmap.ringRadius"
                         fill="none"
                         stroke="#BF5730"
                         stroke-width="1.25"
@@ -286,48 +290,39 @@
             </div>
 
             <div class="back-score-row">
-              <div class="back-kpi-box">
-                <div class="bk-val num">
-                  {{ globalHero }}
+              <div
+                v-for="kpi in companyKpis"
+                :key="kpi.label"
+                class="back-kpi-box"
+              >
+                <div
+                  class="bk-val num"
+                  :class="{ accent: kpi.accent }"
+                >
+                  {{ kpi.value }}
                 </div>
                 <div class="bk-lbl">
-                  ABC 总 Token
+                  {{ kpi.label }}
                 </div>
                 <div class="bk-sub">
-                  {{ fmtReqsWan(company.total_requests) }}请求 · {{ companySpan }}
-                </div>
-              </div>
-
-              <div class="back-kpi-box">
-                <div class="bk-val num">
-                  {{ fmtUsd(Math.round(company.official_with_cache), 0) }}
-                </div>
-                <div class="bk-lbl">
-                  官网直连官方价
-                </div>
-                <div class="bk-sub">
-                  无缓存原价 {{ fmtUsd(Math.round(company.official_no_cache), 0) }}
-                </div>
-              </div>
-
-              <div class="back-kpi-box">
-                <div class="bk-val accent num">
-                  {{ fmtUsd(Math.round(company.actual_paid), 0) }}
-                </div>
-                <div class="bk-lbl">
-                  ABC 实付{{ companyZhe ? `（${companyZhe}）` : '' }}
-                </div>
-                <div class="bk-sub">
-                  全年净省 {{ fmtUsd(Math.round(company.net_saved), 0) }}
+                  {{ kpi.sub }}
                 </div>
               </div>
             </div>
 
             <div class="back-mid-grid">
-              <div class="migration-box">
+              <div
+                class="migration-box"
+                :class="{ 'is-dense': isDenseMigration }"
+              >
                 <div class="mig-title">
                   <span>{{ companyMigrationTitle }}</span>
-                  <span class="mig-legend-text">GPT · DS · Claude · Gemini</span>
+                  <span class="mig-legend-text">
+                    <span class="mig-leg-item"><i style="background: #DF9158" />GPT</span>
+                    <span class="mig-leg-item"><i style="background: #4B8FB0" />DS</span>
+                    <span class="mig-leg-item"><i style="background: #C87B68" />Claude</span>
+                    <span class="mig-leg-item"><i style="background: #8288C8" />Gemini</span>
+                  </span>
                 </div>
 
                 <div
@@ -335,7 +330,7 @@
                   :key="row.ym"
                   class="mig-row"
                 >
-                  <span class="mig-mo">{{ row.ym.slice(5, 7) }} 月</span>
+                  <span class="mig-mo">{{ formatMigMonth(row.ym) }}</span>
                   <div
                     class="mig-bar"
                     :title="`GPT ${row.gpt_pct.toFixed(1)}% · DeepSeek ${row.deepseek_pct.toFixed(1)}% · Claude ${row.claude_pct.toFixed(1)}% · Gemini ${row.gemini_pct.toFixed(2)}%`"
@@ -375,7 +370,10 @@
                   <div class="fam-head">
                     <div class="fam-title-grp">
                       <span class="fam-name">{{ fam.family }}</span>
-                      <span class="fam-pct-pill">{{ fam.shareText }}</span>
+                      <span
+                        class="fam-pct-pill"
+                        :class="fam.pillClass"
+                      >{{ fam.shareText }}</span>
                     </div>
                     <span class="fam-avatar-badge">
                       <img
@@ -383,6 +381,13 @@
                         :alt="fam.family"
                       >
                     </span>
+                  </div>
+                  <div class="fam-share-track">
+                    <div
+                      v-if="fam.sharePct > 0"
+                      class="fam-share-fill"
+                      :style="{ width: `${Math.max(3.5, Math.min(100, fam.sharePct)).toFixed(1)}%`, background: fam.color }"
+                    />
                   </div>
                   <div class="fam-bottom">
                     <span class="fam-tok">{{ fam.tokenText }}</span>
@@ -402,9 +407,9 @@
                 </span>
               </div>
 
-              <!-- Admin-Only Collapsed Drawer (rendered ONLY when backend returns admin_only) -->
+              <!-- Admin-Only Collapsed Drawer (rendered ONLY for admins when backend returns admin_only) -->
               <details
-                v-if="recap.admin_only"
+                v-if="recap.identity.is_admin && recap.admin_only"
                 class="admin-details"
               >
                 <summary>[ 管理员视角 · 上游渠道与容灾明细 ]</summary>
@@ -445,14 +450,13 @@ import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import type { AnnualRecapResponse, RecapCompanyMonthlyShare, RecapFamily } from '@/api/recap'
 import { FAMILY_IDLE_AVATARS, type FigurinePose, type RecapFigurineCycles } from '../recapAssets'
 import {
+  buildCompanyOverviewKpis,
   buildHeatmapCalendar,
   fmtDateSpan,
-  fmtDiscountZhe,
   fmtFamilyReqsCompact,
   fmtFullDateDot,
   fmtInt,
   fmtLatestLateNightHour,
-  fmtReqsWan,
   fmtSharePct,
   fmtShortDateDot,
   fmtShortDateSpan,
@@ -610,7 +614,7 @@ function handleDotHover(cell: HeatmapCell) {
   const radius = heatmap.value.radius * scale
   const pad = Math.round(10 * scale)
   const rawLeft = wrap.offsetLeft + cx
-  const panelWidth = panel.offsetWidth || Math.round(656 * scale)
+  const panelWidth = panel.offsetWidth || Math.round((heatmap.value.isWide ? 952 : 778) * scale)
   const top = isTopRows
     ? wrap.offsetTop + cy + radius + Math.round(8 * scale)
     : wrap.offsetTop + cy - radius - Math.round(6 * scale)
@@ -648,13 +652,14 @@ watch(() => props.recap, () => {
 
 // ABC back metrics
 const company = computed(() => props.recap.company)
-const globalHero = computed(() => fmtTokensHero(company.value.total_tokens))
-const companySpan = computed(() =>
-  fmtShortDateSpan(company.value.first_date, company.value.last_date) || String(props.recap.year)
-)
-const companyZhe = computed(() => fmtDiscountZhe(company.value, 'short'))
+const companyKpis = computed(() => buildCompanyOverviewKpis(props.recap))
 
-const displayedMonthlyShares = computed(() => company.value.monthly_family_shares.slice(-6))
+const displayedMonthlyShares = computed(() =>
+  company.value.monthly_family_shares
+    .slice()
+    .sort((a, b) => a.ym.localeCompare(b.ym))
+)
+const isDenseMigration = computed(() => displayedMonthlyShares.value.length > 6)
 const companyMigrationTitle = computed(() => {
   const rows = displayedMonthlyShares.value
   if (rows.length >= 2) {
@@ -662,6 +667,12 @@ const companyMigrationTitle = computed(() => {
   }
   return 'ABC 月度主力份额迁徙'
 })
+
+function formatMigMonth(ym: string): string {
+  const num = Number(ym.slice(5, 7))
+  if (Number.isFinite(num) && num > 0) return `${num}月`
+  return `${ym.slice(5, 7)}月`
+}
 
 function leadShareTag(row: RecapCompanyMonthlyShare): string {
   const pairs: Array<[string, number]> = [
@@ -674,14 +685,25 @@ function leadShareTag(row: RecapCompanyMonthlyShare): string {
   return `${pairs[0][0]} ${Math.round(pairs[0][1])}%`
 }
 
+const FAMILY_VISUAL_META: Record<RecapFamily, { color: string; pillClass: string }> = {
+  GPT: { color: '#DF9158', pillClass: 'is-gpt' },
+  DeepSeek: { color: '#4B8FB0', pillClass: 'is-ds' },
+  Claude: { color: '#C87B68', pillClass: 'is-claude' },
+  Gemini: { color: '#8288C8', pillClass: 'is-gemini' },
+}
+
 const familyCards = computed(() => {
   const order: RecapFamily[] = ['GPT', 'DeepSeek', 'Claude', 'Gemini']
   const byName = new Map(company.value.family_totals.map(item => [item.family, item]))
   return order.map((family) => {
     const stat = byName.get(family)
+    const visual = FAMILY_VISUAL_META[family]
     return {
       family,
       avatar: FAMILY_IDLE_AVATARS[family],
+      color: visual.color,
+      pillClass: visual.pillClass,
+      sharePct: stat?.share_pct ?? 0,
       shareText: fmtSharePct(stat?.share_pct ?? 0),
       tokenText: fmtTokensHero(stat?.tokens ?? 0),
       reqText: fmtFamilyReqsCompact(stat?.requests ?? 0),

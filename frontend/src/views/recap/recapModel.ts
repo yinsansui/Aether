@@ -61,14 +61,53 @@ export interface SeasonFamilyShares {
 
 export interface SeasonColumn {
   ym: string
+  monthNum: number
   monthLabel: string
   totalRequests: number
   leadModel: string | null
   leadFamily: RecapFamily | null
   familyReqs: SeasonFamilyShares
+  isPeakMonth: boolean
   note: string
   badge: string
   badgeClass: 'badge-lake' | 'badge-apricot' | 'badge-rose' | 'badge-indigo' | 'badge-neutral'
+}
+
+export type SeasonDisplayMode = 'single-row' | 'two-row' | 'quarterly'
+
+export interface SeasonQuarterMonthTrack {
+  ym: string
+  monthNum: number
+  monthLabel: string
+  totalRequests: number
+  leadModel: string | null
+  leadModelShort: string
+  leadFamily: RecapFamily | null
+  familyReqs: SeasonFamilyShares
+  tooltipText: string
+}
+
+export interface SeasonQuarterCard {
+  quarter: 1 | 2 | 3 | 4
+  quarterTag: string
+  rangeLabel: string
+  totalRequests: number
+  leadModel: string | null
+  leadFamily: RecapFamily | null
+  familyReqs: SeasonFamilyShares
+  months: SeasonQuarterMonthTrack[]
+  isPeakQuarter: boolean
+  note: string
+  badge: string
+  badgeClass: SeasonColumn['badgeClass']
+}
+
+export interface SeasonDisplayModel {
+  mode: SeasonDisplayMode
+  activeMonthCount: number
+  twoRowCols: 3 | 4
+  columns: SeasonColumn[]
+  quarters: SeasonQuarterCard[]
 }
 
 export interface HeatmapCell {
@@ -92,11 +131,13 @@ export interface HeatmapMonthLabel {
 export interface HeatmapCalendar {
   cells: HeatmapCell[]
   weeks: number
+  isWide: boolean
   activeSpanDays: number
   monthLabels: HeatmapMonthLabel[]
   spanTitle: string
   pitch: number
   radius: number
+  ringRadius: number
   startX: number
   startY: number
   svgWidth: number
@@ -108,6 +149,13 @@ export interface RankDisplay {
   showingExact: boolean
   primary: string
   percentileText: string
+}
+
+export interface CompanyOverviewKpi {
+  value: string
+  label: string
+  sub: string
+  accent: boolean
 }
 
 export interface PostcardCanvasLayout {
@@ -484,6 +532,7 @@ export function fmtUsd(n: number | null | undefined, decimals = 2): string {
 
 export function fmtTokensShort(tokens: number | null | undefined): string {
   const t = safeNonNegative(tokens)
+  if (t >= 999.995e9) return `${(t / 1e12).toFixed(2)}T`
   if (t >= 1e9) return `${(t / 1e9).toFixed(2)}B`
   if (t >= 1e6) return `${(t / 1e6).toFixed(1)}M`
   if (t >= 1e3) return `${(t / 1e3).toFixed(1)}K`
@@ -492,6 +541,7 @@ export function fmtTokensShort(tokens: number | null | undefined): string {
 
 export function fmtTokensHero(tokens: number | null | undefined): string {
   const t = safeNonNegative(tokens)
+  if (t >= 999.95e9) return `${(t / 1e12).toFixed(2)}T`
   if (t >= 1e8) return `${(t / 1e9).toFixed(1)}B`
   if (t >= 1e5) return `${(t / 1e6).toFixed(1)}M`
   if (t >= 1e3) return `${(t / 1e3).toFixed(1)}K`
@@ -513,6 +563,7 @@ export function fmtReqsWan(reqs: number | null | undefined): string {
 
 export function fmtFamilyReqsCompact(reqs: number | null | undefined): string {
   const r = safeNonNegative(reqs)
+  if (r >= 10_000_000) return `${Math.round(r / 10_000).toLocaleString('en-US')}万次`
   if (r >= 10_000) return `${(r / 10_000).toFixed(1)}万次`
   return `${fmtInt(r)}次`
 }
@@ -848,8 +899,58 @@ export function buildModelBillDisplay(bills: readonly RecapModelBill[] | null | 
   }
 }
 
+function resolveSeasonBadgeClass(leadFamily: RecapFamily | null): SeasonColumn['badgeClass'] {
+  if (leadFamily === 'DeepSeek') return 'badge-lake'
+  if (leadFamily === 'Claude') return 'badge-rose'
+  if (leadFamily === 'Gemini') return 'badge-indigo'
+  if (leadFamily === 'GPT') return 'badge-apricot'
+  return 'badge-neutral'
+}
+
+function parseYmMonthNumber(ym: string): number {
+  const parsed = Number(ym.slice(5, 7))
+  return Number.isFinite(parsed) && parsed >= 1 && parsed <= 12 ? parsed : 0
+}
+
+function formatMonthLabelNoZero(ym: string, withSpace = true): string {
+  const num = parseYmMonthNumber(ym)
+  if (num > 0) return withSpace ? `${num} 月` : `${num}月`
+  return withSpace ? `${ym} 月` : `${ym}月`
+}
+
+function formatShortModelLabel(model: string | null): string {
+  if (!model) return '其他模型'
+  return model.replace(/-20\d{6}$/, '')
+}
+
+function formatMonthTrackTooltip(
+  monthNum: number,
+  totalRequests: number,
+  leadModel: string | null,
+  familyReqs: SeasonFamilyShares
+): string {
+  const parts: string[] = [
+    `${monthNum > 0 ? `${monthNum} 月` : '当月'} · ${fmtInt(totalRequests)} 次`,
+    `主力 ${leadModel ?? '其他模型'}`,
+  ]
+  const famTotal = familyReqs.DeepSeek + familyReqs.GPT + familyReqs.Claude + familyReqs.Gemini
+  const denom = totalRequests > 0 ? totalRequests : famTotal
+  const famParts: string[] = []
+  const order: Array<keyof SeasonFamilyShares> = ['DeepSeek', 'GPT', 'Claude', 'Gemini']
+  for (const fam of order) {
+    const reqs = familyReqs[fam]
+    if (reqs > 0 && denom > 0) {
+      famParts.push(`${fam} ${((reqs / denom) * 100).toFixed(1)}%`)
+    }
+  }
+  if (famParts.length > 0) {
+    parts.push(famParts.join(' / '))
+  }
+  return parts.join(' · ')
+}
+
 /**
- * 动态构建模型四季月度列（完全依据真实活跃月份，处理仅 Other 月份与首月模型占比）
+ * 动态构建模型四季月度列（完全依据真实活跃月份，统一去前导零月份标签，处理仅 Other 月份与首月模型占比）
  */
 export function buildSeasonColumns(
   monthlyModels: readonly RecapMonthlyModels[] | null | undefined,
@@ -869,8 +970,8 @@ export function buildSeasonColumns(
       }
     }
 
-    const monthNum = month.ym.slice(5, 7) || month.ym
-    const monthLabel = `${monthNum} 月`
+    const monthNum = parseYmMonthNumber(month.ym)
+    const monthLabel = formatMonthLabelNoZero(month.ym, true)
     const leadFamily: RecapFamily | null = month.lead_family ?? null
     const leadModel: string | null = month.lead_model ?? null
     const leadSharePct = Math.min(100, safeNonNegative(month.lead_share_pct))
@@ -912,35 +1013,228 @@ export function buildSeasonColumns(
       note = `${leadModel} 稳居当月主力，占比 ${shareStr}`
     }
 
-    const badgeClass: SeasonColumn['badgeClass'] =
-      leadFamily === 'DeepSeek'
-        ? 'badge-lake'
-        : leadFamily === 'Claude'
-          ? 'badge-rose'
-          : leadFamily === 'Gemini'
-            ? 'badge-indigo'
-            : leadFamily === 'GPT'
-              ? 'badge-apricot'
-              : 'badge-neutral'
-
     return {
       ym: month.ym,
+      monthNum,
       monthLabel,
       totalRequests: safeNonNegative(month.total_requests),
       leadModel,
       leadFamily,
       familyReqs: fams,
+      isPeakMonth,
       note,
       badge,
-      badgeClass,
+      badgeClass: resolveSeasonBadgeClass(leadFamily),
     }
   })
 }
 
 /**
+ * Card 02 模型四季流转三档渐进自适应视图模型：
+ * - 1–4 活跃月（single-row）：单行 1–4 列舒展大卡，带 → 箭头与完整 note；
+ * - 5–8 活跃月（two-row）：双行逐月精致卡（5–6 月 3 列 / 7–8 月 4 列，奇数月第二行自动居中）；
+ * - 9–12 活跃月（quarterly）：Q1–Q4 四季聚合大卡（仅渲染有数据季度，每卡内嵌 1–3 条逐月微轨）。
+ */
+export function buildSeasonDisplayModel(
+  monthlyModels: readonly RecapMonthlyModels[] | null | undefined,
+  peakDay: RecapPeakDay | null
+): SeasonDisplayModel {
+  const columns = buildSeasonColumns(monthlyModels, peakDay)
+  const activeMonthCount = columns.length
+
+  if (activeMonthCount <= 4) {
+    return {
+      mode: 'single-row',
+      activeMonthCount,
+      twoRowCols: 3,
+      columns,
+      quarters: [],
+    }
+  }
+
+  if (activeMonthCount <= 8) {
+    return {
+      mode: 'two-row',
+      activeMonthCount,
+      twoRowCols: activeMonthCount <= 6 ? 3 : 4,
+      columns,
+      quarters: [],
+    }
+  }
+
+  const rawByYm = new Map(
+    (monthlyModels ?? []).filter(m => m && m.total_requests > 0).map(m => [m.ym, m])
+  )
+
+  const bucketMap = new Map<1 | 2 | 3 | 4, SeasonColumn[]>()
+  for (const col of columns) {
+    const m = col.monthNum >= 1 && col.monthNum <= 12 ? col.monthNum : 1
+    const q = (Math.floor((m - 1) / 3) + 1) as 1 | 2 | 3 | 4
+    const list = bucketMap.get(q)
+    if (list) {
+      list.push(col)
+    } else {
+      bucketMap.set(q, [col])
+    }
+  }
+
+  const activeQuarters = ([1, 2, 3, 4] as const).filter(q => (bucketMap.get(q)?.length ?? 0) > 0)
+
+  const quarters: SeasonQuarterCard[] = activeQuarters.map((quarter, qIdx) => {
+    const qCols = bucketMap.get(quarter) ?? []
+    const totalRequests = qCols.reduce((sum, col) => sum + col.totalRequests, 0)
+    const familyReqs: SeasonFamilyShares = { DeepSeek: 0, GPT: 0, Claude: 0, Gemini: 0 }
+    const modelReqTotals = new Map<string, number>()
+
+    for (const col of qCols) {
+      familyReqs.DeepSeek += col.familyReqs.DeepSeek
+      familyReqs.GPT += col.familyReqs.GPT
+      familyReqs.Claude += col.familyReqs.Claude
+      familyReqs.Gemini += col.familyReqs.Gemini
+      const raw = rawByYm.get(col.ym)
+      for (const item of raw?.models ?? []) {
+        if (!item.model) continue
+        modelReqTotals.set(item.model, (modelReqTotals.get(item.model) ?? 0) + safeNonNegative(item.requests))
+      }
+    }
+
+    const sortedModels = Array.from(modelReqTotals.entries()).sort((a, b) => b[1] - a[1])
+
+    let leadModel: string | null = sortedModels[0]?.[0] ?? null
+    const leadModelReqs = sortedModels[0]?.[1] ?? 0
+
+    let leadFamily: RecapFamily | null = null
+    const classifiedLead = classifyModelFamily(leadModel)
+    if (classifiedLead !== 'Other') {
+      leadFamily = classifiedLead
+    } else {
+      const topFamEntry = (Object.entries(familyReqs) as Array<[RecapFamily, number]>)
+        .filter(([, reqs]) => reqs > 0)
+        .sort((a, b) => b[1] - a[1])[0]
+      leadFamily = topFamEntry?.[0] ?? null
+    }
+    if (!leadFamily) {
+      leadModel = null
+    }
+
+    const leadSharePct = totalRequests > 0 && leadModelReqs > 0
+      ? Math.min(100, (leadModelReqs / totalRequests) * 100)
+      : 0
+    const shareStr = `${leadSharePct.toFixed(1)}%`
+
+    const activeFams = (Object.entries(familyReqs) as Array<[RecapFamily, number]>)
+      .filter(([, v]) => v > 0)
+      .sort((a, b) => b[1] - a[1])
+
+    const isPeakQuarter = qCols.some(col => col.isPeakMonth)
+    const orderedLeads = qCols.map(c => c.leadModel).filter((m): m is string => Boolean(m))
+    const distinctLeads = Array.from(new Set(orderedLeads))
+    const firstLead = orderedLeads[0] ?? null
+    const lastLead = orderedLeads[orderedLeads.length - 1] ?? null
+    const hasLeadSwitch = distinctLeads.length >= 2
+    const isRoundTripSwitch = hasLeadSwitch && firstLead !== null && firstLead === lastLead
+    const midSwitchLead = isRoundTripSwitch
+      ? (orderedLeads.find(m => m !== firstLead) ?? null)
+      : null
+
+    let badge: string
+    let note: string
+    if (isPeakQuarter && peakDay) {
+      const peakShort = fmtShortDateDot(peakDay.date)
+      badge = `${peakShort} 巅峰`
+      note = peakDay.top_model && peakDay.top_model_requests > 0
+        ? `${peakShort} 巅峰 ${fmtInt(peakDay.requests)} 次，${peakDay.top_model} 单日占 ${fmtInt(peakDay.top_model_requests)} 次`
+        : `${peakShort} 创下全年单日巅峰 ${fmtInt(peakDay.requests)} 次`
+    } else if (!leadFamily || !leadModel) {
+      badge = qIdx === 0 ? '探索起步' : '多元探索'
+      note = qIdx === 0
+        ? `首季通过其他模型完成 ${fmtInt(totalRequests)} 次探索`
+        : `本季通过其他模型累计完成 ${fmtInt(totalRequests)} 次调用`
+    } else if (qIdx === 0) {
+      badge = '起步主力'
+      if (isRoundTripSwitch && firstLead && midSwitchLead) {
+        note = `由 ${firstLead} 起步，季中试探 ${midSwitchLead} 后回切 ${firstLead}`
+      } else if (hasLeadSwitch && firstLead && lastLead) {
+        note = `由 ${firstLead} 轻快起步，季末流转至 ${lastLead}，稳步建立节奏`
+      } else {
+        note = `${leadModel} 轻快起步，占本季 ${shareStr} 调用`
+      }
+    } else if (isRoundTripSwitch && firstLead && midSwitchLead) {
+      badge = activeFams.length >= 3 ? '多模型磨合' : '双引擎切换'
+      note = leadSharePct > 0
+        ? `季中试探 ${midSwitchLead} 后回切 ${firstLead}，${leadModel} 占本季 ${shareStr}`
+        : `季中试探 ${midSwitchLead} 后回切 ${firstLead}，按场景灵活协同`
+    } else if (hasLeadSwitch && firstLead && lastLead) {
+      badge = activeFams.length >= 3 ? '多模型磨合' : '双引擎切换'
+      note = leadSharePct > 0
+        ? `从 ${firstLead} 切换至 ${lastLead}，${leadModel} 占本季 ${shareStr}`
+        : `从 ${firstLead} 切换至 ${lastLead}，按场景灵活协同`
+    } else if (activeFams.length >= 2) {
+      badge = '稳定主力'
+      const others = activeFams
+        .filter(([f]) => f !== leadFamily)
+        .slice(0, 2)
+        .map(([f]) => f)
+        .join(' / ')
+      note = `${leadModel} 稳居本季主力（${shareStr}），辅以 ${others} 协同`
+    } else {
+      badge = '稳定主力'
+      note = `${leadModel} 稳居本季主力，占比 ${shareStr}`
+    }
+
+    const firstM = qCols[0]?.monthNum ?? (quarter - 1) * 3 + 1
+    const lastM = qCols[qCols.length - 1]?.monthNum ?? quarter * 3
+    const quarterTag = `Q${quarter}`
+    const rangeLabel = firstM === lastM ? `${firstM} 月` : `${firstM}–${lastM} 月`
+
+    const months: SeasonQuarterMonthTrack[] = qCols.map(col => ({
+      ym: col.ym,
+      monthNum: col.monthNum,
+      monthLabel: formatMonthLabelNoZero(col.ym, false),
+      totalRequests: col.totalRequests,
+      leadModel: col.leadModel,
+      leadModelShort: formatShortModelLabel(col.leadModel),
+      leadFamily: col.leadFamily,
+      familyReqs: col.familyReqs,
+      tooltipText: formatMonthTrackTooltip(
+        col.monthNum,
+        col.totalRequests,
+        col.leadModel,
+        col.familyReqs
+      ),
+    }))
+
+    return {
+      quarter,
+      quarterTag,
+      rangeLabel,
+      totalRequests,
+      leadModel,
+      leadFamily,
+      familyReqs,
+      months,
+      isPeakQuarter,
+      note,
+      badge,
+      badgeClass: resolveSeasonBadgeClass(leadFamily),
+    }
+  })
+
+  return {
+    mode: 'quarterly',
+    activeMonthCount,
+    twoRowCols: 4,
+    columns,
+    quarters,
+  }
+}
+
+/**
  * 按真实 daily_curve 动态构建锐利纯矢量 SVG 圆点热力图日历矩阵：
+ * - weeks <= 24：左右大圆点结构；weeks > 24（isWide）：GitHub 风格全宽上下结构，保证 48–53 周零针点、高亮环不压邻点；
  * - activeSpanDays 严格为用户首末活跃日自然跨度，不计周对齐补位；
- * - 补位格（早于首活跃日、晚于末活跃日或跨出目标年份）标记 isPadding: true，不可悬停且不污染月标签。
+ * - 补位格（早于首活跃日、晚于末活跃日或跨出目标年份）标记 isPadding: true，不可悬停且不污染月标签；
+ * - 修复首月仅占 <= 2 天且与次月同列/过近（如 2026-01-31 周六）时吞掉次月（2月）标签的问题。
  */
 export function buildHeatmapCalendar(
   dailyCurve: readonly RecapDailyPoint[] | null | undefined,
@@ -984,6 +1278,7 @@ export function buildHeatmapCalendar(
 
   const gridDays = Math.max(7, Math.round((alignedEndUtc - alignedStartUtc) / 86_400_000) + 1)
   const weeks = Math.max(1, Math.ceil(gridDays / 7))
+  const isWide = weeks > 24
 
   const sortedMetrics = positiveMetrics.slice().sort((a, b) => a - b)
   const quantile = (q: number): number => {
@@ -997,6 +1292,7 @@ export function buildHeatmapCalendar(
 
   const cells: HeatmapCell[] = []
   const seenMonths = new Set<number>()
+  const monthActiveDays = new Map<number, number>()
   const rawMonthLabels: HeatmapMonthLabel[] = []
   const firstMonth = new Date(minUtc).getUTCMonth() + 1
   const lastMonth = new Date(maxUtc).getUTCMonth() + 1
@@ -1009,7 +1305,6 @@ export function buildHeatmapCalendar(
     const dt = new Date(utc)
     const cellYear = dt.getUTCFullYear()
     const month = dt.getUTCMonth() + 1
-    const day = dt.getUTCDate()
     const col = Math.floor(i / 7)
     const row = i % 7
     const iso = fmtIsoFromUtc(utc)
@@ -1017,10 +1312,8 @@ export function buildHeatmapCalendar(
     const isPadding = !hasPoints || utc < minUtc || utc > maxUtc || cellYear !== year
 
     if (cellYear === year && !isPadding) {
-      if (!seenMonths.has(firstMonth) && month === firstMonth) {
-        seenMonths.add(firstMonth)
-        rawMonthLabels.push({ month: firstMonth, label: `${firstMonth}月`, col })
-      } else if (day === 1 && !seenMonths.has(month)) {
+      monthActiveDays.set(month, (monthActiveDays.get(month) ?? 0) + 1)
+      if (!seenMonths.has(month)) {
         seenMonths.add(month)
         rawMonthLabels.push({ month, label: `${month}月`, col })
       }
@@ -1059,35 +1352,58 @@ export function buildHeatmapCalendar(
     })
   }
 
-  let pitch = 22
-  let radius = 8
-  const startX = 34
-  const startY = 30
-  if (weeks > 36) {
-    pitch = 8.4
-    radius = 3.1
-  } else if (weeks > 26) {
-    pitch = 11
-    radius = 4.2
-  } else if (weeks > 20) {
-    pitch = 14
-    radius = 5.2
-  } else if (weeks > 16) {
-    pitch = 18
-    radius = 6.5
+  let startX: number
+  let startY: number
+  let rightPad: number
+  let pitch: number
+  let rawRadius: number
+
+  if (isWide) {
+    startX = 28
+    startY = 28
+    rightPad = 22
+    const maxSpan = 890 - startX - rightPad
+    pitch = Number(Math.min(22, Math.max(15.2, maxSpan / Math.max(1, weeks - 1))).toFixed(2))
+    rawRadius = Number(Math.min(7.8, Math.max(5.3, pitch * 0.35)).toFixed(2))
+  } else {
+    startX = 34
+    startY = 30
+    if (weeks <= 16) {
+      pitch = 22
+      rawRadius = 8
+    } else {
+      pitch = Number(Math.min(21, Math.max(18, 412 / Math.max(1, weeks - 1))).toFixed(2))
+      rawRadius = Number(Math.min(7.5, Math.max(6.4, pitch * 0.355)).toFixed(2))
+    }
+    rightPad = Math.max(18, Math.ceil(rawRadius + 6))
   }
 
+  // Constrain highlight ring outer radius (ringRadius + half stroke 0.75) strictly below pitch / 2
+  // so adjacent peak & streak-start cells never intersect each other or touch neighbor dots.
+  const ringRadius = Number(Math.min(rawRadius + 2, pitch / 2 - 0.95).toFixed(2))
+  const radius = Number(Math.min(rawRadius, ringRadius - 1.8).toFixed(2))
+
   const minColGap = Math.max(2, Math.ceil(28 / pitch))
+  const candidateLabels = rawMonthLabels.slice()
+  if (candidateLabels.length >= 2) {
+    const first = candidateLabels[0]
+    const second = candidateLabels[1]
+    const firstMonthDays = monthActiveDays.get(first.month) ?? 0
+    if (firstMonthDays <= 2 && second.col - first.col < minColGap) {
+      candidateLabels.shift()
+    }
+  }
+
   const monthLabels: HeatmapMonthLabel[] = []
-  for (const item of rawMonthLabels) {
+  for (const item of candidateLabels) {
     const prev = monthLabels[monthLabels.length - 1]
     if (!prev || item.col - prev.col >= minColGap) {
       monthLabels.push(item)
     }
   }
 
-  const svgWidth = Math.round(startX + (weeks - 1) * pitch + Math.max(14, radius + 6))
-  const svgHeight = Math.round(startY + 6 * pitch + Math.max(12, radius + 4))
+  const svgWidth = Math.round(startX + (weeks - 1) * pitch + rightPad)
+  const svgHeight = Math.round(startY + 6 * pitch + Math.max(12, ringRadius + 4))
   const spanTitle = firstMonth === lastMonth
     ? `${year} 年度活跃热力图（${firstMonth} 月）`
     : `${year} 年度活跃热力图（${firstMonth} 月 – ${lastMonth} 月）`
@@ -1095,11 +1411,13 @@ export function buildHeatmapCalendar(
   return {
     cells,
     weeks,
+    isWide,
     activeSpanDays,
     monthLabels,
     spanTitle,
     pitch,
     radius,
+    ringRadius,
     startX,
     startY,
     svgWidth,
@@ -1140,6 +1458,70 @@ export function formatRankDisplay(rank: RecapRank, showExactRank = false): RankD
     primary: `超越 ${percentileText}% ABC 伙伴`,
     percentileText,
   }
+}
+
+/**
+ * 构建 Card 05 背面顶部 3 张全司总览 KPI 卡（Vue DOM 与 1600×1000 PNG 导出共用单一事实源）：
+ * - 管理员（is_admin === true）：完整保留全司总 Token、官网直连官方价、ABC 实付（含折数与全年净省）；
+ * - 非管理员（!is_admin）：零全司金额字段，展示全年总消耗 Token、全年总探索对话、并肩同行的 ABC 伙伴。
+ */
+export function buildCompanyOverviewKpis(recap: AnnualRecapResponse): CompanyOverviewKpi[] {
+  const company = recap.company
+  const globalHero = fmtTokensHero(company.total_tokens)
+  const companySpan = fmtShortDateSpan(company.first_date, company.last_date) || String(recap.year)
+
+  if (recap.identity.is_admin) {
+    const companyZhe = fmtDiscountZhe(company, 'short')
+    return [
+      {
+        value: globalHero,
+        label: 'ABC 总 Token',
+        sub: `${fmtReqsWan(company.total_requests)}请求 · ${companySpan}`,
+        accent: false,
+      },
+      {
+        value: fmtUsd(Math.round(company.official_with_cache), 0),
+        label: '官网直连官方价',
+        sub: `无缓存原价 ${fmtUsd(Math.round(company.official_no_cache), 0)}`,
+        accent: false,
+      },
+      {
+        value: fmtUsd(Math.round(company.actual_paid), 0),
+        label: companyZhe ? `ABC 实付（${companyZhe}）` : 'ABC 实付',
+        sub: `全年净省 ${fmtUsd(Math.round(company.net_saved), 0)}`,
+        accent: true,
+      },
+    ]
+  }
+
+  const topFamily = company.family_totals
+    .filter(item => safeNonNegative(item.share_pct) > 0 || safeNonNegative(item.tokens) > 0)
+    .sort((a, b) => (b.share_pct - a.share_pct) || (b.tokens - a.tokens))[0]
+
+  const tokenSub = topFamily
+    ? `主力 ${topFamily.family} 占 ${fmtSharePct(topFamily.share_pct)}`
+    : '全员 AI 算力总消耗'
+
+  return [
+    {
+      value: globalHero,
+      label: '全年总消耗 Token',
+      sub: tokenSub,
+      accent: false,
+    },
+    {
+      value: fmtReqsWan(company.total_requests),
+      label: '全年总探索对话',
+      sub: `统计跨度 ${companySpan}`,
+      accent: true,
+    },
+    {
+      value: `${fmtInt(company.active_users)} 位`,
+      label: '并肩同行的 ABC 伙伴',
+      sub: '全员共享 Aether 算力底座',
+      accent: false,
+    },
+  ]
 }
 
 export interface BlessingValidationResult {

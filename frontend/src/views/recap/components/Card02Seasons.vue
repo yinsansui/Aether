@@ -30,15 +30,157 @@
       </p>
 
       <div class="seasons-flow-wrap">
+        <!-- 9-12 active months: Q1-Q4 quarterly aggregated cards with embedded monthly micro-tracks -->
         <div
-          class="seasons-grid"
-          :class="{ 'is-compact': isCompact, 'show-arrows': showArrows }"
-          :style="gridStyle"
+          v-if="seasonDisplay.mode === 'quarterly'"
+          class="seasons-grid is-quarterly"
+          :class="{ 'show-arrows': seasonDisplay.quarters.length >= 2 }"
+          :style="quarterlyGridStyle"
         >
           <div
-            v-for="col in seasonCols"
+            v-for="q in seasonDisplay.quarters"
+            :key="q.quarterTag"
+            class="season-col is-quarter"
+            :class="{ 'is-peak': q.isPeakQuarter }"
+          >
+            <div class="season-head">
+              <span class="season-q-title">
+                <span class="season-q-tag">{{ q.quarterTag }}</span>
+                <span class="season-q-range">{{ q.rangeLabel }}</span>
+              </span>
+              <span class="season-reqs num">{{ fmtInt(q.totalRequests) }} 次</span>
+            </div>
+
+            <div class="q-tracks">
+              <div
+                v-for="track in q.months"
+                :key="track.ym"
+                class="q-track-row"
+                :title="track.tooltipText"
+              >
+                <span class="q-track-mo num">{{ track.monthLabel }}</span>
+                <div class="q-track-bar">
+                  <div
+                    v-if="track.familyReqs.DeepSeek > 0"
+                    class="cap-seg cap-ds"
+                    :style="{ width: `${segWidth(track.familyReqs.DeepSeek, track.totalRequests, 5)}%` }"
+                  />
+                  <div
+                    v-if="track.familyReqs.GPT > 0"
+                    class="cap-seg cap-gpt"
+                    :style="{ width: `${segWidth(track.familyReqs.GPT, track.totalRequests, 5)}%` }"
+                  />
+                  <div
+                    v-if="track.familyReqs.Claude > 0"
+                    class="cap-seg cap-claude"
+                    :style="{ width: `${segWidth(track.familyReqs.Claude, track.totalRequests, 3)}%` }"
+                  />
+                  <div
+                    v-if="track.familyReqs.Gemini > 0"
+                    class="cap-seg cap-gemini"
+                    :style="{ width: `${segWidth(track.familyReqs.Gemini, track.totalRequests, 2.5)}%` }"
+                  />
+                </div>
+                <span class="q-track-model">{{ track.leadModelShort }}</span>
+              </div>
+            </div>
+
+            <div
+              class="season-lead"
+              :title="q.leadModel ?? '其他模型'"
+            >
+              {{ q.leadModel ?? '其他模型' }}
+            </div>
+            <div
+              class="season-note is-clamp-2"
+              :title="q.note"
+            >
+              {{ q.note }}
+            </div>
+            <span
+              class="season-badge"
+              :class="q.badgeClass"
+            >{{ q.badge }}</span>
+          </div>
+        </div>
+
+        <!-- 5-8 active months: two-row per-month cards (3 cols for 5-6m, 4 cols for 7-8m, centered odd row) -->
+        <div
+          v-else-if="seasonDisplay.mode === 'two-row'"
+          class="seasons-grid is-two-row"
+          :class="`cols-${seasonDisplay.twoRowCols}`"
+        >
+          <div
+            v-for="col in seasonDisplay.columns"
+            :key="col.ym"
+            class="season-col is-mid"
+            :class="{ 'is-peak': col.isPeakMonth }"
+          >
+            <div class="season-head">
+              <span class="season-mo">{{ col.monthLabel }}</span>
+              <span class="season-reqs num">{{ fmtInt(col.totalRequests) }} 次</span>
+            </div>
+
+            <div
+              class="capsule-bar"
+              :title="capsuleTitle(col)"
+            >
+              <div
+                v-if="col.familyReqs.DeepSeek > 0"
+                class="cap-seg cap-ds"
+                :style="{ width: `${segWidth(col.familyReqs.DeepSeek, col.totalRequests, 6)}%` }"
+              />
+              <div
+                v-if="col.familyReqs.GPT > 0"
+                class="cap-seg cap-gpt"
+                :style="{ width: `${segWidth(col.familyReqs.GPT, col.totalRequests, 6)}%` }"
+              />
+              <div
+                v-if="col.familyReqs.Claude > 0"
+                class="cap-seg cap-claude"
+                :style="{ width: `${segWidth(col.familyReqs.Claude, col.totalRequests, 3)}%` }"
+              />
+              <div
+                v-if="col.familyReqs.Gemini > 0"
+                class="cap-seg cap-gemini"
+                :style="{ width: `${segWidth(col.familyReqs.Gemini, col.totalRequests, 2.5)}%` }"
+              />
+            </div>
+
+            <div class="season-lead-row">
+              <div
+                class="season-lead"
+                :title="col.leadModel ?? '其他模型'"
+              >
+                {{ col.leadModel ?? '其他模型' }}
+              </div>
+              <span
+                class="season-badge"
+                :class="col.badgeClass"
+              >{{ col.badge }}</span>
+            </div>
+
+            <div
+              class="season-note is-clamp-1"
+              :title="col.note"
+            >
+              {{ col.note }}
+            </div>
+          </div>
+        </div>
+
+        <!-- 1-4 active months: classic spacious single-row cards with transition arrows -->
+        <div
+          v-else
+          class="seasons-grid"
+          :class="{ 'show-arrows': showSingleRowArrows }"
+          :style="singleRowGridStyle"
+        >
+          <div
+            v-for="col in seasonDisplay.columns"
             :key="col.ym"
             class="season-col"
+            :class="{ 'is-peak': col.isPeakMonth }"
           >
             <div class="season-head">
               <span class="season-mo">{{ col.monthLabel }}</span>
@@ -77,10 +219,7 @@
             >
               {{ col.leadModel ?? '其他模型' }}
             </div>
-            <div
-              v-if="!hideNotes"
-              class="season-note"
-            >
+            <div class="season-note">
               {{ col.note }}
             </div>
             <span
@@ -128,7 +267,7 @@ import { computed, type CSSProperties } from 'vue'
 import type { AnnualRecapResponse } from '@/api/recap'
 import type { RecapFigurineCycles } from '../recapAssets'
 import {
-  buildSeasonColumns,
+  buildSeasonDisplayModel,
   fmtFullDateDot,
   fmtInt,
   fmtShortDateDot,
@@ -148,27 +287,36 @@ const totalHero = computed(() => fmtTokensHero(props.recap.personal.summary.tota
 const postmarkMid = computed(() => (peak.value ? fmtFullDateDot(peak.value.date) : `AETHER ${props.recap.year}`))
 const postmarkBot = computed(() => (peak.value ? `PEAK ${fmtInt(peak.value.requests)}` : 'ANNUAL ARCHIVE'))
 
-const seasonCols = computed(() =>
-  buildSeasonColumns(props.recap.personal.monthly_models, peak.value)
+const seasonDisplay = computed(() =>
+  buildSeasonDisplayModel(props.recap.personal.monthly_models, peak.value)
 )
 
-const isCompact = computed(() => seasonCols.value.length > 4)
-const hideNotes = computed(() => seasonCols.value.length > 6)
-const showArrows = computed(() => seasonCols.value.length >= 2 && seasonCols.value.length <= 4)
+const showSingleRowArrows = computed(() =>
+  seasonDisplay.value.columns.length >= 2 && seasonDisplay.value.columns.length <= 4
+)
 
-const gridStyle = computed<CSSProperties>(() => {
-  const count = seasonCols.value.length
-  if (count <= 1) return { gridTemplateColumns: 'minmax(220px, 340px)' }
-  if (count <= 6) return { gridTemplateColumns: `repeat(${count}, 1fr)` }
-  return { gridTemplateColumns: `repeat(${Math.ceil(count / 2)}, 1fr)` }
+const singleRowGridStyle = computed<CSSProperties>(() => {
+  const count = seasonDisplay.value.columns.length
+  if (count <= 1) {
+    return {
+      gridTemplateColumns: 'minmax(240px, 360px)',
+      justifyContent: 'center',
+    }
+  }
+  return { gridTemplateColumns: `repeat(${count}, 1fr)` }
+})
+
+const quarterlyGridStyle = computed<CSSProperties>(() => {
+  const count = Math.max(1, seasonDisplay.value.quarters.length)
+  return { gridTemplateColumns: `repeat(${count}, 1fr)` }
 })
 
 const seasonSubtitle = computed(() => {
-  const cols = seasonCols.value
+  const cols = seasonDisplay.value.columns
   if (cols.length === 0) return '各月主力模型切换轨迹与调用节奏'
   const first = cols[0]
   const last = cols[cols.length - 1]
-  const firstMonth = Number(first.ym.slice(5, 7))
+  const firstMonth = first.monthNum || Number(first.ym.slice(5, 7))
   const parts: string[] = [
     first.leadModel
       ? `${firstMonth} 月 ${first.leadModel} 轻快起步`
@@ -178,7 +326,7 @@ const seasonSubtitle = computed(() => {
     parts.push(`${fmtShortDateDot(peak.value.date)} 巅峰日 ${fmtInt(peak.value.requests)} 次`)
   }
   if (cols.length > 1) {
-    const lastMonth = Number(last.ym.slice(5, 7))
+    const lastMonth = last.monthNum || Number(last.ym.slice(5, 7))
     parts.push(
       last.leadModel
         ? `${lastMonth} 月主力流转至 ${last.leadModel}`

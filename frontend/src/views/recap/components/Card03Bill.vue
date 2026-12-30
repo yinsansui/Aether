@@ -160,7 +160,11 @@
             ×
           </button>
         </div>
-        <div class="op-list">
+        <div
+          ref="opListRef"
+          class="op-list"
+          @scroll="updateOthersScrollHint"
+        >
           <div
             v-for="item in modelBill.others"
             :key="item.model"
@@ -177,6 +181,12 @@
             </span>
           </div>
         </div>
+        <div
+          v-if="hasMoreOthers"
+          class="op-scroll-hint"
+        >
+          向下滚动查看更多模型 · 共 {{ modelBill.others.length }} 个
+        </div>
       </div>
     </div>
 
@@ -191,7 +201,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { AnnualRecapResponse } from '@/api/recap'
 import type { RecapFigurineCycles } from '../recapAssets'
 import {
@@ -213,16 +223,25 @@ const props = defineProps<{
 }>()
 
 const popoverOpen = ref(false)
+const opListRef = ref<HTMLElement | null>(null)
+const hasMoreOthers = ref(false)
+
+function updateOthersScrollHint() {
+  const el = opListRef.value
+  hasMoreOthers.value = Boolean(el && el.scrollHeight - el.scrollTop - el.clientHeight > 2)
+}
 
 const billing = computed(() => props.recap.personal.billing)
 const ps = computed(() => props.recap.personal.summary)
 const peak = computed(() => props.recap.personal.peak_day)
 
-const stampVal = computed(() =>
-  billing.value.actual_paid > 0
-    ? fmtUsd(billing.value.actual_paid)
-    : fmtTokensHero(ps.value.total_tokens)
-)
+const stampVal = computed(() => {
+  const paid = billing.value.actual_paid
+  if (paid > 0) {
+    return paid >= 1000 ? fmtUsd(Math.round(paid), 0) : fmtUsd(paid)
+  }
+  return fmtTokensHero(ps.value.total_tokens)
+})
 const postmarkMid = computed(() => (peak.value ? fmtFullDateDot(peak.value.date) : `AETHER ${props.recap.year}`))
 const postmarkBot = computed(() => (peak.value ? `PEAK ${fmtInt(peak.value.requests)}` : 'ANNUAL ARCHIVE'))
 
@@ -233,10 +252,12 @@ const cacheReadShort = computed(() => fmtTokensShort(ps.value.cache_read_tokens)
 
 watch(() => props.recap, () => {
   popoverOpen.value = false
+  hasMoreOthers.value = false
 })
 
 function openPopover() {
   popoverOpen.value = true
+  void nextTick(updateOthersScrollHint)
 }
 
 function handleKeydown(e: KeyboardEvent) {
